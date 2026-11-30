@@ -63,6 +63,25 @@ def calls(node, target):
     ]
 
 
+def one_call(node, target):
+    matches = calls(node, target)
+    require(len(matches) == 1, f"{node.name}: expected one {target} call")
+    return matches[0]
+
+
+def run_regressions(suite, expected_count):
+    require(suite.countTestCases() == expected_count, "Suite total mismatch")
+    result = unittest.TextTestRunner(
+        stream=sys.stdout,
+        verbosity=1,
+    ).run(suite)
+    require(result.testsRun == expected_count, "Incorrect executed test count")
+    require(result.wasSuccessful(), "Regression failures")
+    require(not result.skipped, "Skipped regressions are forbidden")
+    require(not result.expectedFailures, "Expected failures are forbidden")
+    require(not result.unexpectedSuccesses, "Unexpected successes are forbidden")
+
+
 print("=== Task Notification regression inventory ===")
 
 expected_modules = {
@@ -113,25 +132,37 @@ for name, expected_count in expected_modules.items():
 
     suite.addTests(loaded)
 
-require(suite.countTestCases() == 100, "Suite total mismatch")
-
 print()
 print("=== Execute Task Notification regressions ===")
-
-result = unittest.TextTestRunner(
-    stream=sys.stdout,
-    verbosity=1,
-).run(suite)
-
-require(result.testsRun == 100, "Incorrect executed test count")
-require(result.wasSuccessful(), "Regression failures")
-require(not result.skipped, "Skipped regressions are forbidden")
-require(not result.expectedFailures, "Expected failures are forbidden")
-require(not result.unexpectedSuccesses, "Unexpected successes are forbidden")
+run_regressions(suite, 100)
 
 print("TASK_NOTIFICATION_REGRESSION_MODULES=14")
 print("TASK_NOTIFICATION_REGRESSION_TEST_COUNT=100")
 print("TASK_NOTIFICATION_PYTHON_REGRESSIONS=PASS")
+
+
+print()
+print("=== Claim recorder integration regressions ===")
+
+recorder_targets = {
+    "test_claim_capture_recorder_integration.TestClaimCaptureRecorderIntegration": 19,
+    (
+        "test_claim_assignment_history_integration.TestClaimHistoryIntegration."
+        "test_gate_is_off_by_default_and_requires_schema_when_enabled"
+    ): 1,
+}
+recorder_suite = unittest.TestSuite()
+for target, expected_count in recorder_targets.items():
+    loaded = loader.loadTestsFromName(f"telephony.tests.{target}")
+    require(not loader.errors, f"Test loading failed: {target}")
+    count = loaded.countTestCases()
+    require(count == expected_count, f"{target}: expected {expected_count}, found {count}")
+    print(f"TASK_NOTIFICATION_CLAIM_RECORDER_TARGET={target} COUNT={count}")
+    recorder_suite.addTests(loaded)
+
+run_regressions(recorder_suite, 20)
+print("TASK_NOTIFICATION_CLAIM_RECORDER_REGRESSION_TEST_COUNT=20")
+print("TASK_NOTIFICATION_CLAIM_RECORDER_REGRESSIONS=PASS")
 
 
 print()
@@ -142,87 +173,114 @@ claim = load_function(
     "telectro_claim_ticket",
 )
 
-authorization = calls(claim, "_require_claim_authorization")
-schema = calls(claim, "frappe.db.table_exists")
-capture = calls(
-    claim,
-    "capture_verified_task_ownership_transition",
-)
-commit = calls(claim, "frappe.db.commit")
+def check_schema_guard(node):
+    authorization = one_call(node, "_require_claim_authorization")
+    schema = one_call(node, "frappe.db.table_exists")
+    require(
+        len(schema.args) == 1
+        and isinstance(schema.args[0], ast.Constant)
+        and schema.args[0].value == "TELECTRO Task Notification Intent",
+        f"{node.name}: wrong schema prerequisite",
+    )
+    require(
+        any(k.arg == "cached" and isinstance(k.value, ast.Constant)
+            and k.value.value is False for k in schema.keywords),
+        f"{node.name}: schema check must bypass cached table inventory",
+    )
+    require(authorization.lineno < schema.lineno, f"{node.name}: schema check before authorization")
+    require(
+        any(isinstance(value, ast.Constant) and value.value == "notification_schema_unavailable"
+            for value in ast.walk(node)),
+        f"{node.name}: missing schema rejection response",
+    )
+    return schema
 
-require(len(authorization) == 1, "Claim authorization changed")
-require(len(schema) == 1, "Schema prerequisite missing")
-require(len(capture) == 1, "Claim capture integration changed")
-require(len(commit) == 1, "Claim commit boundary changed")
 
-schema_call = schema[0]
+def check_notification_arguments(capture, event_id):
+    args = {keyword.arg: keyword.value for keyword in capture.keywords}
+    require(isinstance(args.get("action"), ast.Constant) and args["action"].value == "claim",
+            "Claim action identity changed")
+    require(isinstance(args.get("transition_confirmed"), ast.Constant)
+            and args["transition_confirmed"].value is True, "Confirmed transition contract changed")
+    require(dotted(args.get("event_id")) == event_id, "Durable Claim event identity changed")
 
+
+atomic_claim = load_function("telectro_claim.py", "_atomic_claim")
+sql_calls = sorted(calls(atomic_claim, "frappe.db.sql"), key=lambda call: call.lineno)
+require(len(sql_calls) == 2, "Expected only the conditional Claim UPDATE and ROW_COUNT query")
+update, row_count = sql_calls
+require(all(call.args and isinstance(call.args[0], ast.Constant)
+            and isinstance(call.args[0].value, str) for call in sql_calls),
+        "Claim SQL must be inspectable")
+sql = " ".join(update.args[0].value.split())
+expected_update = " ".join((
+    "UPDATE `tabHD Ticket` SET `_assign` = %s WHERE `name` = %s",
+    "AND `status` = 'Open'",
+    "AND `custom_fulfilment_party` = 'Telectro'",
+    "AND `agent_group` = %s",
+    "AND ( IFNULL(`_assign`, '') = '' OR `_assign` = '[]' )",
+    "AND NOT EXISTS ( SELECT 1 FROM `tabToDo` AS claim_todo "
+    "WHERE claim_todo.reference_type = 'HD Ticket' AND claim_todo.reference_name = "
+    "CAST(`tabHD Ticket`.`name` AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci "
+    "AND claim_todo.status = 'Open' )",
+    "AND ( %s = 1 OR EXISTS ( SELECT 1 FROM `tabHD Team Member` AS claim_member "
+    "WHERE claim_member.parent = `tabHD Ticket`.`agent_group` "
+    "AND claim_member.parenttype = 'HD Team' AND claim_member.user = %s ) )",
+))
+require(sql == expected_update, "Claim must atomically update only an authorized true-pool Ticket")
+
+readback = one_call(atomic_claim, "frappe.db.get_value")
+require(row_count.args[0].value.strip().upper() == "SELECT ROW_COUNT()"
+        and update.lineno < row_count.lineno < readback.lineno,
+        "Claim must read ROW_COUNT before ownership readback")
+require(not calls(atomic_claim, "frappe.db.commit"), "Shared Claim mutation must not commit")
+
+legacy_schema = check_schema_guard(claim)
+legacy_update = one_call(claim, "_atomic_claim")
+legacy_normalize = one_call(claim, "_normalize_assignment")
+legacy_capture = one_call(claim, "capture_verified_task_ownership_transition")
+legacy_commit = one_call(claim, "frappe.db.commit")
+capture_gate = one_call(claim, "_assignment_history_capture_enabled")
+delegate = one_call(claim, "_claim_with_assignment_capture")
 require(
-    len(schema_call.args) == 1
-    and isinstance(schema_call.args[0], ast.Constant)
-    and schema_call.args[0].value
-        == "TELECTRO Task Notification Intent",
-    "Wrong schema prerequisite",
+    capture_gate.lineno < delegate.lineno < legacy_schema.lineno < legacy_update.lineno
+    < legacy_normalize.lineno < legacy_capture.lineno < legacy_commit.lineno,
+    "Legacy Claim schema/update/normalization/capture/commit order changed",
 )
+check_notification_arguments(legacy_capture, "claim_event_id")
 
-require(
-    any(
-        keyword.arg == "cached"
-        and isinstance(keyword.value, ast.Constant)
-        and keyword.value.value is False
-        for keyword in schema_call.keywords
-    ),
-    "Schema check must bypass cached table inventory",
-)
+recorded_claim = load_function("telectro_claim.py", "_claim_with_assignment_capture")
+callbacks = {node.name: node for node in ast.walk(recorded_claim)
+             if isinstance(node, ast.FunctionDef)}
+require({"authorize", "claim_transition"} <= callbacks.keys(), "Claim recorder callbacks missing")
+check_schema_guard(callbacks["authorize"])
+transition = callbacks["claim_transition"]
+recorded_update = one_call(recorded_claim, "_atomic_claim")
+identity = one_call(transition, "_require_recipient_identity")
+normalize = one_call(transition, "_normalize_assignment")
+recorded_capture = one_call(recorded_claim, "capture_verified_task_ownership_transition")
+require(recorded_update in calls(transition, "_atomic_claim")
+        and recorded_capture in calls(transition, "capture_verified_task_ownership_transition")
+        and identity.lineno < recorded_update.lineno < normalize.lineno < recorded_capture.lineno,
+        "Recorder Claim identity/update/normalization/notification must run inside the transition")
+check_notification_arguments(recorded_capture, "event_id")
+require(any(k.arg == "comment_name" and dotted(k.value) == "event_id" for k in normalize.keywords),
+        "Recorder Claim Comment must share the event identity")
 
-source = (ROOT / "telectro_claim.py").read_text()
-
-updates = [
-    call
-    for call in calls(claim, "frappe.db.sql")
-    if "UPDATE `tabHD Ticket`"
-    in (ast.get_source_segment(source, call) or "")
-]
-
-require(len(updates) == 1, "Claim UPDATE contract changed")
-
-require(
-    authorization[0].lineno
-    < schema_call.lineno
-    < updates[0].lineno
-    < capture[0].lineno
-    < commit[0].lineno,
-    "Claim authorization/schema/update/capture/commit order changed",
-)
-
-require(
-    "notification_schema_unavailable"
-    in ast.get_source_segment(source, claim),
-    "Missing schema rejection response",
-)
-
-capture_args = {
-    keyword.arg: keyword.value
-    for keyword in capture[0].keywords
-}
-
-require(
-    isinstance(capture_args.get("action"), ast.Constant)
-    and capture_args["action"].value == "claim",
-    "Claim action identity changed",
-)
-
-require(
-    isinstance(capture_args.get("transition_confirmed"), ast.Constant)
-    and capture_args["transition_confirmed"].value is True,
-    "Confirmed transition contract changed",
-)
-
-require(
-    isinstance(capture_args.get("event_id"), ast.Name)
-    and capture_args["event_id"].id == "claim_event_id",
-    "Durable Claim event identity changed",
-)
+scope = one_call(recorded_claim, "_assignment_capture_operation")
+recorder = one_call(recorded_claim, "_record_assignment_history")
+commit = one_call(recorded_claim, "frappe.db.commit")
+scope_nodes = [node for node in ast.walk(recorded_claim) if isinstance(node, ast.With)
+               and any(item.context_expr is scope for item in node.items)]
+require(len(scope_nodes) == 1 and recorder in ast.walk(scope_nodes[0])
+        and scope_nodes[0].end_lineno < commit.lineno,
+        "Recorder Claim must capture inside the authorized scope and commit after it exits")
+require(any(k.arg == "authorize" and dotted(k.value) == "authorize" for k in scope.keywords),
+        "Recorder Claim must provide its authorization callback")
+recorder_args = {keyword.arg: keyword.value for keyword in recorder.keywords}
+require(dotted(recorder_args.get("resolve_transition")) == "claim_transition"
+        and dotted(recorder_args.get("event_id")) == "event_id",
+        "Recorder must receive the Claim transition and the shared event identity")
 
 print("TASK_NOTIFICATION_CLAIM_SCHEMA_GUARD=PASS")
 print("TASK_NOTIFICATION_CLAIM_CAPTURE_INTEGRATION=PASS")
