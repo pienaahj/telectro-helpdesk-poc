@@ -414,6 +414,7 @@ doc_events.setdefault("DocShare", {})
 # Keep these declarations exact: the activation collector rejects extra,
 # missing, or reordered Timesheet handlers.
 override_doctype_class = dict(globals().get("override_doctype_class") or {})
+override_doctype_class["Email Account"] = "telephony.structured_email_intake.TelectroEmailAccount"
 override_doctype_class.setdefault(
     "Timesheet", "telephony.time_booking_timesheet_controller.TelectroBookingTimesheet"
 )
@@ -462,6 +463,12 @@ _append_hook(
 )
 
 _append_hook(
+    doc_events["Communication"],
+    "validate",
+    "telephony.structured_email_intake.keep_pending_communication_private",
+)
+
+_append_hook(
     has_permission,
     "Communication",
     "telephony.customer_communication_permission.communication_has_permission",
@@ -492,6 +499,17 @@ _append_hook(
     permission_query_conditions,
     "Communication",
     "telephony.customer_communication_permission.communication_query_conditions",
+)
+
+_append_hook(
+    permission_query_conditions,
+    "Communication",
+    "telephony.structured_email_intake.pending_communication_query",
+)
+_append_hook(
+    permission_query_conditions,
+    "File",
+    "telephony.structured_email_intake.pending_attachment_query",
 )
 
 # --- HD Ticket hooks ---
