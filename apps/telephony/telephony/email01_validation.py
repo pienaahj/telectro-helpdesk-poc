@@ -119,6 +119,8 @@ class ValidationResult:
     ticket_fields: dict[str, str] | None = None
     relationship: CustomerRelationship | None = None
     entitlement: EntitlementDecision | None = None
+    location: LocationFact | None = None
+    equipment_name: str | None = None
 
     @property
     def requires_private_triage(self) -> bool:
@@ -375,7 +377,7 @@ def _candidate_fields(
         "customer": customer.hd_customer,
         "custom_customer": customer.erp_customer,
         "contact": customer.contact,
-        "custom_service_area": accepted["service_area"],
+        "custom_service_area": accepted.get("service_area") or "",
         "description": description,
     }
     if ticket_type == SERVICE_REQUEST:
@@ -392,6 +394,16 @@ def _candidate_fields(
     if equipment_name:
         fields["custom_affected_equipment"] = equipment_name
     return fields
+
+
+def ticket_candidate(result: ValidationResult) -> dict[str, str]:
+    """Build Ticket fields from a result the intake has found actionable."""
+    if result.ticket_fields is not None:
+        return dict(result.ticket_fields)
+    return _candidate_fields(
+        result.accepted_values, result.accepted_values["request_type"],
+        result.relationship, result.location, result.equipment_name,
+    )
 
 
 def validate_email01(
@@ -473,7 +485,10 @@ def validate_email01(
         findings.append(entitlement_issue)
 
     def result(outcome):
-        return ValidationResult(outcome, tuple(findings), accepted, relationship=customer, entitlement=entitlement)
+        return ValidationResult(
+            outcome, tuple(findings), accepted, relationship=customer,
+            entitlement=entitlement, location=location, equipment_name=equipment_name,
+        )
 
     if area_outside_pilot:
         findings.append(Finding("service_area", "service_area_outside_pilot", FindingStatus.INVALID, private_triage=True))

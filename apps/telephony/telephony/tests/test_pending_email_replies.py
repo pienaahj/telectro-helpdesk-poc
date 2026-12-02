@@ -489,9 +489,10 @@ class TestPendingEmailReplies(fixtures.StructuredEmailIntakeFixture):
             "promoted_ticket": target, "processing_state": "Promoted",
         })
         get_doc = frappe.get_doc
-        ticket = SimpleNamespace(
+        ticket = frappe._dict(
             doctype="HD Ticket", name=target, customer=CUSTOMER.hd_customer,
             custom_customer=CUSTOMER.erp_customer, custom_fulfilment_party="Telectro",
+            custom_service_area="CCTV",
         )
         locks = []
 
@@ -505,8 +506,16 @@ class TestPendingEmailReplies(fixtures.StructuredEmailIntakeFixture):
                 return ticket
             return get_doc(*args, **kwargs)
 
+        get_value = frappe.db.get_value
+
+        def visible(*args, **kwargs):
+            if args == ("HD Ticket", target, "name"):
+                return target
+            return get_value(*args, **kwargs)
+
         with (
             patch.object(frappe, "get_doc", side_effect=load),
+            patch.object(frappe.db, "get_value", side_effect=visible),
             patch.object(PendingIntakeMail, "_save_native", return_value=original) as native,
             patch.object(PendingIntakeMail, "_finish_receipt") as finish,
         ):

@@ -60,6 +60,15 @@ def seed_ticket_routing(doc, method=None) -> None:
     - Manual-updated tickets: if service area changes, refresh agent_group from area
       so final routing state does not remain stale.
     """
+    from telephony.managed_ticket_promotion import is_managed_ticket
+
+    if is_managed_ticket(doc):
+        from telephony.managed_ticket_classification import validate_classification
+
+        validate_classification(doc)
+        doc.custom_contextual_assignment_hold = 1
+        return
+
     email_acct = _clean(doc.get("email_account"))
     area = _clean(doc.get("custom_service_area"))
     team = _clean(doc.get("agent_group"))

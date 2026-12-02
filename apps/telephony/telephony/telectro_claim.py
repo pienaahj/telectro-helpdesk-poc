@@ -322,6 +322,15 @@ def _require_claim_authorization(ticket, user):
     }):
         return None
 
+    if not privileged:
+        from telephony.managed_ticket_promotion import promoted_pending
+
+        if promoted_pending(ticket):
+            from telephony.managed_ticket_access import technician_eligible
+
+            if not technician_eligible(frappe.get_doc("HD Ticket", ticket), user):
+                return None
+
     return {"agent_group": team, "privileged": privileged}
 
 
@@ -469,6 +478,10 @@ def telectro_claim_ticket(ticket: str):
         return _claim_with_assignment_capture(ticket)
 
     user = frappe.session.user
+    from telephony.managed_ticket_promotion import promoted_pending
+
+    if promoted_pending(ticket):
+        frappe.get_doc("HD Ticket", ticket, for_update=True)
     eligibility = _require_claim_authorization(ticket, user)
     if eligibility is None:
         return {"ok": 0, "reason": "not_authorized"}
@@ -582,7 +595,7 @@ def _is_operational_intervention_user(user: str) -> bool:
 
 
 @frappe.whitelist(methods=["POST"])
-def telectro_handoff_ticket(ticket: str, to_user: str, reason: str = ""):
+def telectro_handoff_ticket(ticket: str, to_user: str, reason: str = "", service_area: str | None = None):
     """
     Controlled pilot reassignment / handoff.
 
@@ -625,7 +638,23 @@ def telectro_handoff_ticket(ticket: str, to_user: str, reason: str = ""):
     if not int(target.enabled or 0):
         return {"ok": 0, "reason": "disabled_user", "to_user": to_user}
 
-    doc = frappe.get_doc("HD Ticket", ticket)
+    from telephony.managed_ticket_promotion import promoted_pending
+
+    managed = bool(promoted_pending(ticket))
+    if service_area is not None and not managed:
+        return {"ok": 0, "reason": "classification_requires_managed_ticket"}
+    doc = frappe.get_doc("HD Ticket", ticket, for_update=True) if managed else frappe.get_doc("HD Ticket", ticket)
+    if managed:
+        from telephony.managed_ticket_access import technician_eligible
+        from telephony.managed_ticket_classification import eligible_destination
+
+        if service_area is None:
+            eligible = technician_eligible(doc, to_user)
+        else:
+            service_area = service_area.strip()
+            eligible = bool(eligible_destination(doc, service_area, to_user))
+        if not eligible:
+            return {"ok": 0, "reason": "destination_not_eligible"}
 
     if doc.status in ("Resolved", "Closed", "Archived"):
         return {
@@ -679,6 +708,20 @@ def telectro_handoff_ticket(ticket: str, to_user: str, reason: str = ""):
         else:
             _normalize_assignment(ticket, to_user, note=msg)
 
+        if service_area is not None:
+            doc.reload()
+            doc.custom_service_area = service_area
+            doc.save(ignore_permissions=True)
+
+        if managed:
+            # Verify after native save callbacks and before the audit/notification.
+            owners = frappe.db.get_values("ToDo", {
+                "reference_type": "HD Ticket", "reference_name": ticket, "status": "Open",
+            }, "allocated_to", pluck=True, for_update=True)
+            mirror = frappe.db.get_value("HD Ticket", ticket, "_assign", for_update=True)
+            if owners != [to_user] or mirror != json.dumps([to_user]):
+                frappe.throw("Controlled Handoff could not establish one accountable owner.")
+
         _insert_handoff_audit_log(
             ticket=ticket, ticket_subject=doc.get("subject"), changed_by=user,
             from_user=from_user, to_user=to_user, reason=reason,
@@ -689,7 +732,7 @@ def telectro_handoff_ticket(ticket: str, to_user: str, reason: str = ""):
             reason=reason, changed_by=user,
         )
     except BaseException:
-        if history_enabled:
+        if history_enabled or managed:
             frappe.db.rollback()
         raise
 

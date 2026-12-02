@@ -482,6 +482,7 @@ TELECTRO_DEBUG = os.getenv("TELECTRO_DEBUG", "").strip().lower() in ("1", "true"
 _report_override = "telephony.supervisor_report_runtime.TelectroReport"
 if "Report" in override_doctype_class and override_doctype_class["Report"] != _report_override:
     raise RuntimeError(f"Conflicting Telephony Report override: {override_doctype_class['Report']!r}")
+override_doctype_class["HD Ticket"] = "helpdesk.overrides.managed_hd_ticket.ManagedHDTicket"
 override_doctype_class["Report"] = _report_override
 override_doctype_class["Page"] = "telephony.commercial_reporting.CommercialReportingPage"
 _append_hook(
@@ -490,11 +491,23 @@ _append_hook(
     "telephony.supervisor_report_runtime.prevent_supervisor_prepared_report",
 )
 
+_append_hook(
+    has_permission,
+    "HD Ticket",
+    "telephony.managed_ticket_access.managed_ticket_has_permission",
+)
+
 # --- Partner Permissions ---
 permission_query_conditions = {
     "Page": "telephony.commercial_reporting.page_query_condition",
     "HD Ticket": "telephony.permissions.hd_ticket_query_conditions",
 }
+
+_append_hook(
+    permission_query_conditions,
+    "HD Ticket",
+    "telephony.managed_ticket_access.managed_ticket_query",
+)
 
 _append_hook(
     permission_query_conditions,
@@ -522,6 +535,8 @@ _append_hook(doc_events["HD Ticket"], "before_validate",
              "telephony.hd_ticket_manual_origin.enforce_marker")
 _append_hook(doc_events["HD Ticket"], "before_change",
              "telephony.hd_ticket_manual_origin.protect_direct_change")
+_append_hook(doc_events["HD Ticket"], "before_change",
+             "telephony.managed_ticket_classification.protect_direct_routing_change")
 _append_hook(doc_events["HD Ticket"], "before_insert", [
     "telephony.ticket_intake_method.bind_native_ticket",
     "telephony.telectro_intake.populate_from_email",
@@ -640,6 +655,7 @@ override_whitelisted_methods.update({
 
     # ✅ Redis search override (stops search on subject type of Customer site)
     "helpdesk.api.article.search": "telephony.api.customer_article_search",
+    "helpdesk.search.search": "telephony.managed_ticket_access.search_legacy_helpdesk",
 
     # Customer ticket API read-containment guards
     "helpdesk.helpdesk.doctype.hd_ticket.api.get_ticket_activities": "telephony.customer_ticket_api_guard.get_ticket_activities",

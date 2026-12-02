@@ -1,0 +1,1169 @@
+"""Focused acceptance for real managed HD Ticket promotion."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import timedelta
+from email import policy
+from email.parser import BytesParser
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier, Event, local
+from unittest.mock import patch
+
+import frappe
+from frappe.email.receive import InboundMail
+from frappe.model.base_document import get_controller
+from frappe.search.sqlite_search import SQLiteSearch
+from frappe.utils.response import build_response, download_private_file
+from helpdesk.api import search as helpdesk_search_api
+from helpdesk.helpdesk.doctype.hd_ticket.hd_ticket import HDTicket
+from helpdesk.search_sqlite import HelpdeskSearch
+from pymysql.err import IntegrityError
+from werkzeug.exceptions import Forbidden
+from werkzeug.http import parse_options_header
+
+from telephony.email01_validation import ServiceEntitlement, VerifiedSender
+from telephony.email02_clarification import INTENT_DOCTYPE
+from telephony.email_intake_receipts import RECEIPT, reserve_receipt
+from telephony import customer_ticket_api_guard, structured_email_intake
+from telephony.jobs import pull_pilot_inboxes
+from telephony.managed_ticket_evidence import download_submission_attachment
+from telephony.realtime_ticket_authorization import require_ticket_realtime_access
+from telephony.telectro_claim import telectro_claim_ticket, telectro_handoff_ticket
+from telephony.time_booking_assignment_history import _active
+from telephony.time_booking_coverage import covers_booking_interval
+from telephony.pending_email_replies import PENDING_INTAKE
+from telephony.structured_email_intake import PendingIntakeMail, TelectroEmailAccount, _synthetic_intake
+from telephony.tests.test_email01 import CUSTOMER, body
+from telephony.tests.test_structured_email_intake import StructuredEmailIntakeFixture
+
+
+_index_documents = SQLiteSearch._index_documents
+
+
+class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
+    def setUp(self):
+        super().setUp()
+        label = f"Email promotion {self.key}"
+        erp = frappe.get_doc({
+            "doctype": "Customer", "customer_name": label, "customer_type": "Company",
+        }).insert()
+        hd = frappe.get_doc({
+            "doctype": "HD Customer", "customer_name": label, "custom_erp_customer": erp.name,
+        }).insert()
+        contact = frappe.get_doc({
+            "doctype": "Contact", "first_name": label,
+            "links": [{"link_doctype": "Customer", "link_name": erp.name}],
+            "email_ids": [{"email_id": self.sender, "is_primary": 1}],
+        }).insert()
+        self.fixture_documents = [(doc.doctype, doc.name) for doc in (contact, hd, erp)]
+        self.fixture_committed = False
+        self.relationship = replace(
+            CUSTOMER, contact=contact.name, erp_customer=erp.name,
+            hd_customer=hd.name, customer_labels=(label,),
+        )
+        self._enable_fixture(
+            allow_promotion=True, allow_pending_reply=True,
+            sender=VerifiedSender(self.sender, (self.relationship,)),
+            entitlements=(ServiceEntitlement(erp.name, "CCTV", True),),
+        )
+
+    def _message(self, *, complete=True, **options):
+        submission = body(
+            customer=self.relationship.customer_labels[0],
+            business_impact="Warehouse operations are blocked." if complete else "",
+        )
+        return self._mime(body=submission, attachment=True, **options)
+
+    def _receive(self, raw):
+        native = InboundMail(raw, self.account, append_to="HD Ticket")
+        mail = PendingIntakeMail.from_parsed_mail(native)
+        mail._intake = _synthetic_intake.get()
+        return mail.process()
+
+    def test_actual_first_write_true_pool_native_acknowledgement_and_unique_link(self):
+        frappe.db.set_single_value("HD Settings", "send_acknowledgement_email", 1)
+        frappe.get_doc({
+            "doctype": "TELECTRO Assignment Policy", "enabled": 1,
+            "coverage_scope": "Customer", "customer": self.relationship.erp_customer,
+            "service_area": "CCTV", "assignment_mode": "Round Robin",
+        }).insert()
+        rule = frappe.db.get_value("HD Team", "CCTV", "assignment_rule")
+        cursor = frappe.db.get_value("Assignment Rule", rule, "last_user")
+        first_writes = []
+        fields = ["agent_group", "custom_service_area", "custom_intake_method",
+                  "custom_contextual_assignment_hold", "_assign"]
+        controller = get_controller("HD Ticket")
+        insert = controller.db_insert
+
+        def capture_first_write(ticket, *args, **kwargs):
+            result = insert(ticket, *args, **kwargs)
+            first_writes.append(tuple(frappe.db.get_value(
+                "HD Ticket", ticket.name, fields,
+            )))
+            return result
+
+        _, raw = self._message()
+        with (
+            patch.object(controller, "db_insert", capture_first_write),
+            patch.dict(frappe.conf, {"telectro_assignment_history_capture": 1}),
+        ):
+            communication = self._receive(raw)
+            name = frappe.db.get_value(PENDING_INTAKE, communication.reference_name, "promoted_ticket")
+            self.assertEqual(frappe.db.count("TELECTRO Ticket Assignment History", {"ticket": name}), 0)
+        pending = frappe.get_doc(PENDING_INTAKE, communication.reference_name)
+        self.assertEqual(pending.processing_state, "Promoted")
+        self.assertEqual(len(first_writes), 1)
+        self.assertEqual(first_writes[0][:4], ("CCTV", "CCTV", "Email", 1))
+        self.assertIn(first_writes[0][4], (None, "", "[]"))
+        ticket = frappe.get_doc("HD Ticket", pending.promoted_ticket)
+        self.assertEqual(ticket.custom_customer, self.relationship.erp_customer)
+        self.assertEqual(ticket.customer, self.relationship.hd_customer)
+        self.assertEqual(ticket.raised_by, self.sender)
+        self.assertEqual(ticket.email_account, self.account.name)
+        self.assertEqual(ticket.custom_request_source, "Customer")
+        self.assertIn(ticket.get("_assign"), (None, "", "[]"))
+        self.assertEqual(frappe.db.get_value("Assignment Rule", rule, "last_user"), cursor)
+        self.assertFalse(frappe.db.exists("ToDo", {"reference_type": "HD Ticket", "reference_name": ticket.name}))
+        self.assertFalse(frappe.db.exists("HD Notification", {"reference_ticket": ticket.name}))
+        self.assertFalse(frappe.db.exists("Communication", {"reference_doctype": "HD Ticket", "reference_name": ticket.name}))
+        self.assertEqual(frappe.db.get_value(RECEIPT, {"communication": communication.name}, "result_state"), "Promoted")
+        self.assertEqual(pending.original_communication, communication.name)
+        file, = communication.get_attachments()
+        self.assertEqual(frappe.db.get_value("File", file.name, ("attached_to_name", "is_private")), (communication.name, 1))
+        first, second = [
+            frappe.get_doc({"doctype": PENDING_INTAKE, "email_account": self.account.name}).insert()
+            for _ in range(2)
+        ]
+        with self.assertRaises(frappe.PermissionError):
+            first.db_set({"processing_state": "Promoted", "promoted_ticket": ticket.name})
+        with self.assertRaises(IntegrityError) as duplicate:
+            frappe.db.set_value(PENDING_INTAKE, second.name, "promoted_ticket", ticket.name)
+        self.assertEqual(duplicate.exception.args[0], 1062)
+        with self.assertRaises(frappe.PermissionError):
+            pending.db_set("promoted_ticket", None)
+
+    def test_authorized_correction_promotes_existing_pending(self):
+        message_id, raw = self._message(complete=False)
+        original = self._receive(raw)
+        pending = frappe.get_doc(PENDING_INTAKE, original.reference_name)
+        self.assertEqual(pending.processing_state, "Awaiting Clarification")
+        _, reply = self._mime(reply_to=message_id, body="Business Impact: Cameras unavailable.")
+        correction = self._receive(reply)
+        self.assertEqual(correction.reference_name, pending.name)
+        self.assertEqual(pending.reload().processing_state, "Promoted")
+        self.assertTrue(frappe.db.exists("HD Ticket", pending.promoted_ticket))
+        self.assertEqual(self._receive(raw).name, original.name)
+        self.assertEqual(frappe.db.get_value(RECEIPT, {"communication": original.name}, "result_state"),
+                         "Awaiting Clarification")
+
+
+    def _cleanup_committed(self):
+        if not self.fixture_committed:
+            return super()._cleanup_committed()
+        frappe.set_user("Administrator")
+        frappe.db.rollback()
+        communications = frappe.get_all("Communication", filters={
+            "message_id": ["like", f"{self.key}-%"],
+        }, fields=["name", "reference_name"])
+        receipts = frappe.get_all(RECEIPT, filters={
+            "communication": ["in", [row.name for row in communications]],
+        }, fields=["name", "pending_intake", "communication"]) if communications else []
+        pendings = {row.pending_intake for row in receipts}
+        tickets = frappe.get_all("HD Ticket", filters={"raised_by": self.sender}, pluck="name")
+        for row in receipts:
+            frappe.delete_doc(RECEIPT, row.name, ignore_permissions=True)
+        for name in pendings:
+            for intent in frappe.get_all(INTENT_DOCTYPE, filters={"pending_intake": name}, pluck="name"):
+                frappe.delete_doc(INTENT_DOCTYPE, intent, ignore_permissions=True)
+            frappe.db.set_value(PENDING_INTAKE, name, {"original_communication": None, "promoted_ticket": None})
+        for row in communications:
+            frappe.db.set_value("Communication", row.name, "in_reply_to", None)
+        for row in communications:
+            for name in frappe.get_all("File", filters={
+                "attached_to_doctype": "Communication", "attached_to_name": row.name,
+            }, pluck="name"):
+                frappe.delete_doc("File", name, ignore_permissions=True)
+            frappe.delete_doc("Communication", row.name, ignore_permissions=True)
+        for name in pendings:
+            frappe.delete_doc(PENDING_INTAKE, name, ignore_permissions=True)
+        for name in tickets:
+            for doctype in (
+                "TELECTRO Assignment Capture Receipt", "TELECTRO Ticket Assignment History",
+                "TELECTRO Task Notification Intent", "TELECTRO Assignment Handoff Log",
+            ):
+                frappe.db.delete(doctype, {"ticket": str(name)})
+            frappe.db.delete("ToDo", {"reference_type": "HD Ticket", "reference_name": str(name)})
+            frappe.delete_doc("HD Ticket", name, ignore_permissions=True)
+        for name in getattr(self, "fixture_team_members", []):
+            frappe.db.delete("HD Team Member", {"name": name})
+        for doctype, name in self.fixture_documents:
+            if doctype == "Employee":
+                worker = frappe.db.get_value("Employee", name, "user_id")
+                for permission in frappe.get_all("User Permission", filters={"user": worker}, pluck="name"):
+                    frappe.delete_doc("User Permission", permission, ignore_permissions=True)
+            frappe.delete_doc(doctype, name, ignore_permissions=True)
+        self.commit()
+        self.fixture_committed = False
+
+    def _ticket_names(self):
+        names = frappe.get_all("HD Ticket", filters={"raised_by": self.sender}, pluck="name")
+        return [str(name) for name in names]
+
+    def _concurrent(self, *messages):
+        facts = _synthetic_intake.get()
+        barrier = Barrier(len(messages))
+
+        def reserve(delivery):
+            barrier.wait(timeout=10)
+            return reserve_receipt(delivery)
+
+        def receive(raw):
+            frappe.init(site="frontend", force=True)
+            frappe.connect()
+            frappe.set_user("Administrator")
+            try:
+                connection = frappe.db.sql("SELECT CONNECTION_ID()")[0][0]
+                mail = PendingIntakeMail.from_parsed_mail(InboundMail(raw, self.account, append_to="HD Ticket"))
+                mail._intake = facts
+                result = mail.process()
+                frappe.db.commit()
+                return connection, result.name, result.reference_doctype, result.reference_name
+            except BaseException:
+                frappe.db.rollback()
+                raise
+            finally:
+                frappe.destroy()
+
+        with (
+            patch("telephony.structured_email_intake.reserve_receipt", side_effect=reserve),
+            ThreadPoolExecutor(max_workers=len(messages)) as executor,
+        ):
+            futures = [executor.submit(receive, raw) for raw in messages]
+            results = [future.result(timeout=25) for future in futures]
+        frappe.db.rollback()
+        self.assertEqual(len({result[0] for result in results}), len(messages))
+        return [result[1:] for result in results]
+
+    def test_concurrent_initial_delivery_inserts_one_real_ticket_and_preserves_receipt(self):
+        self.commit()
+        self.fixture_committed = True
+        _, raw = self._message()
+        first, second = self._concurrent(raw, raw)
+        self.assertEqual(first, second)
+        communication, doctype, pending = first
+        self.assertEqual(doctype, PENDING_INTAKE)
+        ticket = frappe.db.get_value(PENDING_INTAKE, pending, "promoted_ticket")
+        self.assertEqual(self._ticket_names(), [str(ticket)])
+        self.assertEqual(frappe.db.count(RECEIPT, {"pending_intake": pending}), 1)
+        self.assertEqual(frappe.db.count("File", {"attached_to_doctype": "Communication", "attached_to_name": communication}), 1)
+        with self.assertRaisesRegex(frappe.ValidationError, "conflicts with an existing processing receipt"):
+            self._receive(raw.replace(b"Warehouse operations are blocked.", b"Changed evidence."))
+        self.assertEqual(self._receive(raw).name, communication)
+
+
+    def _race_receivers(self, messages, second_owner):
+        facts = _synthetic_intake.get()
+        snapshots = Event()
+        winner_committed = Event()
+        worker = local()
+        observations = {}
+        get_doc = frappe.get_doc
+        ticket_class = get_controller("HD Ticket")
+        native_callback = ticket_class.on_communication_update
+
+        def reserve(delivery):
+            observations[worker.index]["reservations"] += 1
+            if worker.index == 1 and observations[1]["reservations"] == 1:
+                # B already performed the receipt and thread consistent reads.
+                snapshots.set()
+                self.assertTrue(winner_committed.wait(10))
+            return reserve_receipt(delivery)
+
+        def fixture_account(*args, **kwargs):
+            doc = get_doc(*args, **kwargs)
+            if args == ("Email Account", facts.receiving[0]):
+                doc.enable_incoming = 1
+                doc.use_imap = 0
+                doc.append_to = "HD Ticket"
+            return doc
+
+        def fetch(account):
+            observations[worker.index]["fetches"] += 1
+            mail = PendingIntakeMail.from_parsed_mail(InboundMail(
+                messages[worker.index], account, append_to="HD Ticket",
+            ))
+            mail._intake = facts
+            return [mail]
+
+        def run_callback(ticket, communication):
+            response = native_callback(ticket, communication)
+            observations[worker.index]["callbacks"].append(
+                (str(ticket.name), communication.name, ticket.status),
+            )
+            return response
+
+        def receive(index, owner):
+            frappe.init(site="frontend", force=True)
+            frappe.connect()
+            frappe.set_user("Administrator")
+            worker.index = index
+            db = frappe.local.db
+            isolation = "SELECT @@session.tx_isolation, @@global.tx_isolation"
+            observations[index] = {
+                "connection": db.sql("SELECT CONNECTION_ID()")[0][0],
+                "before": db.sql(isolation)[0],
+                "commits": [], "rollbacks": 0, "reservations": 0,
+                "callbacks": [], "fetches": 0,
+            }
+            entry = observations[index]
+            commit, rollback = db.commit, db.rollback
+            account = fixture_account("Email Account", facts.receiving[0])
+
+            def commit_message():
+                if not entry["commits"]:
+                    self.assertTrue(frappe.db.exists(RECEIPT, {
+                        "event_key": "M:" + InboundMail(messages[index], account).message_id,
+                        "result_state": "Promoted",
+                    }))
+                commit()
+                entry["commits"].append(db.sql(isolation)[0])
+                if index == 0:
+                    winner_committed.set()
+
+            def rollback_message():
+                entry["rollbacks"] += 1
+                rollback()
+
+            token = _synthetic_intake.set(facts)
+            try:
+                if index == 0:
+                    self.assertTrue(snapshots.wait(10))
+                with patch.object(db, "commit", commit_message), patch.object(db, "rollback", rollback_message):
+                    if owner == "native":
+                        account.receive()
+                    else:
+                        pull_pilot_inboxes.run()
+                entry["after"] = db.sql(isolation)[0]
+            finally:
+                _synthetic_intake.reset(token)
+                rollback()
+                frappe.destroy()
+
+        with (
+            patch("telephony.structured_email_intake.reserve_receipt", side_effect=reserve),
+            patch.object(TelectroEmailAccount, "get_inbound_mails", fetch),
+            patch.object(ticket_class, "on_communication_update", run_callback),
+            patch.object(frappe, "get_doc", side_effect=fixture_account),
+            patch.object(pull_pilot_inboxes, "ACCOUNTS", (facts.receiving[0],)),
+            patch.object(pull_pilot_inboxes, "BASE", f"telectro:promotion-test:{self.key}"),
+            patch.object(pull_pilot_inboxes, "_set"),
+            ThreadPoolExecutor(max_workers=2) as executor,
+        ):
+            futures = (executor.submit(receive, 0, "native"), executor.submit(receive, 1, second_owner))
+            for future in futures:
+                future.result(timeout=25)
+        frappe.db.rollback()
+        return observations
+
+    def _assert_concurrent_corrections(self, second_owner):
+        mid, raw = self._message(complete=False)
+        original = self._receive(raw)
+        self.commit()
+        self.fixture_committed = True
+        receipts = [
+            self._mime(reply_to=mid, body="Business Impact: Cameras unavailable.", attachment=True)
+            for _ in range(2)
+        ]
+        observations = self._race_receivers([raw for _, raw in receipts], second_owner)
+        winner, other = observations[0], observations[1]
+        self.assertNotEqual(winner["connection"], other["connection"])
+        self.assertEqual((winner["rollbacks"], other["rollbacks"]), (0, 1))
+        self.assertEqual((winner["reservations"], other["reservations"]), (1, 2))
+        for entry in observations.values():
+            self.assertEqual(entry["fetches"], 1)
+            self.assertEqual(entry["before"], entry["after"])
+            self.assertTrue(all(value == entry["before"] for value in entry["commits"]))
+        self.assertEqual(len(winner["commits"]), 2)  # native post-delivery completion
+        self.assertEqual(len(other["commits"]), 2 if second_owner == "native" else 1)
+
+        pending = frappe.get_doc(PENDING_INTAKE, original.reference_name)
+        ticket = str(pending.promoted_ticket)
+        self.assertEqual(pending.processing_state, "Promoted")
+        self.assertEqual(self._ticket_names(), [ticket])
+        self.assertEqual(frappe.db.count(RECEIPT, {"pending_intake": pending.name}), 3)
+        self.assertEqual(self._receive(raw).name, original.name)
+        self.assertEqual(frappe.db.get_value(RECEIPT, {"communication": original.name}, "result_state"),
+                         "Awaiting Clarification")
+        for (message_id, _), disposition, reference in zip(
+            receipts, ("Authorized Reply", "Authorized Ticket Reply"), (pending.name, ticket),
+        ):
+            communication, = self._received(message_id)
+            self.assertEqual(str(frappe.db.get_value("Communication", communication, "reference_name")), reference)
+            receipt = frappe.db.get_value(RECEIPT, {"communication": communication},
+                                          ("disposition", "result_state"))
+            self.assertEqual(receipt, (disposition, "Promoted"))
+            self.assertTrue(frappe.db.exists("File", {
+                "attached_to_doctype": "Communication", "attached_to_name": communication,
+            }))
+        self.assertTrue(other["callbacks"])
+        self.assertTrue(all(item[0] == ticket and item[2] == "Open" for item in other["callbacks"]))
+        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, ("custom_service_area", "agent_group")),
+                         ("CCTV", "CCTV"))
+        self.assertFalse(frappe.db.exists("ToDo", {"reference_type": "HD Ticket", "reference_name": ticket}))
+        self.assertFalse(frappe.db.exists("HD Notification", {"reference_ticket": ticket}))
+
+    def test_concurrent_corrections_native_receiver(self):
+        self._assert_concurrent_corrections("native")
+
+    def test_concurrent_corrections_pilot_poller(self):
+        self._assert_concurrent_corrections("poller")
+
+
+    def _file(self, communication):
+        file, = communication.get_attachments()
+        return frappe.get_doc("File", file.name)
+
+    def _assert_rollback_and_retry(self, stage):
+        mid, raw = self._message(complete=False)
+        original = self._receive(raw)
+        pending_name = original.reference_name
+        original_file = self._file(original)
+        original_path = Path(original_file.get_full_path())
+        original_bytes = original_path.read_bytes()
+        self.commit()
+        self.fixture_committed = True
+        intent_name = frappe.db.get_value(INTENT_DOCTYPE, {"pending_intake": pending_name}, "name")
+        reply_id, reply = self._mime(
+            reply_to=mid, body="Business Impact: Camera monitoring is down.", attachment=True,
+        )
+        seen = {}
+        functions = {
+            "evidence": (PendingIntakeMail, "_save_native"),
+            "ticket": (structured_email_intake, "promote_pending"),
+            "association": (structured_email_intake, "record_promotion"),
+            "intent": (structured_email_intake, "finish_clarification"),
+        }
+        module, name = functions[stage]
+        original_function = getattr(module, name)
+
+        def fail(*args, **kwargs):
+            value = original_function(*args, **kwargs)
+            received, = self._received(reply_id)
+            file = self._file(frappe.get_doc("Communication", received))
+            seen.update(communication=received, file=file.name, tickets=self._ticket_names())
+            self.assertEqual(Path(file.get_full_path()), original_path)
+            self.assertEqual(original_path.read_bytes(), original_bytes)
+            if stage in {"association", "intent"}:
+                self.assertEqual(frappe.db.get_value(PENDING_INTAKE, pending_name, "processing_state"), "Promoted")
+            if stage == "intent":
+                self.assertEqual(frappe.db.get_value(INTENT_DOCTYPE, intent_name, "status"), "Superseded")
+            raise RuntimeError(f"synthetic failure after {stage}")
+
+        def fetch(account):
+            mail = PendingIntakeMail.from_parsed_mail(InboundMail(reply, account, append_to="HD Ticket"))
+            mail._intake = _synthetic_intake.get()
+            return [mail]
+
+        with (
+            patch.object(module, name, fail),
+            patch.object(TelectroEmailAccount, "get_inbound_mails", fetch),
+            patch.object(TelectroEmailAccount, "log_error"),
+            patch.object(frappe.db, "commit", side_effect=self.commit),
+            patch.object(HDTicket, "update_search_index", autospec=True) as index,
+        ):
+            with self.assertRaisesRegex(Exception, f"synthetic failure after {stage}"):
+                self.account.receive()
+            index.assert_not_called()
+
+        self.assertTrue(seen)
+        self.assertFalse(self._ticket_names())
+        for ticket in seen["tickets"]:
+            self.assertFalse(frappe.db.exists("HD Ticket", ticket))
+        self.assertFalse(frappe.db.exists("Communication", seen["communication"]))
+        self.assertFalse(frappe.db.exists("File", seen["file"]))
+        self.assertFalse(frappe.db.exists(RECEIPT, {"event_key": f"M:{reply_id}"}))
+        self.assertEqual(frappe.db.get_value(PENDING_INTAKE, pending_name, ("processing_state", "promoted_ticket")),
+                         ("Awaiting Clarification", None))
+        self.assertEqual(frappe.db.get_value(INTENT_DOCTYPE, intent_name, "status"), "Held")
+        self.assertEqual(self._received(mid), [original.name])
+        self.assertTrue(frappe.db.exists("File", original_file.name))
+        self.assertEqual(original_path.read_bytes(), original_bytes)
+
+        with (
+            patch.object(TelectroEmailAccount, "get_inbound_mails", fetch),
+            patch.object(frappe.db, "commit", side_effect=self.commit),
+        ):
+            self.account.receive()
+        self.assertEqual(len(self._ticket_names()), 1)
+        self.assertEqual(frappe.db.get_value(INTENT_DOCTYPE, intent_name, "status"), "Superseded")
+        self.assertEqual(len(self._received(reply_id)), 1)
+        self.assertEqual(original_path.read_bytes(), original_bytes)
+
+    def test_rollback_after_native_evidence(self):
+        self._assert_rollback_and_retry("evidence")
+
+    def test_rollback_after_actual_ticket(self):
+        self._assert_rollback_and_retry("ticket")
+
+    def test_rollback_after_promotion_association(self):
+        self._assert_rollback_and_retry("association")
+
+    def test_rollback_after_intent_transition(self):
+        self._assert_rollback_and_retry("intent")
+
+    def test_post_commit_index_failure_preserves_one_ticket_and_one_receipt(self):
+        mid, raw = self._message()
+        self.commit()
+        self.fixture_committed = True
+
+        def fetch(account):
+            mail = PendingIntakeMail.from_parsed_mail(InboundMail(raw, account, append_to="HD Ticket"))
+            mail._intake = _synthetic_intake.get()
+            return [mail]
+
+        def fail_index(ticket):
+            self.assertEqual(str(ticket.name), self._ticket_names()[0])
+            self.assertEqual(frappe.db.get_value(RECEIPT, {"event_key": f"M:{mid}"}, "result_state"), "Promoted")
+            raise RuntimeError("synthetic indexing failure after commit")
+
+        with (
+            patch.object(TelectroEmailAccount, "get_inbound_mails", fetch),
+            patch.object(frappe.db, "commit", side_effect=self.commit),
+            patch.object(HDTicket, "update_search_index", autospec=True, side_effect=fail_index) as index,
+        ):
+            self.account.receive()
+            self.account.receive()
+            index.assert_called_once()
+        self.assertEqual(len(self._ticket_names()), 1)
+        self.assertEqual(len(self._received(mid)), 1)
+        self.assertEqual(frappe.db.count(RECEIPT, {"event_key": f"M:{mid}"}), 1)
+
+
+    def _technician(self, label, *teams):
+        user = frappe.get_doc({
+            "doctype": "User",
+            "email": f"{label}-{self.key}@example.invalid",
+            "first_name": label,
+            "user_type": "System User",
+            "send_welcome_email": 0,
+            "roles": [{"role": role} for role in ("Agent", "TELECTRO-POC Role - Tech")],
+        }).insert()
+        self.fixture_documents.insert(0, ("User", user.name))
+        for team in teams:
+            doc = frappe.get_doc({
+                "doctype": "HD Team Member", "user": user.name,
+                "parent": team, "parenttype": "HD Team", "parentfield": "users",
+            })
+            doc.set_new_name()
+            doc.db_insert()
+            if not hasattr(self, "fixture_team_members"):
+                self.fixture_team_members = []
+            self.fixture_team_members.append(doc.name)
+        self.assertNotIn("System Manager", frappe.get_roles(user.name))
+        return user.name
+
+    def _fallback_message(self):
+        facts = _synthetic_intake.get()
+        token = _synthetic_intake.set(replace(
+            facts, ordinary_support_confirmed=True, general_support_customer=self.relationship.erp_customer,
+        ))
+        self.addCleanup(_synthetic_intake.reset, token)
+        _, raw = self._mime(body=body(
+            customer=self.relationship.customer_labels[0], service_area="6",
+            description="The security camera recording is unavailable.",
+        ), attachment=True)
+        comm = self._receive(raw)
+        return frappe.get_doc(PENDING_INTAKE, comm.reference_name).promoted_ticket
+
+    def test_fallback_list_and_detail_are_scoped_to_non_privileged_team_members(self):
+        eligible = self._technician("eligible", "Helpdesk Team")
+        unrelated = self._technician("unrelated", "CCTV")
+        ticket = self._fallback_message()
+        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, (
+            "agent_group", "custom_service_area", "custom_contextual_assignment_hold",
+        )), ("Helpdesk Team", "", 1))
+        for user, permitted in ((eligible, True), (unrelated, False)):
+            with self.subTest(user=user):
+                frappe.set_user(user)
+                self.assertEqual(bool(frappe.get_list("HD Ticket", filters={"name": ticket}, pluck="name")), permitted)
+                self.assertEqual(frappe.has_permission("HD Ticket", "read", doc=ticket), permitted)
+                if permitted:
+                    self.assertEqual(str(customer_ticket_api_guard.get_one(ticket)["name"]), str(ticket))
+                else:
+                    with self.assertRaises(frappe.PermissionError):
+                        customer_ticket_api_guard.get_one(ticket)
+
+    def test_classified_coverage_restricts_team_members_consistently(self):
+        eligible = self._technician("covered", "CCTV")
+        other = self._technician("not-covered", "CCTV")
+        frappe.get_doc({
+            "doctype": "TELECTRO Service Coverage", "enabled": 1, "coverage_scope": "Customer",
+            "customer": self.relationship.erp_customer, "service_area": "CCTV", "user": eligible,
+            "coverage_role": "Eligible",
+        }).insert()
+        _, raw = self._message()
+        name = self._receive(raw).reference_name
+        ticket = frappe.db.get_value(PENDING_INTAKE, name, "promoted_ticket")
+        for user, permitted in ((eligible, True), (other, False)):
+            frappe.set_user(user)
+            self.assertEqual(bool(frappe.get_list("HD Ticket", filters={"name": ticket}, pluck="name")), permitted)
+            self.assertEqual(frappe.has_permission("HD Ticket", "read", doc=ticket), permitted)
+        with (
+            patch.dict(frappe.conf, {"telectro_assignment_history_capture": 0}),
+            patch.object(frappe.db, "commit") as completion,
+        ):
+            self.assertEqual(telectro_claim_ticket(ticket), {"ok": 0, "reason": "not_authorized"})
+            frappe.set_user(eligible)
+            self.assertEqual(telectro_claim_ticket(ticket)["assigned_to"], eligible)
+            completion.assert_called_once()
+
+
+    def _employee(self, user):
+        employee = frappe.get_doc({
+            "doctype": "Employee",
+            "first_name": user.split("@")[0],
+            "gender": frappe.db.get_value("Gender", {}, "name"),
+            "company": frappe.db.get_value("Company", {}, "name"),
+            "date_of_birth": "1990-01-01",
+            "date_of_joining": "2020-01-01",
+            "user_id": user,
+            "create_user_permission": 0,
+            "status": "Active",
+        }).insert()
+        self.fixture_documents.insert(0, ("Employee", employee.name))
+        return employee
+
+    def test_non_privileged_fallback_claim_captures_one_active_episode(self):
+        user = self._technician("claimant", "Helpdesk Team")
+        employee = self._employee(user)
+        ticket = str(self._fallback_message())
+        frappe.set_user(user)
+        with (
+            patch.dict(frappe.conf, {"telectro_assignment_history_capture": 1}),
+            patch.object(frappe.db, "commit") as completion,
+        ):
+            result = telectro_claim_ticket(ticket)
+        self.assertEqual(result, {"ok": 1, "ticket": ticket, "assigned_to": user})
+        completion.assert_called_once()
+        self.assertEqual(frappe.get_all("ToDo", filters={
+            "reference_type": "HD Ticket", "reference_name": ticket, "status": "Open",
+        }, pluck="allocated_to"), [user])
+        history = frappe.get_all("TELECTRO Ticket Assignment History", filters={
+            "ticket": ticket, "state": "Active",
+        }, fields=["ticket", "technician_user", "employee", "company"])
+        self.assertEqual(history, [{
+            "ticket": ticket, "technician_user": user, "employee": employee.name, "company": employee.company,
+        }])
+
+
+    def _assert_temporal_episode(self, ticket, worker, employee):
+        episode = _active(ticket, worker)
+        self.assertIsNotNone(episode)
+        self.assertEqual((episode.ticket, episode.technician_user, episode.employee, episode.company),
+                         (ticket, worker, employee.name, employee.company))
+        start = episode.effective_start
+        end = start + timedelta(minutes=1)
+        self.assertTrue(covers_booking_interval(start, end, [(start, end)], evaluated_at=end))
+        self.assertFalse(covers_booking_interval(
+            start - timedelta(seconds=1), end, [(start, end)], evaluated_at=end,
+        ))
+        return episode
+
+    def test_first_claim_wins_across_independent_connections_and_preserves_episode(self):
+        first = self._technician("first", "Helpdesk Team")
+        second = self._technician("second", "Helpdesk Team")
+        employees = {worker: self._employee(worker) for worker in (first, second)}
+        ticket = str(self._fallback_message())
+        self.commit()
+        self.fixture_committed = True
+        barrier = Barrier(2)
+
+        def claim(user):
+            frappe.init(site="frontend", force=True)
+            frappe.connect()
+            frappe.set_user(user)
+            try:
+                connection = frappe.db.sql("SELECT CONNECTION_ID()")[0][0]
+                with patch.dict(frappe.conf, {"telectro_assignment_history_capture": 1}):
+                    barrier.wait(timeout=10)
+                    return connection, telectro_claim_ticket(ticket)
+            finally:
+                frappe.db.rollback()
+                frappe.destroy()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(claim, worker) for worker in (first, second)]
+            results = [future.result(timeout=25) for future in futures]
+        self.assertEqual(len({connection for connection, _ in results}), 2)
+        frappe.db.rollback()
+        successes = [result for _, result in results if result["ok"]]
+        self.assertEqual(len(successes), 1)
+        owner = successes[0]["assigned_to"]
+        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, "_assign"), json.dumps([owner]))
+        self.assertEqual(frappe.get_all("ToDo", filters={
+            "reference_type": "HD Ticket", "reference_name": ticket, "status": "Open",
+        }, pluck="allocated_to"), [owner])
+        self.assertEqual(frappe.db.count("TELECTRO Ticket Assignment History", {"ticket": ticket}), 1)
+        self.assertEqual(frappe.db.count("TELECTRO Assignment Capture Receipt", {"ticket": ticket}), 1)
+        self.assertEqual(frappe.db.count("TELECTRO Task Notification Intent", {"ticket": ticket}), 1)
+        self._assert_temporal_episode(ticket, owner, employees[owner])
+
+    def test_ordinary_capture_enabled_claim_uses_same_numeric_ticket_contract(self):
+        worker = self._technician("ordinary", "PABX")
+        employee = self._employee(worker)
+        frappe.get_doc({
+            "doctype": "TELECTRO Assignment Policy", "enabled": 1, "coverage_scope": "Customer",
+            "customer": self.relationship.erp_customer, "service_area": "PABX",
+            "assignment_mode": "True Pool",
+        }).insert()
+        ticket = frappe.get_doc({
+            "doctype": "HD Ticket", "subject": "Synthetic ordinary Claim", "raised_by": self.sender,
+            "email_account": "PABX", "custom_customer": self.relationship.erp_customer,
+            "customer": self.relationship.hd_customer, "contact": self.relationship.contact,
+            "custom_fulfilment_party": "Telectro", "ticket_type": "Service Request",
+        }).insert()
+        name = str(ticket.name)
+        self.assertFalse(frappe.db.exists(PENDING_INTAKE, {"promoted_ticket": name}))
+        frappe.set_user(worker)
+        with (
+            patch.dict(frappe.conf, {"telectro_assignment_history_capture": 1}),
+            patch.object(frappe.db, "commit") as completion,
+        ):
+            self.assertEqual(telectro_claim_ticket(name), {"ok": 1, "ticket": name, "assigned_to": worker})
+        completion.assert_called_once()
+        self._assert_temporal_episode(name, worker, employee)
+
+
+    def test_classification_preserves_claim_and_controlled_transfer_changes_owner(self):
+        owner = self._technician("classifying", "Helpdesk Team", "CCTV", "PABX")
+        replacement = self._technician("replacement", "SIM")
+        employees = {worker: self._employee(worker) for worker in (owner, replacement)}
+        ticket = str(self._fallback_message())
+        facts = _synthetic_intake.get()
+        token = _synthetic_intake.set(replace(facts, entitlements=(
+            *facts.entitlements,
+            ServiceEntitlement(self.relationship.erp_customer, "SIM", True),
+            ServiceEntitlement(self.relationship.erp_customer, "PABX", False),
+        )))
+        self.addCleanup(_synthetic_intake.reset, token)
+
+        def classify(area):
+            doc = frappe.get_doc("HD Ticket", ticket)
+            doc.custom_service_area = area
+            doc.save()
+
+        def assignment():
+            return frappe.db.get_value("HD Ticket", ticket, ("_assign", "agent_group", "custom_service_area"))
+
+        def open_todos():
+            return frappe.get_all("ToDo", filters={
+                "reference_type": "HD Ticket", "reference_name": ticket, "status": "Open",
+            }, fields=["name", "allocated_to"])
+
+        frappe.set_user(owner)
+        with self.assertRaisesRegex(frappe.PermissionError, "Claim the managed Ticket"):
+            classify("CCTV")
+        with (
+            patch.dict(frappe.conf, {"telectro_assignment_history_capture": 1}),
+            patch.object(frappe.db, "commit") as completion,
+            patch("telephony.telectro_claim._notify_controlled_handoff_receiver"),
+        ):
+            self.assertEqual(telectro_claim_ticket(ticket)["ok"], 1)
+            started = self._assert_temporal_episode(ticket, owner, employees[owner])
+            todos = open_todos()
+            self.assertEqual(len(todos), 1)
+            classify("CCTV")
+            self.assertEqual(assignment(), (json.dumps([owner]), "CCTV", "CCTV"))
+            self.assertEqual(open_todos(), todos)
+            self.assertEqual(self._assert_temporal_episode(ticket, owner, employees[owner]), started)
+            for area in ("SIM", "PABX", "Data Request"):
+                with self.subTest(area=area), self.assertRaises(frappe.PermissionError):
+                    classify(area)
+                self.assertEqual(assignment(), (json.dumps([owner]), "CCTV", "CCTV"))
+                self.assertEqual(open_todos(), todos)
+            frappe.set_user("Administrator")
+            self.assertEqual(telectro_handoff_ticket(ticket, owner, "Test ineligible destination", "SIM"),
+                             {"ok": 0, "reason": "destination_not_eligible"})
+            cursors = self._rule_cursors("CCTV", "SIM")
+            self.assertEqual(telectro_handoff_ticket(ticket, replacement, "Test approved transfer", "SIM")["ok"], 1)
+            self.assertEqual(assignment(), (json.dumps([replacement]), "SIM", "SIM"))
+            self.assertEqual([row.allocated_to for row in open_todos()], [replacement])
+            self.assertEqual(frappe.db.get_value("ToDo", todos[0].name, "status"), "Cancelled")
+            ended = frappe.get_doc("TELECTRO Ticket Assignment History", started.name)
+            self.assertEqual(ended.state, "Closed")
+            following = self._assert_temporal_episode(ticket, replacement, employees[replacement])
+            self.assertEqual((ended.effective_end, ended.end_event_id),
+                             (following.effective_start, following.start_event_id))
+            self.assertTrue(covers_booking_interval(
+                ended.effective_start, ended.effective_end,
+                [(ended.effective_start, ended.effective_end)], evaluated_at=ended.effective_end,
+            ))
+            self.assertEqual(frappe.db.count("TELECTRO Ticket Assignment History", {"ticket": ticket}), 2)
+            self.assertEqual(frappe.db.count("TELECTRO Assignment Capture Receipt", {"ticket": ticket}), 1)
+            self.assertEqual(frappe.db.count("TELECTRO Assignment Handoff Log", {"ticket": ticket}), 1)
+            self.assertEqual(self._rule_cursors("CCTV", "SIM"), cursors)
+            self.assertEqual(telectro_handoff_ticket(ticket, replacement, "Repeated handoff", "SIM"),
+                             {"ok": 0, "reason": "already_assigned_to_user", "ticket": ticket,
+                              "to_user": replacement})
+            self.assertEqual(frappe.db.count("TELECTRO Assignment Handoff Log", {"ticket": ticket}), 1)
+        self.assertEqual(completion.call_count, 2)
+
+    def _rule_cursors(self, *teams):
+        return tuple(frappe.db.get_value(
+            "Assignment Rule", frappe.db.get_value("HD Team", team, "assignment_rule"), "last_user",
+        ) for team in teams)
+
+    def _assert_transfer_state(self, ticket, owner, team, area, removed=None):
+        row = frappe.db.get_value("HD Ticket", ticket, ("_assign", "agent_group", "custom_service_area"))
+        self.assertEqual(row, (json.dumps([owner]), team, area))
+        todos = frappe.get_all("ToDo", filters={
+            "reference_type": "HD Ticket", "reference_name": ticket,
+        }, fields=["name", "allocated_to", "status"])
+        self.assertEqual([todo.allocated_to for todo in todos if todo.status == "Open"], [owner])
+        if removed:
+            self.assertEqual([todo.status for todo in todos if todo.allocated_to == removed], ["Cancelled"])
+        return todos
+
+    def test_failed_transfer_after_handoff_log_restores_original_owner_classification_and_history(self):
+        owner = self._technician("rollback-owner", "Helpdesk Team")
+        recipient = self._technician("rollback-recipient", "CCTV")
+        employee = self._employee(owner)
+        self._employee(recipient)
+        ticket = str(self._fallback_message())
+
+        def fail_after_handoff(**kwargs):
+            self._assert_transfer_state(ticket, recipient, "CCTV", "CCTV", removed=owner)
+            self.assertEqual(frappe.db.count("TELECTRO Assignment Handoff Log", {"ticket": ticket}), 1)
+            self.assertEqual(frappe.db.count("TELECTRO Ticket Assignment History", {"ticket": ticket}), 2)
+            raise RuntimeError("synthetic failure after handoff")
+
+        with (
+            patch.dict(frappe.conf, {"telectro_assignment_history_capture": 1}),
+            patch.object(frappe.db, "commit", side_effect=self.commit) as completion,
+            patch("telephony.telectro_claim._notify_controlled_handoff_receiver", side_effect=fail_after_handoff),
+        ):
+            frappe.set_user(owner)
+            self.assertEqual(telectro_claim_ticket(ticket)["ok"], 1)
+            self.fixture_committed = True
+            before = self._assert_transfer_state(ticket, owner, "Helpdesk Team", "")
+            episode = self._assert_temporal_episode(ticket, owner, employee)
+            self.assertEqual(telectro_handoff_ticket(ticket, recipient, "Unauthorized", "CCTV"),
+                             {"ok": 0, "reason": "not_permitted"})
+            frappe.set_user("Administrator")
+            with self.assertRaisesRegex(RuntimeError, "synthetic failure after handoff"):
+                telectro_handoff_ticket(ticket, recipient, "Inject rollback", "CCTV")
+            completion.assert_called_once()
+            self.assertEqual(self._assert_transfer_state(ticket, owner, "Helpdesk Team", ""), before)
+            self.assertEqual(self._assert_temporal_episode(ticket, owner, employee), episode)
+            self.assertEqual(frappe.db.count("TELECTRO Ticket Assignment History", {"ticket": ticket}), 1)
+            self.assertEqual(frappe.db.count("TELECTRO Assignment Capture Receipt", {"ticket": ticket}), 1)
+            self.assertEqual(frappe.db.count("TELECTRO Assignment Handoff Log", {"ticket": ticket}), 0)
+
+    def test_capture_disabled_managed_and_ordinary_handoffs_stay_single_owner_on_native_save(self):
+        first = self._technician("ordinary-first", "Helpdesk Team", "PABX")
+        second = self._technician("ordinary-second", "Helpdesk Team", "PABX")
+        managed = str(self._fallback_message())
+        frappe.get_doc({
+            "doctype": "TELECTRO Assignment Policy", "enabled": 1, "coverage_scope": "Customer",
+            "customer": self.relationship.erp_customer, "service_area": "PABX",
+            "assignment_mode": "True Pool",
+        }).insert()
+        ordinary = str(frappe.get_doc({
+            "doctype": "HD Ticket", "subject": "Synthetic ordinary transfer", "raised_by": self.sender,
+            "email_account": "PABX", "customer": self.relationship.hd_customer,
+            "custom_customer": self.relationship.erp_customer, "contact": self.relationship.contact,
+            "custom_fulfilment_party": "Telectro", "ticket_type": "Service Request",
+        }).insert().name)
+        for ticket, team, area in ((managed, "Helpdesk Team", ""), (ordinary, "PABX", "PABX")):
+            with (
+                self.subTest(team=team),
+                patch.dict(frappe.conf, {"telectro_assignment_history_capture": 0}),
+                patch.object(frappe.db, "commit") as completion,
+                patch("telephony.telectro_claim._notify_controlled_handoff_receiver"),
+            ):
+                frappe.set_user(first)
+                self.assertEqual(telectro_claim_ticket(ticket)["ok"], 1)
+                frappe.set_user("Administrator")
+                self._assert_transfer_state(ticket, first, team, area)
+                self.assertEqual(telectro_handoff_ticket(ticket, second, "Test transfer")["ok"], 1)
+                frappe.get_doc("HD Ticket", ticket).save()
+                self._assert_transfer_state(ticket, second, team, area, removed=first)
+                self.assertEqual(completion.call_count, 2)
+                self.assertEqual(frappe.db.count("TELECTRO Ticket Assignment History", {"ticket": ticket}), 0)
+                self.assertEqual(frappe.db.count("TELECTRO Assignment Handoff Log", {"ticket": ticket}), 1)
+
+    def _external_user(self, role, email):
+        return frappe.get_doc({
+            "doctype": "User", "email": email, "first_name": role,
+            "user_type": "Website User", "send_welcome_email": 0, "roles": [{"role": role}],
+        }).insert().name
+
+    def test_external_users_cannot_claim_but_own_customer_keeps_ticket_access(self):
+        ticket = str(self._fallback_message())
+        customer = self._external_user("Customer", self.sender)
+        unrelated_customer = self._external_user("Customer", f"unrelated-{self.sender}")
+        partner = self._external_user("TELECTRO-POC Role - Partner", f"partner-{self.sender}")
+        contact = frappe.get_doc("Contact", self.relationship.contact)
+        contact.append("links", {"link_doctype": "HD Customer", "link_name": self.relationship.hd_customer})
+        contact.save()
+        for user in (customer, unrelated_customer, partner):
+            frappe.set_user(user)
+            self.assertEqual(telectro_claim_ticket(ticket), {"ok": 0, "reason": "not_authorized"})
+            actual = frappe.get_list("HD Ticket", filters={"name": ticket}, pluck="name")
+            self.assertEqual(bool(actual), user == customer)
+            if user == customer:
+                self.assertEqual(str(customer_ticket_api_guard.get_one(ticket, is_customer_portal=True)["name"]), ticket)
+            else:
+                with self.assertRaises(frappe.PermissionError):
+                    customer_ticket_api_guard.get_one(ticket, is_customer_portal=True)
+
+    def _evidence_ticket(self, *, text_attachment=None, binary_attachment=None):
+        original_id, raw = self._message(complete=False)
+        if text_attachment is not None:
+            message = BytesParser(policy=policy.default).parsebytes(raw)
+            for part in list(message.iter_attachments()):
+                message.get_payload().remove(part)
+            message.add_attachment(text_attachment, filename=f"{self.key}.txt")
+            raw = message.as_bytes()
+        original = self._receive(raw)
+        correction_id, correction = self._mime(
+            reply_to=original_id, body="Business Impact: A necessary camera is unavailable.",
+            attachment=True,
+        )
+        if binary_attachment is not None:
+            message = BytesParser(policy=policy.default).parsebytes(correction)
+            for part in list(message.iter_attachments()):
+                message.get_payload().remove(part)
+            message.add_attachment(binary_attachment, maintype="application", subtype="octet-stream",
+                                   filename=f"{self.key}.bin")
+            correction = message.as_bytes()
+        accepted = self._receive(correction)
+        pending = frappe.get_doc(PENDING_INTAKE, original.reference_name)
+        return str(pending.promoted_ticket), pending, original, accepted, original_id, correction_id
+
+    def test_ticket_activity_and_download_scope_preserve_private_original_evidence(self):
+        authorized = self._technician("evidence", "CCTV")
+        unrelated = self._technician("no-evidence", "Helpdesk Team")
+        customer = self._external_user("Customer", self.sender)
+        partner = self._external_user("TELECTRO-POC Role - Partner", f"partner-{self.sender}")
+        contact = frappe.get_doc("Contact", self.relationship.contact)
+        contact.append("links", {"link_doctype": "HD Customer", "link_name": self.relationship.hd_customer})
+        contact.save()
+        text_body = f"Original submission café {self.key}\n"
+        binary_body = b"\x00\xff\x80\xfe\r\n" + self.key.encode()
+        ticket, pending, original, correction, _, _ = self._evidence_ticket(
+            text_attachment=text_body, binary_attachment=binary_body,
+        )
+        files = [self._file(communication) for communication in (original, correction)]
+        _, unrelated_raw = self._message(complete=False)
+        other_file = self._file(self._receive(unrelated_raw))
+        _, denied_raw = self._mime(reply_to=original.message_id, author="unverified@example.invalid",
+                                   body="Private review attachment.", attachment=True)
+        denied = self._receive(denied_raw)
+        self.assertEqual(frappe.db.get_value(
+            RECEIPT, {"communication": denied.name}, "disposition",
+        ), "Private Evidence")
+        private_review_file = self._file(denied)
+        self.assertEqual(len({file.name for file in files}), 2)
+
+        frappe.set_user(customer)
+        customer_message = frappe.get_doc({
+            "doctype": "Communication", "communication_type": "Communication",
+            "communication_medium": "Email", "sent_or_received": "Received", "sender": customer,
+            "subject": "Customer-visible follow-up", "content": "Customer-visible follow-up.",
+            "reference_doctype": "HD Ticket", "reference_name": ticket,
+        }).insert(ignore_permissions=True)
+        self.assertEqual(customer_message.custom_telectro_audience, "Customer")
+
+        frappe.set_user(authorized)
+        activity = customer_ticket_api_guard.get_ticket_activities(ticket)
+        evidence = activity["managed_submission"]
+        self.assertEqual({row.file_id for row in evidence["attachments"]}, {file.name for file in files})
+        self.assertIn({"label": "Business impact", "value": "A necessary camera is unavailable."},
+                      evidence["fields"])
+        self.assertNotIn("/private/", str(evidence))
+        self.assertNotIn(pending.name, str(evidence))
+        self.assertFalse(frappe.has_permission(PENDING_INTAKE, "read", doc=pending.name))
+        receipt = frappe.db.get_value(RECEIPT, {"communication": original.name}, "name")
+        self.assertFalse(frappe.has_permission(RECEIPT, "read", doc=receipt))
+        self.assertFalse(frappe.has_permission("Communication", "read", doc=original.name))
+        self.assertFalse(frappe.has_permission("File", "read", doc=files[0].name))
+        self.assertEqual(frappe.get_list("File", filters={"name": files[0].name}, pluck="name"), [])
+        self.assertTrue(require_ticket_realtime_access(ticket, "helpdesk_ticket"))
+        self.assertTrue(require_ticket_realtime_access(ticket, "native_doc"))
+        with patch.dict(frappe.form_dict, {"fid": files[0].name}), self.assertRaises(Forbidden):
+            download_private_file(files[0].file_url)
+        for original_file, expected, mime in zip(files, (text_body.encode(), binary_body),
+                                                  ("text/plain", "application/octet-stream")):
+            download_submission_attachment(ticket, original_file.name)
+            response = build_response()
+            self.assertEqual(response.status_code, 200)
+            disposition, options = parse_options_header(response.headers["Content-Disposition"])
+            self.assertEqual((disposition, options["filename"]), ("attachment", original_file.file_name))
+            self.assertEqual(response.mimetype, mime)
+            self.assertEqual(response.content_length, len(expected))
+            self.assertEqual(sha256(response.get_data()).hexdigest(), sha256(expected).hexdigest())
+            self.assertEqual(response.get_data(), expected)
+            self.assertEqual(Path(original_file.get_full_path()).read_bytes(), expected)
+        for disallowed_file in (other_file, private_review_file):
+            with self.assertRaises(frappe.PermissionError):
+                download_submission_attachment(ticket, disallowed_file.name)
+
+        for outsider in (unrelated, customer, partner, "Guest"):
+            frappe.set_user(outsider)
+            with self.assertRaises(frappe.PermissionError):
+                download_submission_attachment(ticket, files[0].name)
+            with self.assertRaises(frappe.PermissionError):
+                require_ticket_realtime_access(ticket, "native_doc")
+            if outsider == customer:
+                self.assertTrue(require_ticket_realtime_access(ticket, "helpdesk_ticket"))
+                detail = customer_ticket_api_guard.get_one(ticket, is_customer_portal=True)
+                self.assertNotIn("managed_submission", detail)
+                activities = customer_ticket_api_guard.get_ticket_activities(ticket)
+                self.assertNotIn("managed_submission", activities)
+                self.assertEqual([row["name"] for row in activities["communications"]], [customer_message.name])
+            else:
+                with self.assertRaises(frappe.PermissionError):
+                    require_ticket_realtime_access(ticket, "helpdesk_ticket")
+        self.assertEqual(frappe.db.get_value("Communication", original.name, "reference_name"), pending.name)
+        self.assertEqual(frappe.db.get_value("File", files[0].name, "attached_to_name"), original.name)
+
+    def test_historical_anchors_current_authority_and_managed_search(self):
+        owner = self._technician("reply-owner", "CCTV")
+        unrelated = self._technician("reply-unrelated", "Helpdesk Team")
+        ticket, pending, original, correction, original_id, correction_id = self._evidence_ticket()
+        frappe.set_user(owner)
+        with patch.object(frappe.db, "commit"):
+            self.assertEqual(telectro_claim_ticket(ticket)["ok"], 1)
+        frappe.set_user("Administrator")
+        before = self._assert_transfer_state(ticket, owner, "CCTV", "CCTV")
+        first_id, first_raw = self._mime(
+            reply_to=original_id, body="Private operational reply.",
+        )
+        ticket_doc = frappe.get_doc("HD Ticket", ticket)
+        waiting = frappe.db.get_value("HD Ticket Status", {"category": "Paused"}, "name")
+        self.assertTrue(waiting)
+        frappe.db.set_value("HD Ticket", ticket, {"status": waiting, "status_category": "Paused"})
+        first = self._receive(first_raw)
+        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, "status"), ticket_doc.default_open_status)
+        self.assertEqual(self._receive(first_raw).name, first.name)
+        self.assertEqual(str(first.reference_name), ticket)
+        self.assertFalse(first.in_reply_to)
+        _, raw = self._mime(
+            reply_to=correction_id, body="More details.", headers={"References": f"<{original_id}>"},
+        )
+        follow = self._receive(raw)
+        self.assertEqual(str(follow.reference_name), ticket)
+        self.assertFalse(follow.in_reply_to)
+        _, raw = self._mime(
+            reply_to=first_id, body="Reply to the promoted Ticket.", headers={"References": f"<{correction_id}>"},
+        )
+        chained = self._receive(raw)
+        self.assertEqual((str(chained.reference_name), chained.in_reply_to), (ticket, first.name))
+        _, next_raw = self._mime(
+            body="References-only follow-up.", headers={"References": f"<{chained.message_id}>"},
+        )
+        subsequent = self._receive(next_raw)
+        self.assertEqual((str(subsequent.reference_name), subsequent.in_reply_to), (ticket, chained.name))
+        self.assertEqual(self._ticket_names(), [ticket])
+        self.assertEqual(self._assert_transfer_state(ticket, owner, "CCTV", "CCTV"), before)
+        self.assertNotEqual(first.custom_telectro_audience, "Customer")
+        self.assertEqual(frappe.db.get_value(RECEIPT, {"communication": original.name}, "result_state"),
+                         "Awaiting Clarification")
+        self.assertEqual(frappe.db.get_value(RECEIPT, {"communication": correction.name}, "result_state"),
+                         "Promoted")
+
+        facts = _synthetic_intake.get()
+        token = _synthetic_intake.set(replace(facts, entitlements=(
+            ServiceEntitlement(self.relationship.erp_customer, "CCTV", False),
+        )))
+        try:
+            _, denied_raw = self._mime(reply_to=original_id, body="Denied reply.")
+            denied = self._receive(denied_raw)
+        finally:
+            _synthetic_intake.reset(token)
+        self.assertEqual(denied.reference_doctype, PENDING_INTAKE)
+        self.assertNotEqual(denied.reference_name, pending.name)
+        self.assertEqual(self._assert_transfer_state(ticket, owner, "CCTV", "CCTV"), before)
+
+        with TemporaryDirectory() as directory:
+            index = HelpdeskSearch()
+            index.db_path = str(Path(directory) / "helpdesk.db")
+            index._ensure_fts_table()
+            self.assertIsNone(index.prepare_document(frappe.get_doc("Communication", first.name)))
+            _index_documents(index, [index.prepare_document(frappe.get_doc("HD Ticket", ticket))])
+            with patch("helpdesk.search_sqlite.HelpdeskSearch", return_value=index):
+                for user, allowed in ((owner, True), (unrelated, False)):
+                    frappe.set_user(user)
+                    result = helpdesk_search_api.search("recording")
+                    self.assertEqual(any(str(row["name"]) == ticket for row in result["results"]), allowed)
+
+
+    def test_managed_reply_rejects_wrong_parent_type_identity_and_conflicting_anchors(self):
+        ticket, pending, _, _, original_id, _ = self._evidence_ticket()
+        other_ticket, _, _, _, other_id, _ = self._evidence_ticket()
+        self.assertNotEqual(other_ticket, ticket)
+        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, "subject"),
+                         frappe.db.get_value("HD Ticket", other_ticket, "subject"))
+        _, unanchored = self._mime(body="Unanchored follow-up.")
+        private_evidence = self._receive(unanchored)
+        self.assertEqual(private_evidence.reference_doctype, PENDING_INTAKE)
+        self.assertNotEqual(private_evidence.reference_name, pending.name)
+
+        first_id, first_raw = self._mime(reply_to=original_id, body="Authorized reply.")
+        first = self._receive(first_raw)
+        original_reference = {"reference_doctype": first.reference_doctype, "reference_name": ticket}
+        for doctype, target in (("HD Ticket", other_ticket), ("HD Ticket", f"0{ticket}"),
+                                ("HD Ticket", f"{ticket}-invalid"), (PENDING_INTAKE, ticket)):
+            with self.subTest(doctype=doctype, target=target):
+                frappe.db.set_value("Communication", first.name, {
+                    "reference_doctype": doctype, "reference_name": target,
+                })
+                try:
+                    _, raw = self._mime(reply_to=first_id, body="Wrong parent.")
+                    communication = self._receive(raw)
+                    self.assertEqual(communication.reference_doctype, PENDING_INTAKE)
+                    self.assertNotEqual(communication.reference_name, pending.name)
+                    self.assertFalse(communication.in_reply_to)
+                finally:
+                    frappe.db.set_value("Communication", first.name, original_reference)
+        _, raw = self._mime(reply_to=first_id, body="Conflicting anchors.",
+                            headers={"References": f"<{original_id}> <{other_id}>"})
+        communication = self._receive(raw)
+        self.assertEqual(communication.reference_doctype, PENDING_INTAKE)
+        self.assertNotEqual(communication.reference_name, pending.name)
+        self.assertEqual(set(self._ticket_names()), {ticket, other_ticket})
+
+    def test_managed_reply_rechecks_delegation_customer_and_receiving_scope(self):
+        ticket, pending, _, _, original_id, _ = self._evidence_ticket()
+        facts = _synthetic_intake.get()
+        delegate = f"delegate-{self.key}@example.invalid"
+        valid_sender = VerifiedSender(delegate, (self.relationship,), authorized_contact=self.relationship.contact)
+        mismatched_customer = replace(self.relationship, hd_customer="different-hd-customer")
+        cases = (
+            (replace(facts, sender=valid_sender), delegate, True),
+            (replace(facts, sender=replace(valid_sender, authorized_contact=None)), delegate, False),
+            (replace(facts, sender=replace(valid_sender, relationships=(mismatched_customer,))), delegate, False),
+            (facts, delegate, False),
+            (replace(facts, receiving=(facts.receiving[0], "wrong folder"),
+                     enrollment=replace(facts.enrollment, folder="wrong folder")), self.sender, False),
+        )
+        for scenario, author, allowed in cases:
+            with self.subTest(allowed=allowed, author=author):
+                token = _synthetic_intake.set(scenario)
+                try:
+                    _, raw = self._mime(reply_to=original_id, author=author, body="Additional context.")
+                    communication = self._receive(raw)
+                finally:
+                    _synthetic_intake.reset(token)
+                if allowed:
+                    self.assertEqual((communication.reference_doctype, str(communication.reference_name)),
+                                     ("HD Ticket", ticket))
+                else:
+                    self.assertEqual(communication.reference_doctype, PENDING_INTAKE)
+                    self.assertNotEqual(communication.reference_name, pending.name)
+                    self.assertFalse(communication.in_reply_to)
+        self.assertEqual(self._ticket_names(), [ticket])

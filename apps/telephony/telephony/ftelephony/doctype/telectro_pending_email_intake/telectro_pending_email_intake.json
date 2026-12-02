@@ -52,7 +52,8 @@
       "label": "Promoted Ticket",
       "fieldtype": "Link",
       "read_only": 1,
-      "options": "HD Ticket"
+      "options": "HD Ticket",
+      "unique": 1
     }
   ],
   "index_web_pages_for_search": 0,

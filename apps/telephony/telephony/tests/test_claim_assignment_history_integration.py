@@ -51,6 +51,11 @@ class TestClaimHistoryIntegration(unittest.TestCase):
         history._lock_ticket = Mock()
         p2 = patch.dict(sys.modules, {"telephony.time_booking_assignment_history": history})
         p2.start(); self.addCleanup(p2.stop)
+        unmanaged = patch.dict(sys.modules, {
+            "telephony.managed_ticket_promotion": types.SimpleNamespace(promoted_pending=lambda ticket: None),
+        })
+        unmanaged.start()
+        self.addCleanup(unmanaged.stop)
         self.lock = history._lock_ticket
         self.assign = '["tech"]'
         self.claimed = True

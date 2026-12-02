@@ -5,9 +5,11 @@ Tests simulate conditional-update contention, not live MariaDB concurrency.
 import ast
 import copy
 import json
+import sys
+from types import SimpleNamespace
 from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from telephony import time_booking_assignment_capture as capture
 from telephony import time_booking_assignment_history as history
@@ -97,6 +99,11 @@ class TestClaimCaptureRecorderIntegration(unittest.TestCase):
         self.fixture = recorder_fixture.TestAssignmentCaptureRecorder()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
+        unmanaged = patch.dict(sys.modules, {
+            "telephony.managed_ticket_promotion": SimpleNamespace(promoted_pending=lambda ticket: None),
+        })
+        unmanaged.start()
+        self.addCleanup(unmanaged.stop)
         self.db = ClaimDB()
         self.fixture.db = self.db
         self.f = self.fixture.f

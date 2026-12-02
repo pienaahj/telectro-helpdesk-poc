@@ -1,9 +1,11 @@
 import frappe
 
+from telephony.structured_email_intake import managed_receive_boundary
+
 MAX_MAILS_PER_ACCOUNT = 25
 
 # Bump this any time you change logic so you can confirm the scheduler is running the new code.
-JOB_FINGERPRINT = "2026-03-09-poller-stable-01"
+JOB_FINGERPRINT = "managed-receive-retry-01"
 
 BASE = "telephony:pull_pilot_inboxes"
 
@@ -158,7 +160,11 @@ def run():
 
                     # --- process the mail (this is your existing behavior) ---
                     try:
-                        comm = m.process()
+                        if getattr(m, "uses_inbound_receipts", False):
+                            with managed_receive_boundary():
+                                comm = m.process()
+                        else:
+                            comm = m.process()
                         processed += 1
                         last_comm = getattr(comm, "name", comm)
 

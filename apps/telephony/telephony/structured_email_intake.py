@@ -1,6 +1,7 @@
 """Default-off native email adapter with synthetic-only structured intake."""
 
 import json
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from email.headerregistry import HeaderRegistry
@@ -19,6 +20,7 @@ from telephony.email01_validation import (
     Requirements,
     ServiceEntitlement,
     VerifiedSender,
+    _evaluate_entitlement,
 )
 from telephony.email02_clarification import (
     capture_clarification,
@@ -32,7 +34,9 @@ from telephony.pending_email_replies import (
     PENDING_INTAKE, Thread, accumulate, actionability, can_join, find_thread, parser_findings,
     prior_payload, resolve_submission, stored_submission, unresolved_service_authority,
 )
+from telephony.managed_ticket_promotion import is_managed_ticket, promote_pending, record_promotion
 from telephony.ticket_intake_method import ticket_creation
+from telephony.time_booking_assignment_history import _canonical_ticket_identity, _matches_ticket_identity
 
 
 @dataclass(frozen=True)
@@ -48,6 +52,7 @@ class SyntheticIntake:
     equipment: tuple[EquipmentFact, ...] = ()
     requirements: Requirements = Requirements()
     allow_pending_reply: bool = False
+    allow_promotion: bool = False
     general_support_customer: str | None = None
     ordinary_support_confirmed: bool = False
     uidvalidity: int | None = None
@@ -55,9 +60,38 @@ class SyntheticIntake:
 
 # Only isolated DEV acceptance may inject enrollment and authorization facts.
 _synthetic_intake = ContextVar("telectro_synthetic_structured_email_intake", default=None)
+_receive_owner = ContextVar("telectro_managed_receive_owner", default=None)
+
+
+class _PromotedTicketOutsideSnapshot(frappe.ValidationError):
+    """A current locking read saw the Ticket but this message's snapshot did not."""
+
+
+@contextmanager
+def managed_receive_boundary():
+    """Allow one message rollback only inside a receiving transaction owner."""
+    token = _receive_owner.set(frappe.local.db)
+    try:
+        yield
+    finally:
+        _receive_owner.reset(token)
+
+
+def _clean_receive_transaction():
+    db = frappe.local.db
+    return _receive_owner.get() is db and not (
+        db.transaction_writes or db.before_commit._functions or db.after_commit._functions
+        or db.before_rollback._functions or db.after_rollback._functions
+    )
 
 
 class TelectroEmailAccount(CustomEmailAccount):
+    def receive(self):
+        if _synthetic_intake.get() is None:
+            return super().receive()
+        with managed_receive_boundary():
+            return super().receive()
+
     def get_inbound_mails(self) -> list[InboundMail]:
         mails = super().get_inbound_mails()
         intake = _synthetic_intake.get()
@@ -190,6 +224,29 @@ def _clarification(mail, facts, sender, result, suggestions, *, authorized_reply
     return None, None
 
 
+def _references_document(communication, document):
+    if communication.reference_doctype != document.doctype:
+        return False
+    if document.doctype == "HD Ticket":
+        return _matches_ticket_identity(communication.reference_name, _canonical_ticket_identity(document.name))
+    return communication.reference_name == document.name
+
+
+def _current_route_authorized(ticket, facts):
+    area = ticket.get("custom_service_area")
+    if not area:
+        return facts.ordinary_support_confirmed and facts.general_support_customer == ticket.custom_customer
+    if (
+        area == DATA_REQUEST or area not in facts.enrollment.service_areas
+        or facts.enrollment.dedicated_service_area not in (None, area)
+    ):
+        return False
+    decision, _ = _evaluate_entitlement(
+        facts.entitlements, ticket.custom_customer, area, ticket.get("custom_site_group") or None,
+    )
+    return decision.decision == "allowed"
+
+
 _FINAL_STATE = {
     Outcome.COMPLETE: "Complete Deferred",
     Outcome.PRIVATE_IDENTITY_TRIAGE: "Private Review",
@@ -204,6 +261,25 @@ class PendingIntakeMail(TicketInboundMail):
     uses_inbound_receipts = True
 
     def process(self):
+        can_retry = _clean_receive_transaction()
+        try:
+            return self._process_once()
+        except _PromotedTicketOutsideSnapshot:
+            if not can_retry:
+                raise
+
+        # The first attempt only reserved a receipt. Discard its transaction
+        # and all parsed state; fetch and transport metadata belong to the owner.
+        frappe.db.rollback()
+        attempt = type(self)(
+            self.raw_message, self.email_account, self.uid, self.seen_status, self.append_to,
+        )
+        attempt._intake = self._intake
+        communication = attempt._process_once()
+        self.flags = attempt.flags
+        return communication
+
+    def _process_once(self):
         facts = self._intake
         sender = _authenticated_sender(self, facts)
         delivery = delivery_for(self, facts.receiving, sender, facts.uidvalidity)
@@ -214,15 +290,21 @@ class PendingIntakeMail(TicketInboundMail):
         parsed = result = None
         if not thread.pending and not thread.rejected:
             native_reference = self.reference_document()
-            if native_reference and native_reference.doctype != PENDING_INTAKE:
+            managed_target = (
+                native_reference and native_reference.doctype == "HD Ticket" and is_managed_ticket(native_reference)
+            )
+            if native_reference and native_reference.doctype != PENDING_INTAKE and not managed_target:
                 return super().process()
-            if native_reference or self.mail.get("In-Reply-To") or self.mail.get("References"):
+            if (native_reference and not managed_target) or self.mail.get("In-Reply-To") or self.mail.get("References"):
                 thread = Thread(rejected=True)
             else:
                 parsed = _parse_current_submission(self)
                 result = resolve_submission(parsed, facts, sender)
                 if result.outcome == Outcome.OUTSIDE_MANAGED_SCOPE:
-                    return super().process()
+                    if not managed_target:
+                        return super().process()
+                    # A native subject match alone never establishes managed thread authority.
+                    thread = Thread(rejected=True)
 
         if not delivery:
             frappe.throw("Managed email lacks a stable delivery identity and requires mailbox recovery.")
@@ -267,7 +349,7 @@ class PendingIntakeMail(TicketInboundMail):
         self._parent_email_queue = ""
         try:
             communication = super().process()
-            if (communication.reference_doctype, communication.reference_name) != (reference.doctype, reference.name):
+            if not _references_document(communication, reference):
                 raise ValueError("Managed mail did not persist with its authorized reference.")
             self.flags.is_new_communication = False
             return communication
@@ -350,6 +432,8 @@ class PendingIntakeMail(TicketInboundMail):
 
     def _reply_to_promoted(self, receipt, pending, thread, previous, facts, sender):
         ticket = frappe.get_doc("HD Ticket", pending.promoted_ticket, for_update=True)
+        if not _matches_ticket_identity(ticket.name, pending.promoted_ticket):
+            return self._hold(receipt, "promoted_ticket_authority_unresolved")
         authority = previous["established_authority"]
         if (ticket.customer, ticket.custom_customer, ticket.custom_fulfilment_party) != (
             authority["hd_customer"], authority["erp_customer"], "Telectro",
@@ -357,12 +441,21 @@ class PendingIntakeMail(TicketInboundMail):
             return self._hold(receipt, "promoted_ticket_authority_unresolved")
         parsed = stored_submission(previous)
         result = resolve_submission(parsed, facts, sender)
-        if unresolved_service_authority(parsed, result, previous) or not actionability(parsed, result, facts):
+        if (
+            unresolved_service_authority(parsed, result, previous)
+            or not actionability(parsed, result, facts)
+            or not _current_route_authorized(ticket, facts)
+        ):
             return self._hold(receipt, "promoted_ticket_authority_unresolved")
         parent = frappe.get_doc("Communication", thread.parent, for_update=True)
-        parent_reference = parent.reference_doctype, parent.reference_name
-        if parent_reference not in {(PENDING_INTAKE, pending.name), ("HD Ticket", ticket.name)}:
+        if not (_references_document(parent, pending) or _references_document(parent, ticket)):
             return self._hold(receipt, "untrusted_thread_anchor")
+        # Native Communication reloads the parent without a lock. The locking
+        # read above already distinguishes a newly committed Ticket from a
+        # broken promotion link. Signal before native callbacks or File I/O.
+        if not frappe.db.get_value("HD Ticket", ticket.name, "name"):
+            raise _PromotedTicketOutsideSnapshot("Promoted Ticket is outside the receive transaction snapshot.")
+
         ticket_parent = parent if parent.reference_doctype == "HD Ticket" else None
         communication = self._save_native(ticket, ticket_parent)
         self._finish_receipt(receipt, pending, communication, "Authorized Ticket Reply", previous["revision"])
@@ -429,11 +522,18 @@ class PendingIntakeMail(TicketInboundMail):
             ),
             "clarification_mode": mode if body else None,
         }
+        if ready:
+            ticket = promote_pending(pending, parsed, self._intake, sender, previous, self.subject)
+        else:
+            ticket = None
         if not pending.original_communication:
             pending.original_communication = communication.name
         pending.processing_state = state
         pending.validation_payload = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        pending.save(ignore_permissions=True)
+        if ticket:
+            record_promotion(pending, ticket)
+        else:
+            pending.save(ignore_permissions=True)
         if previous:
             finish_clarification(pending.name, actionable=bool(ready), recipient=self._intake.recipient, body=body)
         elif body:

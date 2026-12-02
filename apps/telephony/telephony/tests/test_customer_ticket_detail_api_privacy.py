@@ -160,6 +160,7 @@ class TestCustomerTicketDetailApiPrivacy(unittest.TestCase):
                 guard,
                 "get_ticket_activities",
             ) as activities,
+            patch("telephony.managed_ticket_evidence.submission_evidence", return_value=None) as evidence,
         ):
             result = guard.get_one(
                 "902",
@@ -174,6 +175,7 @@ class TestCustomerTicketDetailApiPrivacy(unittest.TestCase):
         )
 
         activities.assert_not_called()
+        evidence.assert_called_once_with("902")
 
     def test_external_unauthorised_actors_denied(self):
         cases = (

@@ -11,6 +11,7 @@ from frappe.utils import now
 from helpdesk.helpdesk.doctype.hd_ticket.hd_ticket import permission_query
 from helpdesk.hooks import grouped_hd_ticket_permission_query
 from helpdesk.utils import get_customer
+from telephony.managed_ticket_access import managed_ticket_query
 from telephony.permissions import hd_ticket_query_conditions
 
 
@@ -125,9 +126,12 @@ class TestTicketPermissionComposition(unittest.TestCase):
                     patch.object(frappe.local, "request_cache", defaultdict(dict)),
                 ):
                     hooks = frappe.get_hooks()
-                    expected_hooks = [self.telephony_hook, self.grouped_hook]
-                    if label == "helpdesk_first":
-                        expected_hooks.reverse()
+                    managed_hook = "telephony.managed_ticket_access.managed_ticket_query"
+                    telephony_hooks = [self.telephony_hook, managed_hook]
+                    expected_hooks = (
+                        [*telephony_hooks, self.grouped_hook] if label == "telephony_first"
+                        else [self.grouped_hook, *telephony_hooks]
+                    )
                     self.assertEqual(hooks.permission_query_conditions["HD Ticket"], expected_hooks)
 
                     def query():
@@ -135,7 +139,11 @@ class TestTicketPermissionComposition(unittest.TestCase):
                         grouped = grouped_hd_ticket_permission_query(user)
                         self.assertEqual(grouped, f"({native})" if native else native)
                         telephony = hd_ticket_query_conditions(user)
-                        conditions = (telephony, grouped) if label == "telephony_first" else (grouped, telephony)
+                        managed = managed_ticket_query(user)
+                        conditions = (
+                            (telephony, managed, grouped) if label == "telephony_first"
+                            else (grouped, telephony, managed)
+                        )
                         self.assertEqual(
                             DatabaseQuery("HD Ticket").get_permission_query_conditions(),
                             " and ".join(value for value in conditions if value),
@@ -150,11 +158,17 @@ class TestTicketPermissionComposition(unittest.TestCase):
                             for case in self.tickets
                         )
 
-                    direct.append((hooks.has_permission["HD Ticket"], self.call_as(user, query)))
+                    native_permission = "helpdesk.helpdesk.doctype.hd_ticket.hd_ticket.has_permission"
+                    managed_permission = "telephony.managed_ticket_access.managed_ticket_has_permission"
+                    expected_permissions = (
+                        [managed_permission, native_permission] if label == "telephony_first"
+                        else [native_permission, managed_permission]
+                    )
+                    self.assertEqual(hooks.has_permission["HD Ticket"], expected_permissions)
+                    direct.append(self.call_as(user, query))
         self.assertEqual(len(direct), 2)
         self.assertEqual(direct[0], direct[1])
-        self.assertEqual(direct[0][0], ["helpdesk.helpdesk.doctype.hd_ticket.hd_ticket.has_permission"])
-        return direct[0][1]
+        return direct[0]
 
     def test_customer_contains_all_cross_organization_native_branches(self):
         self.verify_both_orders(self.customer_user, {"customer-own-organization"})

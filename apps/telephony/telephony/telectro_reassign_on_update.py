@@ -248,6 +248,11 @@ def reassign_if_routing_changed(doc, method=None):
     - Keep the current assignee when still valid for that team
     - Otherwise release ownership so native Assignment Rule processing can reassign
     """
+    from telephony.managed_ticket_promotion import is_managed_ticket
+
+    if is_managed_ticket(doc):
+        return
+
     ticket = _clean(getattr(doc, "name", ""))
     if not ticket:
         return

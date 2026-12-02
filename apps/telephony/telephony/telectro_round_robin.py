@@ -119,6 +119,11 @@ def _open_todos_for_ticket(ticket: str):
     )
 
 def assign_after_insert(doc, method=None):
+    from telephony.managed_ticket_promotion import is_managed_ticket
+
+    if is_managed_ticket(doc):
+        return
+
     # doc_event hook
     ticket = str(getattr(doc, "name", "") or "").strip()
     if not ticket:
