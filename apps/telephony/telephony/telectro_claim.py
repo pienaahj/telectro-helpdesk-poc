@@ -140,7 +140,7 @@ def _normalize_assignment(ticket: str, owner_email: str, note: str | None = None
     Enforce pilot invariant:
       - HD Ticket._assign = JSON list with exactly one user
       - Exactly ONE Open ToDo exists for this ticket (allocated_to = owner_email)
-      - Any other Open ToDos for the ticket are Closed
+      - Any other Open ToDos for the ticket are Cancelled
       - Optionally writes a timeline comment (Info)
     """
     ticket = (ticket or "").strip()
@@ -179,7 +179,9 @@ def _normalize_assignment(ticket: str, owner_email: str, note: str | None = None
             kept_open = 1
             continue
 
-        frappe.db.set_value("ToDo", t["name"], "status", "Closed", update_modified=False)
+        # Removal is Cancelled in Frappe. Closed means completed and the
+        # assignment rules can reopen it on a subsequent Ticket save.
+        frappe.db.set_value("ToDo", t["name"], "status", "Cancelled", update_modified=False)
 
     if kept_open == 0:
         frappe.get_doc(
