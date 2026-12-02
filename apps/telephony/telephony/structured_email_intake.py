@@ -6,6 +6,8 @@ import frappe
 from frappe.email.receive import InboundMail
 from helpdesk.overrides.email_account import CustomEmailAccount
 
+from telephony.ticket_intake_method import ticket_creation
+
 PENDING_INTAKE = "TELECTRO Pending Email Intake"
 
 # P2 has no live enrollment or submission classifier. Only the isolated test
@@ -17,31 +19,42 @@ class TelectroEmailAccount(CustomEmailAccount):
     def get_inbound_mails(self) -> list[InboundMail]:
         mails = super().get_inbound_mails()
         intake = _synthetic_intake.get()
-        if intake is None:
-            return mails
-
-        account, is_incomplete_submission = intake
-        if self.name != account:
-            return mails
-
         for index, mail in enumerate(mails):
             append_to = mail.append_to if self.use_imap else self.append_to
-            if append_to == "HD Ticket":
-                mails[index] = PendingIntakeMail.from_parsed_mail(mail, is_incomplete_submission)
+            if append_to != "HD Ticket":
+                continue
+
+            if intake is not None and self.name == intake[0]:
+                mail = PendingIntakeMail.from_parsed_mail(mail)
+                mail._is_incomplete_submission = intake[1]
+            else:
+                mail = TicketInboundMail.from_parsed_mail(mail)
+
+            mails[index] = mail
         return mails
 
 
-class PendingIntakeMail(InboundMail):
+class TicketInboundMail(InboundMail):
     @classmethod
-    def from_parsed_mail(cls, mail, is_incomplete_submission):
-        # Reuse the exact native parser state, including generated attachment
-        # names and content IDs. Helpdesk has already applied its mail filters.
+    def from_parsed_mail(cls, mail):
+        # Reuse native parser state, including generated attachment names
+        # and content IDs, after Helpdesk has applied its mail filters.
         adapted = cls.__new__(cls)
         adapted.__dict__.update(vars(mail))
         adapted.flags = frappe._dict(mail.flags)
-        adapted._is_incomplete_submission = is_incomplete_submission
         return adapted
 
+    def _create_reference_document(self, doctype):
+        if doctype != "HD Ticket":
+            return super()._create_reference_document(doctype)
+
+        # Future structured promotion must establish the same Email intent
+        # around its own Ticket insert.
+        with ticket_creation("Email"):
+            return super()._create_reference_document(doctype)
+
+
+class PendingIntakeMail(TicketInboundMail):
     def reference_document(self):
         if self._reference_document is not None:
             return self._reference_document

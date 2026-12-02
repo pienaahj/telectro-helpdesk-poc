@@ -158,6 +158,7 @@ fixtures = [
                 "HD Ticket-custom_due_date",
                 "HD Ticket-custom_request_source",
                 "HD Ticket-custom_telectro_manual_origin",
+                "HD Ticket-custom_intake_method",
                 "HD Ticket-custom_request_partner",
                 "HD Ticket-custom_section_break_kxmjz",
                 "HD Ticket-custom_column_break_pxt06",
@@ -514,10 +515,15 @@ _append_hook(
 
 # --- HD Ticket hooks ---
 _append_hook(doc_events["HD Ticket"], "before_validate",
+             "telephony.ticket_intake_method.enforce_method")
+_append_hook(doc_events["HD Ticket"], "before_change",
+             "telephony.ticket_intake_method.protect_direct_change")
+_append_hook(doc_events["HD Ticket"], "before_validate",
              "telephony.hd_ticket_manual_origin.enforce_marker")
 _append_hook(doc_events["HD Ticket"], "before_change",
              "telephony.hd_ticket_manual_origin.protect_direct_change")
 _append_hook(doc_events["HD Ticket"], "before_insert", [
+    "telephony.ticket_intake_method.bind_native_ticket",
     "telephony.telectro_intake.populate_from_email",
     "telephony.data_request_intake.prepare_data_request_insert",
 ])

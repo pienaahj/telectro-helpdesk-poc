@@ -18,6 +18,7 @@ from telephony.structured_email_intake import (
     PENDING_INTAKE,
     PendingIntakeMail,
     TelectroEmailAccount,
+    TicketInboundMail,
     _synthetic_intake,
 )
 
@@ -51,6 +52,11 @@ class TestStructuredEmailIntake(TestCase):
             self.addCleanup(search_write.stop)
         self.addCleanup(sendmail.stop)
         self.addCleanup(commit.stop)
+        # Assignment callbacks stay active, but their routine notification
+        # email is isolated from the inbound/structured outbound assertions.
+        assignment_email = patch("frappe.desk.doctype.notification_log.notification_log.send_notification_email")
+        assignment_email.start()
+        self.addCleanup(assignment_email.stop)
         self.addCleanup(self.sendmail.assert_not_called)
 
     def tearDown(self):
@@ -135,7 +141,7 @@ class TestStructuredEmailIntake(TestCase):
     def _pending_count(self):
         return frappe.db.count(PENDING_INTAKE) if frappe.db.table_exists(PENDING_INTAKE) else 0
 
-    def test_default_off_preserves_controller_objects_and_helpdesk_filtering(self):
+    def test_default_off_adapts_only_ticket_mail_and_preserves_native_parsing_and_filtering(self):
         self.assertIs(type(self.account), TelectroEmailAccount)
         self.assertIsInstance(self.account, CustomEmailAccount)
         self.assertIsNone(_synthetic_intake.get())
@@ -152,13 +158,57 @@ class TestStructuredEmailIntake(TestCase):
         with patch("helpdesk.overrides.email_account.InboundMail", side_effect=record_native_mail) as parser:
             native_mail, = self._fetch(raw, generated)
         parser.assert_called_once()
-        self.assertIs(native_mail, parsed[0])
-        self.assertIs(type(native_mail), InboundMail)
+        # HD Ticket mail needs a per-object adapter for native insert provenance.
+        # Parsing still belongs to Helpdesk and the result is reused verbatim.
+        self.assertIs(type(native_mail), TicketInboundMail)
+        self.assertEqual(vars(native_mail), vars(parsed[0]))
+        self.assertIsNot(native_mail.flags, parsed[0].flags)
         self.assertEqual(native_mail.message_id, message_id)
+        self.account.append_to = "Communication"
+        with patch("helpdesk.overrides.email_account.InboundMail", side_effect=record_native_mail):
+            other_mail, = self._fetch(raw)
+        self.assertIs(other_mail, parsed[-1])
+        self.assertIs(type(other_mail), InboundMail)
         self.assertEqual(self._received(message_id), [])
         self.assertEqual(
             (frappe.db.count("HD Ticket"), self._pending_count(), frappe.db.count("Email Queue")), before
         )
+
+    def test_default_off_creates_email_ticket_with_native_attachment_and_reuses_duplicate(self):
+        self.assertIsNone(_synthetic_intake.get())
+        message_id, raw = self._mime(attachment=True, body="Intake Method: Portal")
+        mail, = self._fetch(raw)
+        before = (frappe.db.count("HD Ticket"), self._pending_count(), frappe.db.count("Email Queue"))
+        communication = mail.process()
+
+        self.assertEqual(communication.reference_doctype, "HD Ticket")
+        ticket = frappe.get_doc("HD Ticket", communication.reference_name)
+        self.assertEqual(ticket.custom_intake_method, "Email")
+        self.assertEqual(ticket.custom_request_source, "Customer")
+        self.assertEqual(ticket.custom_telectro_manual_origin, 0)
+        self.assertEqual(ticket.email_account, self.account.name)
+        self.assertEqual(ticket.raised_by, self.sender)
+        self.assertEqual(self._received(message_id), [communication.name])
+        attachment, = communication.get_attachments()
+        file = frappe.get_doc("File", attachment.name)
+        self.assertEqual((file.attached_to_doctype, file.attached_to_name), ("Communication", communication.name))
+        self.assertEqual(Path(file.get_full_path()).read_bytes(), self.key.encode())
+
+        replay, = self._fetch(raw)
+        self.assertEqual(replay.process().name, communication.name)
+        self.assertEqual(self._received(message_id), [communication.name])
+        self.assertEqual(
+            (frappe.db.count("HD Ticket"), self._pending_count(), frappe.db.count("Email Queue")),
+            (before[0] + 1, before[1], before[2]),
+        )
+
+        reply_id, reply_raw = self._mime(reply_to=message_id, body="Intake Method: Manual")
+        reply, = self._fetch(reply_raw)
+        received_reply = reply.process()
+        self.assertEqual(self._received(reply_id), [received_reply.name])
+        self.assertEqual(received_reply.reference_name, ticket.name)
+        self.assertEqual(ticket.reload().custom_intake_method, "Email")
+        self.assertEqual(frappe.db.count("HD Ticket"), before[0] + 1)
 
     def test_existing_ticket_reply_uses_native_thread_and_callbacks(self):
         ticket = frappe.get_doc({
@@ -181,6 +231,7 @@ class TestStructuredEmailIntake(TestCase):
         self.assertEqual(communication.in_reply_to, parent.name)
         self.assertEqual((communication.reference_doctype, communication.reference_name), ("HD Ticket", ticket.name))
         self.assertEqual(self._received(reply_id), [communication.name])
+        self.assertFalse(ticket.reload().custom_intake_method)
         self.assertEqual((frappe.db.count("HD Ticket"), self._pending_count()), before)
         self.assertTrue(any(call.args[0].name == ticket.name for call in update.call_args_list))
         self.assertTrue(reply.flags.is_new_communication)

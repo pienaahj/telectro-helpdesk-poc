@@ -11,6 +11,7 @@ from frappe.desk.form import save as desk_save
 from frappe.model.docstatus import DocStatus
 
 from telephony.customer_communication_privacy import classify_actor_roles
+from telephony.ticket_intake_method import ticket_creation
 
 
 DOCTYPE = "HD Ticket"
@@ -100,14 +101,15 @@ def create(doc):
     desk_save.set_local_name(ticket)
     ticket.docstatus = DocStatus.DRAFT
 
-    if _origin_installed(meta):
-        with _staff_creation(ticket) as intent:
+    with ticket_creation("Manual", ticket):
+        if _origin_installed(meta):
+            with _staff_creation(ticket) as intent:
+                ticket.save()
+                if not intent.consumed:
+                    frappe.throw(_("Manual Ticket origin could not be recorded."), frappe.ValidationError)
+        else:
+            # With no marker installed, the native Save still creates the Ticket.
             ticket.save()
-            if not intent.consumed:
-                frappe.throw(_("Manual Ticket origin could not be recorded."), frappe.ValidationError)
-    else:
-        # With no marker installed, the native Save still creates the Ticket.
-        ticket.save()
 
     desk_save.run_onload(ticket)
     desk_save.send_updated_docs(ticket)
