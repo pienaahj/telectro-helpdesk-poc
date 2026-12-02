@@ -389,7 +389,7 @@ def _claim_with_assignment_capture(ticket):
     from telephony.time_booking_assignment_capture import (
         _assignment_capture_operation, _record_assignment_history,
     )
-    from telephony.time_booking_assignment_history import AssignmentHistoryError
+    from telephony.time_booking_assignment_history import AssignmentHistoryError, _matches_ticket_identity
     from telephony.time_booking_cooption import _require_recipient_identity
 
     user = frappe.session.user
@@ -417,7 +417,7 @@ def _claim_with_assignment_capture(ticket):
             "AND reference_name=%s AND status='Open' FOR UPDATE", ticket, as_dict=True)
         rows = frappe.db.sql("SELECT name, _assign FROM `tabHD Ticket` WHERE name=%s FOR UPDATE",
                              ticket, as_dict=True)
-        if len(rows) != 1 or rows[0].get("name") != ticket:
+        if len(rows) != 1 or not _matches_ticket_identity(rows[0].get("name"), ticket):
             raise AssignmentHistoryError()
         return todos, rows[0].get("_assign") or ""
 

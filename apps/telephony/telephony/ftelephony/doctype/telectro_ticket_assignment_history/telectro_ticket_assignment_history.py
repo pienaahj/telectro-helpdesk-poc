@@ -1,11 +1,12 @@
 """Private assignment episode; no user-facing DocType permissions."""
 
 from frappe.model.document import Document
-from telephony.time_booking_assignment_history import AssignmentHistoryError, _active_key, _time
+from telephony.time_booking_assignment_history import AssignmentHistoryError, _canonical_ticket_identity, _active_key, _time
 
 
 class TELECTROTicketAssignmentHistory(Document):
     def validate(self):
+        self.ticket = _canonical_ticket_identity(self.ticket)
         if self.state == "Active":
             if (self.active_key != _active_key(self.ticket, self.technician_user)
                     or any(self.get(field) for field in (

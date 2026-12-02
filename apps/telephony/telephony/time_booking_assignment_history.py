@@ -36,12 +36,25 @@ def _time(value):
     raise AssignmentHistoryError()
 
 
+def _canonical_ticket_identity(value):
+    """Convert only valid Ticket IDs returned by SQL or Link validation."""
+    if type(value) is int and value > 0:
+        return str(value)
+    if _text(value):
+        return value
+    return None
+
+
+def _matches_ticket_identity(value, ticket):
+    return _text(ticket) and _canonical_ticket_identity(value) == ticket
+
+
 def _lock_ticket(ticket):
     import frappe
     if not _text(ticket):
         raise AssignmentHistoryError()
     rows = frappe.db.sql("SELECT name FROM `tabHD Ticket` WHERE name=%s FOR UPDATE", ticket, as_dict=True)
-    if len(rows) != 1 or rows[0].get("name") != ticket:
+    if len(rows) != 1 or not _matches_ticket_identity(rows[0].get("name"), ticket):
         raise AssignmentHistoryError()
 
 

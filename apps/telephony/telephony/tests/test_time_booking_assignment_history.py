@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from telephony.time_booking_assignment_history import (
-    AssignmentHistoryError, _active_key, start_assignment, end_assignment,
+    AssignmentHistoryError, _active_key, _lock_ticket, start_assignment, end_assignment,
 )
 from telephony.time_booking_identity import TechnicianBookingIdentity
 
@@ -65,6 +65,32 @@ class TestAssignmentHistory(unittest.TestCase):
                     effective_end="2026-11-17 11:00:00")
         args.update(kw)
         return end_assignment(**args)
+
+    def test_lock_matches_integer_and_exact_string_identities(self):
+        for row, requested in ((1296, "1296"), ("1296", "1296"), ("T", "T")):
+            with self.subTest(row=row), patch.object(
+                self.f.db, "sql", return_value=[{"name": row}],
+            ) as sql:
+                _lock_ticket(requested)
+                sql.assert_called_once_with(
+                    "SELECT name FROM `tabHD Ticket` WHERE name=%s FOR UPDATE",
+                    requested, as_dict=True,
+                )
+
+    def test_lock_rejects_missing_different_and_coerced_identities(self):
+        for rows, requested in (
+            ([], "1296"), ([{"name": 1297}], "1296"),
+            ([{"name": 1296}], "01296"), ([{"name": True}], "1"),
+            ([{"name": 1296.0}], "1296"), ([{"name": None}], "1296"),
+            ([{"name": 1296}, {"name": 1296}], "1296"),
+        ):
+            with self.subTest(rows=rows, ticket=requested), patch.object(
+                self.f.db, "sql", return_value=rows,
+            ), self.assertRaises(AssignmentHistoryError):
+                _lock_ticket(requested)
+        with patch.object(self.f.db, "sql") as sql, self.assertRaises(AssignmentHistoryError):
+            _lock_ticket(1296)
+        sql.assert_not_called()
 
     def test_start_and_retry(self):
         self.assertEqual(self.start(), "EP-1")
