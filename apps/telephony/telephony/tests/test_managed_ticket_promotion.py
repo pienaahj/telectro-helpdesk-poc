@@ -26,6 +26,8 @@ from werkzeug.http import parse_options_header
 
 from telephony.email01_validation import ServiceEntitlement, VerifiedSender
 from telephony.email02_clarification import INTENT_DOCTYPE
+from telephony.email03_acknowledgement import INTENT_DOCTYPE as ACK_INTENT
+from telephony.email03_acknowledgement import capture_acknowledgement
 from telephony.email_intake_receipts import RECEIPT, reserve_receipt
 from telephony import customer_ticket_api_guard, structured_email_intake
 from telephony.jobs import pull_pilot_inboxes
@@ -68,6 +70,7 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             allow_promotion=True, allow_pending_reply=True,
             sender=VerifiedSender(self.sender, (self.relationship,)),
             entitlements=(ServiceEntitlement(erp.name, "CCTV", True),),
+            acknowledgement_authority=(self.sender, hd.name, erp.name),
         )
 
     def _message(self, *, complete=True, **options):
@@ -82,6 +85,174 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         mail = PendingIntakeMail.from_parsed_mail(native)
         mail._intake = _synthetic_intake.get()
         return mail.process()
+
+    def _acknowledgement(self, pending):
+        name, = frappe.get_all(ACK_INTENT, filters={"pending_intake": pending}, pluck="name")
+        return frappe.get_doc(ACK_INTENT, name)
+
+    def test_initial_acknowledgement_exact_frozen_payload_and_replay(self):
+        _, raw = self._message(headers={"Reply-To": "unverified@example.invalid", "Cc": "cc@example.invalid"})
+        before = self._managed_counts()
+        communication = self._receive(raw)
+        pending = frappe.get_doc(PENDING_INTAKE, communication.reference_name)
+        intent = self._acknowledgement(pending.name)
+        ticket = str(pending.promoted_ticket)
+        self.assertEqual(self._ticket_names(), [ticket])
+        self.assertEqual(intent.ticket, ticket)
+        self.assertEqual(intent.inbound_receipt, frappe.db.get_value(RECEIPT, {"communication": communication.name}))
+        self.assertEqual(intent.name, sha256(f"EMAIL-03:{ticket}".encode()).hexdigest())
+        self.assertEqual((intent.status, intent.template_version, intent.recipient), ("Held", "EMAIL-03-v1", self.sender))
+        self.assertEqual(intent.rendered_subject, f"Telectro Ticket #{ticket} — Request registered")
+        self.assertEqual(intent.rendered_body, (
+            "Thank you for contacting Telectro.\n\n"
+            "Your request has been registered successfully.\n\n"
+            f"Ticket reference: #{ticket}\n\n"
+            "Request Type: Fault Report\n\n"
+            "Your request is available to our technical team for investigation.\n\n"
+            "Kind regards,\n\nTelectro Helpdesk"
+        ))
+        self.assertEqual(self._managed_counts()[2:], before[2:])
+        self.assertFalse(frappe.db.exists("File", {"attached_to_doctype": ACK_INTENT, "attached_to_name": intent.name}))
+        args = (ticket, pending.name, intent.inbound_receipt)
+        self.assertEqual(capture_acknowledgement(*args, self.sender, "Faults"), intent.name)
+        for recipient, kind in (("wrong@example.invalid", "Faults"), (self.sender, "Service Request")):
+            with self.assertRaisesRegex(ValueError, "conflicting identity or content"):
+                capture_acknowledgement(*args, recipient, kind)
+        with patch.object(structured_email_intake, "capture_acknowledgement", side_effect=AssertionError("rerender")):
+            self.assertEqual(self._receive(raw).name, communication.name)
+        frozen_body = intent.rendered_body
+        intent.rendered_body = "Changed"
+        with self.assertRaisesRegex(frappe.PermissionError, "immutable"):
+            intent.save(ignore_permissions=True)
+        self.assertEqual(intent.reload().rendered_body, frozen_body)
+        with self.assertRaisesRegex(frappe.PermissionError, "immutable"):
+            intent.db_set("recipient", "wrong@example.invalid")
+        self.assertEqual(intent.reload().recipient, self.sender)
+
+    def test_acknowledgement_service_request_label(self):
+        _, raw = self._mime(body=body(customer=self.relationship.customer_labels[0], request_type="Service Request"))
+        communication = self._receive(raw)
+        intent = self._acknowledgement(communication.reference_name)
+        self.assertIn("Request Type: Service Request", intent.rendered_body)
+
+    def test_ineligible_disclosure_preserves_registration(self):
+        facts = _synthetic_intake.get()
+        for grant in (None, ("someone@example.invalid", *facts.acknowledgement_authority[1:]),
+                      (self.sender, self.relationship.hd_customer, "Wrong ERP Customer")):
+            with self.subTest(grant=grant):
+                token = _synthetic_intake.set(replace(facts, acknowledgement_authority=grant))
+                try:
+                    _, raw = self._message(headers={"Reply-To": "someone@example.invalid"})
+                    communication = self._receive(raw)
+                finally:
+                    _synthetic_intake.reset(token)
+                pending = frappe.get_doc(PENDING_INTAKE, communication.reference_name)
+                self.assertTrue(frappe.db.exists("HD Ticket", pending.promoted_ticket))
+                self.assertFalse(frappe.db.exists(ACK_INTENT, {"pending_intake": pending.name}))
+
+    def test_ineligible_mail_exclusions_and_ordinary_native_acknowledgement(self):
+        before = frappe.db.count(ACK_INTENT)
+        for headers, subject in (
+            ({"Auto-Submitted": "auto-replied"}, None), ({"Return-Path": "<>"}, None),
+            ({"List-Id": "list.example.invalid"}, None), ({"Precedence": "bulk"}, None),
+            ({"X-Auto-Generated": "fixture"}, None), ({}, "Re: EMAIL-02 | Please clarify your submission"),
+            ({}, "Fwd: Telectro Ticket #1234 — Request registered"),
+        ):
+            with self.subTest(headers=headers, subject=subject):
+                _, raw = self._message(headers=headers, subject=subject)
+                self._receive(raw)
+                self.assertEqual(frappe.db.count(ACK_INTENT), before)
+
+        _, raw = self._message()
+        report = BytesParser(policy=policy.default).parsebytes(raw)
+        report.set_type("multipart/report")
+        self._receive(report.as_bytes())
+        self.assertEqual(frappe.db.count(ACK_INTENT), before)
+
+        facts = _synthetic_intake.get()
+        no_reply = f"no-reply@{self.key}.example.invalid"
+        token = _synthetic_intake.set(replace(
+            facts, sender=VerifiedSender(no_reply, (self.relationship,)),
+            acknowledgement_authority=(no_reply, *facts.acknowledgement_authority[1:]),
+        ))
+        try:
+            _, raw = self._message(author=no_reply)
+            pending = frappe.get_doc(PENDING_INTAKE, self._receive(raw).reference_name)
+            self.assertTrue(pending.promoted_ticket)
+            self.assertFalse(frappe.db.exists(ACK_INTENT, {"pending_intake": pending.name}))
+        finally:
+            _synthetic_intake.reset(token)
+
+        for scenario, options in (
+            (facts, {"complete": False}),
+            (replace(facts, sender=None), {}),
+            (replace(facts, entitlements=(ServiceEntitlement(self.relationship.erp_customer, "CCTV", False),)), {}),
+        ):
+            token = _synthetic_intake.set(scenario)
+            try:
+                _, raw = self._message(**options)
+                pending = frappe.get_doc(PENDING_INTAKE, self._receive(raw).reference_name)
+                self.assertFalse(pending.promoted_ticket)
+            finally:
+                _synthetic_intake.reset(token)
+            self.assertEqual(frappe.db.count(ACK_INTENT), before)
+
+        for area, state in (("5", "Specialized Workflow"), ("Other", "Outside Pilot")):
+            _, raw = self._mime(body=body(
+                customer=self.relationship.customer_labels[0], request_type="Service Request", service_area=area,
+            ))
+            pending = frappe.get_doc(PENDING_INTAKE, self._receive(raw).reference_name)
+            self.assertEqual(pending.processing_state, state)
+            self.assertFalse(pending.promoted_ticket)
+            self.assertEqual(frappe.db.count(ACK_INTENT), before)
+
+        # Both managed-scope fall-through and default-off mail must use native
+        # acknowledgement. Observe Helpdesk's call at its mail boundary.
+        frappe.db.set_single_value("HD Settings", "send_acknowledgement_email", 1)
+        with patch.object(frappe, "sendmail") as native_send:
+            _, ordinary = self._mime(subject=f"Outside template {self.key}", body="Ordinary email.")
+            ordinary_communication = self._receive(ordinary)
+            self.assertEqual(ordinary_communication.reference_doctype, "HD Ticket")
+            token = _synthetic_intake.set(None)
+            try:
+                _, default_off = self._message(subject=f"Default-off structured email {self.key}")
+                mail, = self._fetch(default_off)
+                default_off_communication = mail.process()
+                self.assertEqual(default_off_communication.reference_doctype, "HD Ticket")
+                self.assertNotEqual(default_off_communication.reference_name, ordinary_communication.reference_name)
+            finally:
+                _synthetic_intake.reset(token)
+        acknowledgements = [
+            call.kwargs for call in native_send.call_args_list
+            if call.kwargs.get("email_headers", {}).get("X-Auto-Generated") == "hd-acknowledgement"
+        ]
+        self.assertEqual(len(acknowledgements), 2)
+        self.assertTrue(all(item["recipients"] == [self.sender] for item in acknowledgements))
+        self.assertEqual(frappe.db.count(ACK_INTENT), before)
+
+    def test_authorized_delegate_correction_acknowledges_only_delegate(self):
+        original_id, raw = self._message(complete=False)
+        original = self._receive(raw)
+        facts = _synthetic_intake.get()
+        delegate = f"delegate-{self.key}@example.invalid"
+        token = _synthetic_intake.set(replace(
+            facts, sender=VerifiedSender(delegate, (self.relationship,), authorized_contact=self.relationship.contact),
+            acknowledgement_authority=(delegate, *facts.acknowledgement_authority[1:]),
+        ))
+        try:
+            _, denied = self._mime(reply_to=original_id, author="unverified@example.invalid",
+                                   body="Business Impact: Unverified correction.")
+            self.assertNotEqual(self._receive(denied).reference_name, original.reference_name)
+            _, raw = self._mime(reply_to=original_id, author=delegate, body="Business Impact: Cameras unavailable.",
+                                headers={"Reply-To": self.sender})
+            correction = self._receive(raw)
+        finally:
+            _synthetic_intake.reset(token)
+        self.assertEqual(correction.reference_name, original.reference_name)
+        intent = self._acknowledgement(original.reference_name)
+        self.assertEqual(intent.recipient, delegate)
+        self.assertEqual(intent.inbound_receipt, frappe.db.get_value(RECEIPT, {"communication": correction.name}))
+        self.assertFalse(frappe.db.exists(ACK_INTENT, {"pending_intake": original.reference_name, "recipient": self.sender}))
 
     def test_actual_first_write_true_pool_native_acknowledgement_and_unique_link(self):
         frappe.db.set_single_value("HD Settings", "send_acknowledgement_email", 1)
@@ -158,7 +329,12 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         self.assertEqual(self._receive(raw).name, original.name)
         self.assertEqual(frappe.db.get_value(RECEIPT, {"communication": original.name}, "result_state"),
                          "Awaiting Clarification")
-
+        intent = self._acknowledgement(pending.name)
+        self.assertEqual(intent.recipient, self.sender)
+        self.assertEqual(intent.inbound_receipt, frappe.db.get_value(RECEIPT, {"communication": correction.name}))
+        _, follow_up = self._mime(reply_to=message_id, body="More context for the technical team.")
+        self.assertEqual(str(self._receive(follow_up).reference_name), intent.ticket)
+        self.assertEqual(self._acknowledgement(pending.name).name, intent.name)
 
     def _cleanup_committed(self):
         if not self.fixture_committed:
@@ -173,6 +349,9 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         }, fields=["name", "pending_intake", "communication"]) if communications else []
         pendings = {row.pending_intake for row in receipts}
         tickets = frappe.get_all("HD Ticket", filters={"raised_by": self.sender}, pluck="name")
+        for name in pendings:
+            for intent in frappe.get_all(ACK_INTENT, filters={"pending_intake": name}, pluck="name"):
+                frappe.delete_doc(ACK_INTENT, intent, ignore_permissions=True)
         for row in receipts:
             frappe.delete_doc(RECEIPT, row.name, ignore_permissions=True)
         for name in pendings:
@@ -207,6 +386,8 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             frappe.delete_doc(doctype, name, ignore_permissions=True)
         self.commit()
         self.fixture_committed = False
+        for name in pendings:
+            self.assertFalse(frappe.db.exists(ACK_INTENT, {"pending_intake": name}))
 
     def _ticket_names(self):
         names = frappe.get_all("HD Ticket", filters={"raised_by": self.sender}, pluck="name")
@@ -254,6 +435,8 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         first, second = self._concurrent(raw, raw)
         self.assertEqual(first, second)
         communication, doctype, pending = first
+        self.assertEqual(self._acknowledgement(pending).inbound_receipt,
+                         frappe.db.get_value(RECEIPT, {"communication": communication}))
         self.assertEqual(doctype, PENDING_INTAKE)
         ticket = frappe.db.get_value(PENDING_INTAKE, pending, "promoted_ticket")
         self.assertEqual(self._ticket_names(), [str(ticket)])
@@ -397,6 +580,8 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         self.assertEqual(self._receive(raw).name, original.name)
         self.assertEqual(frappe.db.get_value(RECEIPT, {"communication": original.name}, "result_state"),
                          "Awaiting Clarification")
+        acknowledgement = self._acknowledgement(pending.name)
+        self.assertEqual(acknowledgement.inbound_receipt, frappe.db.get_value(RECEIPT, {"event_key": f"M:{receipts[0][0]}"}))
         for (message_id, _), disposition, reference in zip(
             receipts, ("Authorized Reply", "Authorized Ticket Reply"), (pending.name, ticket),
         ):
@@ -445,6 +630,7 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             "ticket": (structured_email_intake, "promote_pending"),
             "association": (structured_email_intake, "record_promotion"),
             "intent": (structured_email_intake, "finish_clarification"),
+            "acknowledgement": (structured_email_intake, "capture_acknowledgement"),
         }
         module, name = functions[stage]
         original_function = getattr(module, name)
@@ -456,10 +642,12 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             seen.update(communication=received, file=file.name, tickets=self._ticket_names())
             self.assertEqual(Path(file.get_full_path()), original_path)
             self.assertEqual(original_path.read_bytes(), original_bytes)
-            if stage in {"association", "intent"}:
+            if stage in {"association", "intent", "acknowledgement"}:
                 self.assertEqual(frappe.db.get_value(PENDING_INTAKE, pending_name, "processing_state"), "Promoted")
-            if stage == "intent":
+            if stage in {"intent", "acknowledgement"}:
                 self.assertEqual(frappe.db.get_value(INTENT_DOCTYPE, intent_name, "status"), "Superseded")
+            if stage == "acknowledgement":
+                seen["acknowledgement"] = self._acknowledgement(pending_name).name
             raise RuntimeError(f"synthetic failure after {stage}")
 
         def fetch(account):
@@ -480,6 +668,9 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
 
         self.assertTrue(seen)
         self.assertFalse(self._ticket_names())
+        self.assertFalse(frappe.db.exists(ACK_INTENT, {"pending_intake": pending_name}))
+        if stage == "acknowledgement":
+            self.assertFalse(frappe.db.exists(ACK_INTENT, seen["acknowledgement"]))
         for ticket in seen["tickets"]:
             self.assertFalse(frappe.db.exists("HD Ticket", ticket))
         self.assertFalse(frappe.db.exists("Communication", seen["communication"]))
@@ -499,7 +690,9 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             self.account.receive()
         self.assertEqual(len(self._ticket_names()), 1)
         self.assertEqual(frappe.db.get_value(INTENT_DOCTYPE, intent_name, "status"), "Superseded")
-        self.assertEqual(len(self._received(reply_id)), 1)
+        reply, = self._received(reply_id)
+        self.assertEqual(self._acknowledgement(pending_name).inbound_receipt,
+                         frappe.db.get_value(RECEIPT, {"communication": reply}))
         self.assertEqual(original_path.read_bytes(), original_bytes)
 
     def test_rollback_after_native_evidence(self):
@@ -513,6 +706,9 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
 
     def test_rollback_after_intent_transition(self):
         self._assert_rollback_and_retry("intent")
+
+    def test_rollback_after_acknowledgement_insert(self):
+        self._assert_rollback_and_retry("acknowledgement")
 
     def test_post_commit_index_failure_preserves_one_ticket_and_one_receipt(self):
         mid, raw = self._message()
@@ -919,6 +1115,45 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             else:
                 with self.assertRaises(frappe.PermissionError):
                     customer_ticket_api_guard.get_one(ticket, is_customer_portal=True)
+
+    def test_acknowledgement_privacy_not_sure_and_held_anchor_denial(self):
+        ticket = str(self._fallback_message())
+        pending = frappe.db.get_value(PENDING_INTAKE, {"promoted_ticket": ticket})
+        intent = self._acknowledgement(pending)
+        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, ("custom_service_area", "agent_group")),
+                         ("", "Helpdesk Team"))
+        for text in ("Service Area", "CCTV", "Not sure", "assigned"):
+            self.assertNotIn(text, intent.rendered_body)
+        _, raw = self._mime(reply_to=f"{intent.name}@intake.example.invalid", subject=intent.rendered_subject,
+                            body="A held intent does not authorize this reply.")
+        private = self._receive(raw)
+        self.assertEqual(private.reference_doctype, PENDING_INTAKE)
+        self.assertNotEqual(private.reference_name, pending)
+        self.assertEqual(self._acknowledgement(pending).name, intent.name)
+        manager = self._enabled_role_user("System Manager")
+        technician = self._technician("ack-privacy", "Helpdesk Team")
+        customer = self._external_user("Customer", self.sender)
+        partner = self._external_user("TELECTRO-POC Role - Partner", f"partner-{self.sender}")
+        contact = frappe.get_doc("Contact", self.relationship.contact)
+        contact.append("links", {"link_doctype": "HD Customer", "link_name": self.relationship.hd_customer})
+        contact.save()
+        try:
+            for user in (manager, technician, customer, partner, "Guest"):
+                with self.subTest(user=user):
+                    frappe.set_user(user)
+                    self.assertEqual(bool(intent.has_permission("read")), user == manager)
+                    if user == manager:
+                        self.assertEqual(frappe.get_list(ACK_INTENT, filters={"name": intent.name}, pluck="name"),
+                                         [intent.name])
+                        self.assertFalse(intent.has_permission("write"))
+                    else:
+                        with self.assertRaises(frappe.PermissionError):
+                            intent.check_permission("read")
+                    if user == customer:
+                        self.assertEqual(str(customer_ticket_api_guard.get_one(ticket, is_customer_portal=True)["name"]),
+                                         ticket)
+        finally:
+            frappe.set_user("Administrator")
 
     def _evidence_ticket(self, *, text_attachment=None, binary_attachment=None):
         original_id, raw = self._message(complete=False)

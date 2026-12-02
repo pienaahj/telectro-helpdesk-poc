@@ -66,11 +66,11 @@ class StructuredEmailIntakeFixture(TestCase):
             self.addCleanup(search_write.stop)
         self.addCleanup(sendmail.stop)
         self.addCleanup(commit.stop)
-        # Assignment callbacks stay active, but their routine notification
-        # email is isolated from the inbound/structured outbound assertions.
-        assignment_email = patch("frappe.desk.doctype.notification_log.notification_log.send_notification_email")
-        assignment_email.start()
-        self.addCleanup(assignment_email.stop)
+        # Keep the assignment callbacks and ToDos. Stop their background job at
+        # enqueue because workers run outside this fixture's sendmail patch.
+        assignment_notification = patch("frappe.desk.form.assign_to.enqueue_create_notification")
+        assignment_notification.start()
+        self.addCleanup(assignment_notification.stop)
         self.addCleanup(self.sendmail.assert_not_called)
 
     def tearDown(self):

@@ -298,6 +298,25 @@ matter more than assuming the inbox itself will retry by remaining unseen.
 
 ---
 
+## Held acknowledgement for managed intake
+
+Structured Email Intake remains disabled by default. A newly promoted managed
+Ticket with an authorized acknowledgement recipient captures one private
+`TELECTRO Email Acknowledgement Intent` in `Held` status. The Ticket, promotion
+link, receipt and intent share the receive transaction. The intent freezes the
+EMAIL-03 template version, recipient, subject and plain-text body. Registration
+can proceed when acknowledgement disclosure authority is unavailable.
+
+Delivery requires separate approval. Before sending, recheck the current
+recipient and Customer disclosure authority and use an explicitly approved
+route. Apply the existing Customer Communication audience policy, identify the
+outbound mail as automated, and bind the actual sent Message-ID to the intent
+and promoted Ticket before accepting it as a reply anchor. A held event key,
+subject or Ticket number does not authorize a reply. Define how transport
+failures and ambiguous delivery are handled before activation. The database
+uniqueness guarantee applies to the intent record. SMTP delivery has its own
+failure and retry semantics.
+
 ## Scope and current boundary
 
 A valid inbound ticket currently aims to preserve enough information to:

@@ -29,6 +29,7 @@ from telephony.email02_clarification import (
     is_single_address,
     render_clarification,
 )
+from telephony.email03_acknowledgement import capture_acknowledgement, is_acknowledgement_echo
 from telephony.email_intake_receipts import delivery_for, existing_receipt, reserve_receipt
 from telephony.pending_email_replies import (
     PENDING_INTAKE, Thread, accumulate, actionability, can_join, find_thread, parser_findings,
@@ -56,6 +57,8 @@ class SyntheticIntake:
     general_support_customer: str | None = None
     ordinary_support_confirmed: bool = False
     uidvalidity: int | None = None
+    # Separate disclosure grant for (recipient, HD Customer, ERP Customer).
+    acknowledgement_authority: tuple[str, str, str] | None = None
 
 
 # Only isolated DEV acceptance may inject enrollment and authorization facts.
@@ -187,13 +190,19 @@ def _authenticated_sender(mail, facts):
     return sender if author.addresses[0].addr_spec == sender.address else None
 
 
+def _safe_response_sender(mail, address):
+    return (
+        is_single_address(address)
+        and address.casefold() != (mail.email_account.email_id or "").casefold()
+        and address.split("@", 1)[0].lower() not in {"mailer-daemon", "postmaster", "no-reply", "noreply"}
+    )
+
+
 def _clarification(mail, facts, sender, result, suggestions, *, authorized_reply=False):
     if (
         not sender or not result.relationship or facts.recipient != sender.address
         or result.requires_private_triage or is_automated(mail, include_echo=not authorized_reply)
-        or mail.is_sender_same_as_receiver()
-        or sender.address.casefold() == (mail.email_account.email_id or "").casefold()
-        or sender.address.split("@", 1)[0].lower() in {"mailer-daemon", "postmaster", "no-reply", "noreply"}
+        or mail.is_sender_same_as_receiver() or not _safe_response_sender(mail, sender.address)
     ):
         return None, None
 
@@ -323,7 +332,7 @@ class PendingIntakeMail(TicketInboundMail):
 
         pending = self._new_pending()
         communication = self._save_native(pending, None)
-        payload = self._finalize(pending, communication, parsed, result, sender)
+        payload = self._finalize(receipt, pending, communication, parsed, result, sender)
         self._finish_receipt(receipt, pending, communication, "Submission", payload["revision"])
         return communication
 
@@ -426,7 +435,7 @@ class PendingIntakeMail(TicketInboundMail):
         if (parent.reference_doctype, parent.reference_name) != (PENDING_INTAKE, pending.name):
             return self._hold(receipt, "untrusted_thread_anchor")
         communication = self._save_native(pending, parent)
-        self._finalize(pending, communication, parsed, result, sender, previous, revision, revisions)
+        self._finalize(receipt, pending, communication, parsed, result, sender, previous, revision, revisions)
         self._finish_receipt(receipt, pending, communication, "Authorized Reply", revision)
         return communication
 
@@ -461,7 +470,9 @@ class PendingIntakeMail(TicketInboundMail):
         self._finish_receipt(receipt, pending, communication, "Authorized Ticket Reply", previous["revision"])
         return communication
 
-    def _finalize(self, pending, communication, parsed, result, sender, previous=None, revision=1, revisions=None):
+    def _finalize(
+        self, receipt, pending, communication, parsed, result, sender, previous=None, revision=1, revisions=None,
+    ):
         suggestions = [
             {"field": item.field, "code": item.code, "value": item.suggestion}
             for item in result.findings if item.suggestion
@@ -522,7 +533,7 @@ class PendingIntakeMail(TicketInboundMail):
             ),
             "clarification_mode": mode if body else None,
         }
-        if ready:
+        if ready and not pending.promoted_ticket:
             ticket = promote_pending(pending, parsed, self._intake, sender, previous, self.subject)
         else:
             ticket = None
@@ -538,6 +549,16 @@ class PendingIntakeMail(TicketInboundMail):
             finish_clarification(pending.name, actionable=bool(ready), recipient=self._intake.recipient, body=body)
         elif body:
             capture_clarification(pending.name, self._intake.recipient, body)
+        if (
+            ticket and sender and relationship
+            and self._intake.acknowledgement_authority == (
+                sender.address, relationship.hd_customer, relationship.erp_customer,
+            )
+            and _safe_response_sender(self, sender.address)
+            and not is_automated(self)
+            and not is_acknowledgement_echo(self.subject)
+        ):
+            capture_acknowledgement(ticket, pending.name, receipt.name, sender.address, accepted["request_type"])
         return payload
 
 
