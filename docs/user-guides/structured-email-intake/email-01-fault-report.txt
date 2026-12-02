@@ -1,0 +1,15 @@
+Subject: EMAIL-01 | Loading-bay cameras stopped recording
+
+--- BEGIN EMAIL-01 ---
+Request Type: Fault Report
+Customer: Juniper Quay Logistics
+Site / Location: North Warehouse, loading bays 2 and 3
+Service Area: 3 — CCTV
+Affected Equipment / Service: Cameras above loading bays 2 and 3
+Description of Fault or Service Required: The live pictures are visible, but the recorder has no playback for either camera from about 08:15 today. Playback for the other bays still works.
+Business Impact: The security team cannot review vehicle movements at these two bays.
+Required By (if applicable):
+Contact Person: Casey Vale
+Contact Number:
+Additional Information: The security desk can arrange access to the recorder room.
+--- END EMAIL-01 ---

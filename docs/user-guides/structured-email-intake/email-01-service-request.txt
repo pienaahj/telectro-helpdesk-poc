@@ -1,0 +1,15 @@
+Subject: EMAIL-01 | Redirect the reception extension during training
+
+--- BEGIN EMAIL-01 ---
+Request Type: Service Request
+Customer: Juniper Quay Logistics
+Site / Location: Riverside Office, reception
+Service Area: 1 — PABX
+Affected Equipment / Service: Reception extension 210 and visitor desk extension 218
+Description of Fault or Service Required: Please forward incoming calls from extension 210 to extension 218 from 09:00 to 12:00 on 2027-06-16 for a staff training session, then restore normal routing.
+Business Impact:
+Required By (if applicable): 2027-06-16
+Contact Person: Jamie Reed
+Contact Number:
+Additional Information: Reception is available for a test call before the change.
+--- END EMAIL-01 ---

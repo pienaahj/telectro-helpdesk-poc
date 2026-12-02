@@ -317,6 +317,62 @@ failures and ambiguous delivery are handled before activation. The database
 uniqueness guarantee applies to the intent record. SMTP delivery has its own
 failure and retry semantics.
 
+## Customer onboarding and distribution
+
+The onboarding pack is version 1. Its plain-text submission files use the
+accepted EMAIL-01 labels and markers from
+[`parse_email01`](../../apps/telephony/telephony/email01_parser.py).
+Version the distributed material separately from the parser. Keep the guide
+and instructions outside the submission block.
+
+- [Blank EMAIL-01 template](../user-guides/structured-email-intake/email-01-blank.txt)
+- [Fault Report example](../user-guides/structured-email-intake/email-01-fault-report.txt)
+- [Service Request example](../user-guides/structured-email-intake/email-01-service-request.txt)
+- [Actionable Not sure example](../user-guides/structured-email-intake/email-01-not-sure.txt)
+- [Service Area selection guide](../user-guides/structured-email-intake/service-area-selection-guide.md)
+- [EMAIL-07 onboarding email](../user-guides/structured-email-intake/email-07-onboarding.md)
+
+Keep the published numbers stable. A Customer-specific guide may omit
+services outside the approved enrolment and entitlement scope. Keep the
+original numbers on all remaining choices. For example, a guide listing
+Internet Connection and SIM retains **2** and **4**. Include **6 — Not sure**
+where general support is approved. **5 — Data Request** directs Customers
+to the existing authenticated workflow.
+
+A partially prefilled template may use a verified Customer name, an approved
+site or a Request Type chosen for the intended use. Preserve every field
+label and both markers. Leave fields that depend on the incident or request
+for the Customer to complete. Use the same parser for every variant. An
+authorized and actionable **Not sure** submission under approved
+general-support enrolment can enter the Helpdesk Team True Pool with a blank
+Service Area. The Technician who claims the Ticket investigates and
+classifies it. The Coordinator monitors progress, service commitments and
+exceptions.
+
+### Checks before distribution
+
+Keep the pack as a draft until A.12.9 integrated operational acceptance and
+explicit activation approval. Confirm the receiving address, actual mailbox
+and folder provenance, sender authentication and delegation, durable
+Customer/Campus service entitlement and recoverable inbound message capture.
+Use approved Customer scope when tailoring the material. Replace the EMAIL-07
+address placeholder only with the approved receiving address.
+
+Review the two sentences about additional information and Ticket registration
+in EMAIL-07 at the distribution gate. Confirm how Customers will receive
+clarification requests and learn their Ticket reference. Add wording about
+automatic clarification, acknowledgement or replying to a Telectro message
+only after the respective controlled EMAIL-02 and EMAIL-03 delivery routes
+are accepted. Acceptance includes current disclosure checks, actual sent
+Message-ID correlation and handling of ambiguous transport delivery.
+
+The first A.12.7 synthetic run created four unsent assignment-notification
+queue entries through a background worker. The four fixture entries were
+removed. Intercepting assignment notification enqueue prevented recurrence
+in the passing run. For A.12.9, record attempted notifications at the
+notification or queue boundary while preventing actual delivery, including
+work handled by background workers.
+
 ## Scope and current boundary
 
 A valid inbound ticket currently aims to preserve enough information to:
