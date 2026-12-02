@@ -23,7 +23,7 @@ def is_single_address(address):
     return bool(address and len(address) <= 140 and _SINGLE_ADDRESS.fullmatch(address))
 
 
-def is_automated(mail):
+def is_automated(mail, *, include_echo=True):
     headers = mail.mail
     auto_submitted = headers.get_all("Auto-Submitted", [])
     return (
@@ -41,7 +41,7 @@ def is_automated(mail):
             "multipart/report", "message/delivery-status", "message/disposition-notification",
         } for part in headers.walk())
         or any("notification" in value.lower() for value in headers.get_all("isnotification", []))
-        or bool(_EMAIL02_SUBJECT.match(mail.subject))
+        or (include_echo and bool(_EMAIL02_SUBJECT.match(mail.subject)))
     )
 
 
@@ -80,8 +80,25 @@ def render_clarification(values, outstanding, suggestions):
     return body
 
 
+def _event_key(pending_name):
+    return hashlib.sha256(f"EMAIL-02:initial:{pending_name}".encode()).hexdigest()
+
+
+def finish_clarification(pending_name, *, actionable, recipient, body):
+    """Preserve the first draft and supersede it under the caller's pending lock."""
+    event = _event_key(pending_name)
+    row = frappe.db.get_value(INTENT_DOCTYPE, event, ["pending_intake", "status"], as_dict=True, for_update=True)
+    if row:
+        if row.pending_intake != pending_name:
+            raise ValueError("EMAIL-02 intent refers to a different pending intake.")
+        if actionable and row.status == "Held":
+            frappe.db.set_value(INTENT_DOCTYPE, event, "status", "Superseded")
+    elif body and not actionable:
+        capture_clarification(pending_name, recipient, body)
+
+
 def capture_clarification(pending_name, recipient, body):
-    event_key = hashlib.sha256(f"EMAIL-02:initial:{pending_name}".encode()).hexdigest()
+    event_key = _event_key(pending_name)
     identity = {
         "event_key": event_key,
         "pending_intake": pending_name,

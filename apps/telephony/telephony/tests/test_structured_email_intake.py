@@ -20,6 +20,7 @@ from werkzeug.exceptions import Forbidden
 from telephony.email01_parser import parse_email01
 from telephony.email01_validation import LocationFact, MailboxEnrollment, ServiceEntitlement, VerifiedSender
 from telephony.email02_clarification import INTENT_DOCTYPE, SUBJECT, capture_clarification, render_clarification
+from telephony.email_intake_receipts import RECEIPT
 from telephony.jobs import pull_pilot_inboxes
 from telephony.structured_email_intake import (
     PENDING_INTAKE,
@@ -33,7 +34,7 @@ from telephony.structured_email_intake import (
 from telephony.tests.test_email01 import CUSTOMER, GENERAL, as_html, body as submission
 
 
-class TestStructuredEmailIntake(TestCase):
+class StructuredEmailIntakeFixture(TestCase):
     def setUp(self):
         self.addCleanup(frappe.db.rollback)
         self.addCleanup(frappe.set_user, frappe.session.user)
@@ -100,8 +101,10 @@ class TestStructuredEmailIntake(TestCase):
             INTENT_DOCTYPE, filters={"pending_intake": ["in", list(pending)]}, pluck="name",
         ) if pending else []
 
+        receipts = frappe.get_all(RECEIPT, filters={"pending_intake": ["in", list(pending)]}, pluck="name") if pending else []
         frappe.db.rollback()
         for doctype, names in (
+            (RECEIPT, receipts),
             (INTENT_DOCTYPE, intents),
             ("HD Ticket", tickets), ("Communication", communications), (PENDING_INTAKE, pending),
             ("File", [doc.name for doc in attachments]), ("ToDo", todos), ("Email Queue", queued),
@@ -126,22 +129,42 @@ class TestStructuredEmailIntake(TestCase):
             return
         frappe.set_user("Administrator")
         frappe.db.rollback()
-        for pending_name, communication_name, files in self.committed:
-            for name in frappe.get_all(INTENT_DOCTYPE, filters={"pending_intake": pending_name}, pluck="name"):
-                frappe.delete_doc(INTENT_DOCTYPE, name, ignore_permissions=True)
-            frappe.db.set_value(PENDING_INTAKE, pending_name, "original_communication", None)
-            for file, _ in files:
-                frappe.delete_doc("File", file, ignore_permissions=True)
-            frappe.delete_doc("Communication", communication_name, ignore_permissions=True)
-            frappe.delete_doc(PENDING_INTAKE, pending_name, ignore_permissions=True)
+        pending_names = sorted({item[0] for item in self.committed})
+        targets = {"pending_intake": ["in", pending_names]}
+        receipts = frappe.get_all(RECEIPT, filters=targets, fields=["name", "communication"])
+        communication_names = sorted({row.communication for row in receipts if row.communication} | {
+            item[1] for item in self.committed
+        })
+        files = [
+            (name, Path(frappe.get_doc("File", name).get_full_path()))
+            for name in frappe.get_all("File", filters={
+                "attached_to_doctype": "Communication", "attached_to_name": ["in", communication_names],
+            }, pluck="name")
+        ]
+        for row in receipts:
+            frappe.delete_doc(RECEIPT, row.name, ignore_permissions=True)
+        for name in frappe.get_all(INTENT_DOCTYPE, filters=targets, pluck="name"):
+            frappe.delete_doc(INTENT_DOCTYPE, name, ignore_permissions=True)
+        for name in pending_names:
+            frappe.db.set_value(PENDING_INTAKE, name, "original_communication", None)
+        for name in communication_names:
+            frappe.db.set_value("Communication", name, "in_reply_to", None)
+        for name, _ in files:
+            frappe.delete_doc("File", name, ignore_permissions=True)
+        for name in communication_names:
+            frappe.delete_doc("Communication", name, ignore_permissions=True)
+        for name in pending_names:
+            frappe.delete_doc(PENDING_INTAKE, name, ignore_permissions=True)
         self.commit()
-        for pending_name, communication_name, files in self.committed:
-            self.assertFalse(frappe.db.exists(PENDING_INTAKE, pending_name))
-            self.assertFalse(frappe.db.exists("Communication", communication_name))
-            self.assertFalse(frappe.db.exists(INTENT_DOCTYPE, {"pending_intake": pending_name}))
-            for file, path in files:
-                self.assertFalse(frappe.db.exists("File", file))
-                self.assertFalse(path.exists())
+        self.assertFalse(frappe.db.exists(RECEIPT, targets))
+        self.assertFalse(frappe.db.exists(INTENT_DOCTYPE, targets))
+        for name in pending_names:
+            self.assertFalse(frappe.db.exists(PENDING_INTAKE, name))
+        for name in communication_names:
+            self.assertFalse(frappe.db.exists("Communication", name))
+        for name, file_path in files:
+            self.assertFalse(frappe.db.exists("File", name))
+            self.assertFalse(file_path.exists())
         self.committed.clear()
 
     def _enable_fixture(self, **options):
@@ -230,6 +253,21 @@ class TestStructuredEmailIntake(TestCase):
     def _pending_count(self):
         return frappe.db.count(PENDING_INTAKE) if frappe.db.table_exists(PENDING_INTAKE) else 0
 
+    def _enabled_role_user(self, role):
+        for user in frappe.get_all("Has Role", filters={"parenttype": "User", "role": role}, pluck="parent"):
+            if user == "Administrator" or not frappe.db.get_value("User", user, "enabled"):
+                continue
+            if role == "System Manager" or "System Manager" not in frappe.get_roles(user):
+                return user
+        self.fail(f"DEV needs an enabled representative for {role}")
+
+    def _managed_counts(self):
+        return tuple(frappe.db.count(doctype) for doctype in (
+            "HD Ticket", "ToDo", "Email Queue", "Notification Log",
+        )) + (frappe.db.count("Communication", {"sent_or_received": "Sent"}),)
+
+
+class TestStructuredEmailIntake(StructuredEmailIntakeFixture):
     def test_default_off_adapts_only_ticket_mail_and_preserves_native_parsing_and_filtering(self):
         self.assertIs(type(self.account), TelectroEmailAccount)
         self.assertIsInstance(self.account, CustomEmailAccount)
@@ -388,14 +426,6 @@ class TestStructuredEmailIntake(TestCase):
                         continue
                     self.assertFalse(rows)
 
-    def _enabled_role_user(self, role):
-        for user in frappe.get_all("Has Role", filters={"parenttype": "User", "role": role}, pluck="parent"):
-            if user == "Administrator" or not frappe.db.get_value("User", user, "enabled"):
-                continue
-            if role == "System Manager" or "System Manager" not in frappe.get_roles(user):
-                return user
-        self.fail(f"DEV needs an enabled representative for {role}")
-
     def test_sequential_duplicate_reuses_committed_pending_communication_file_and_intent(self):
         self._enable_fixture()
         message_id, raw = self._mime(attachment=True)
@@ -418,11 +448,6 @@ class TestStructuredEmailIntake(TestCase):
         self.assertEqual(self._managed_counts(), before)
         self.assertFalse(replay.flags.is_new_communication)
 
-    def _managed_counts(self):
-        return tuple(frappe.db.count(doctype) for doctype in (
-            "HD Ticket", "ToDo", "Email Queue", "Notification Log",
-        )) + (frappe.db.count("Communication", {"sent_or_received": "Sent"}),)
-
     def test_unmanaged_mail_in_enrolled_fixture_uses_native_ticket_creation(self):
         self._enable_fixture()
         message_id, raw = self._mime(body="Ordinary unstructured message")
@@ -434,19 +459,20 @@ class TestStructuredEmailIntake(TestCase):
         self.assertEqual(frappe.db.get_value("HD Ticket", communication.reference_name, "custom_intake_method"), "Email")
         self.assertEqual(self._pending_count(), before)
 
-    def test_pending_reply_remains_outside_this_slice(self):
+    def test_unapproved_pending_reply_keeps_separate_private_evidence(self):
         self._enable_fixture()
         original_id, raw = self._mime()
         original, = self._fetch(raw)
-        original.process()
+        first = original.process()
+        target = frappe.get_doc(PENDING_INTAKE, first.reference_name)
+        payload = target.validation_payload
         reply_id, reply_raw = self._mime(reply_to=original_id)
         reply, = self._fetch(reply_raw)
-        before = self._pending_count()
-        for _ in range(2):
-            with self.assertRaises(frappe.ValidationError):
-                reply.process()
-        self.assertEqual(self._received(reply_id), [])
-        self.assertEqual(self._pending_count(), before)
+        held = reply.process()
+        self.assertEqual(self._received(reply_id), [held.name])
+        self.assertNotEqual(held.reference_name, target.name)
+        self.assertEqual(target.reload().validation_payload, payload)
+        self.assertEqual(frappe.db.get_value(RECEIPT, {"communication": held.name}, "disposition"), "Private Evidence")
 
     def test_outcome_matrix(self):
         initial_counts = self._managed_counts()
@@ -469,7 +495,7 @@ class TestStructuredEmailIntake(TestCase):
                 self._enable_fixture(**facts)
                 pending, payload, intent = self._pending_result(body=body, attachment=True)
                 self.assertEqual(pending.processing_state, state)
-                self.assertEqual(payload["version"], 1)
+                self.assertEqual(payload["version"], 2)
                 self.assertEqual(payload["outcome"], outcome)
                 self.assertIs(bool(intent), held)
                 self.assertFalse(pending.promoted_ticket)
@@ -701,8 +727,8 @@ class TestStructuredEmailIntake(TestCase):
             patch.object(pull_pilot_inboxes, "ACCOUNTS", [self.account.name]),
             patch.object(frappe, "get_doc", side_effect=get_fixture_account),
             patch.object(pull_pilot_inboxes, "_set") as breadcrumb,
-            patch.object(pull_pilot_inboxes, "_dedupe_seen", return_value=False),
-            patch.object(pull_pilot_inboxes, "_dedupe_mark"),
+            patch.object(pull_pilot_inboxes, "_dedupe_seen", return_value=True) as redis_seen,
+            patch.object(pull_pilot_inboxes, "_dedupe_mark") as redis_mark,
             patch.object(frappe.cache, "lock", return_value=lock),
             patch.object(type(self.account), "get_inbound_mails", return_value=[mail]),
             patch("frappe.core.doctype.communication.communication.Communication.send_email") as notify,
@@ -711,6 +737,8 @@ class TestStructuredEmailIntake(TestCase):
             pull_pilot_inboxes.run()
         commit.assert_called_once()
         breadcrumb.assert_any_call("processed_total", 1)
+        redis_seen.assert_not_called()
+        redis_mark.assert_not_called()
         notify.assert_not_called()
         self.assertFalse(mail.flags.is_new_communication)
         self.assertEqual(len(self._received(message_id)), 1)
@@ -744,7 +772,9 @@ class TestStructuredEmailIntake(TestCase):
             attachment, = communication.get_attachments()
             file = frappe.get_doc("File", attachment.name)
             path = Path(file.get_full_path())
-            seen.update(pending=pending_name, event=event, communication=name, file=file.name, path=path)
+            receipt = frappe.db.get_value(RECEIPT, {"event_key": f"M:{message_id}"}, "name")
+            self.assertTrue(receipt)
+            seen.update(pending=pending_name, event=event, communication=name, file=file.name, path=path, receipt=receipt)
             self.assertEqual(path.read_bytes(), self.key.encode())
             if shared_file:
                 self.assertEqual(path, shared_path)
@@ -761,7 +791,7 @@ class TestStructuredEmailIntake(TestCase):
                 self.account.receive()
         log_error.assert_called_once()
         self.assertTrue(seen)
-        for doctype, key in ((PENDING_INTAKE, "pending"), (INTENT_DOCTYPE, "event"),
+        for doctype, key in ((RECEIPT, "receipt"), (PENDING_INTAKE, "pending"), (INTENT_DOCTYPE, "event"),
                              ("Communication", "communication"), ("File", "file")):
             self.assertFalse(frappe.db.exists(doctype, seen[key]))
         self.assertEqual(self._received(message_id), [])

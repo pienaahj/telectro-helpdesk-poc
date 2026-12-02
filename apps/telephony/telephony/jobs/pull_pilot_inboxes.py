@@ -149,7 +149,9 @@ def run():
                         _set("last_skip_meta", {"acct": acct_name, "reason": "blocked", **meta})
                         continue
 
-                    if ident and _dedupe_seen(acct_name, ident):
+                    # Durable receipts own replay for the synthetic managed adapter.
+                    redis_dedupe = ident and not getattr(m, "uses_inbound_receipts", False)
+                    if redis_dedupe and _dedupe_seen(acct_name, ident):
                         skipped_dedupe += 1
                         _set("last_skip_meta", {"acct": acct_name, "reason": "dedupe", **meta})
                         continue
@@ -160,7 +162,7 @@ def run():
                         processed += 1
                         last_comm = getattr(comm, "name", comm)
 
-                        if ident:
+                        if redis_dedupe:
                             _dedupe_mark(acct_name, ident)
 
                         try:

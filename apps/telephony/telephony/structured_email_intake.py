@@ -19,17 +19,20 @@ from telephony.email01_validation import (
     Requirements,
     ServiceEntitlement,
     VerifiedSender,
-    validate_email01,
 )
 from telephony.email02_clarification import (
     capture_clarification,
+    finish_clarification,
     is_automated,
     is_single_address,
     render_clarification,
 )
+from telephony.email_intake_receipts import delivery_for, existing_receipt, reserve_receipt
+from telephony.pending_email_replies import (
+    PENDING_INTAKE, Thread, accumulate, actionability, can_join, find_thread, parser_findings,
+    prior_payload, resolve_submission, stored_submission, unresolved_service_authority,
+)
 from telephony.ticket_intake_method import ticket_creation
-
-PENDING_INTAKE = "TELECTRO Pending Email Intake"
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,10 @@ class SyntheticIntake:
     locations: tuple[LocationFact, ...] = ()
     equipment: tuple[EquipmentFact, ...] = ()
     requirements: Requirements = Requirements()
+    allow_pending_reply: bool = False
+    general_support_customer: str | None = None
+    ordinary_support_confirmed: bool = False
+    uidvalidity: int | None = None
 
 
 # Only isolated DEV acceptance may inject enrollment and authorization facts.
@@ -116,7 +123,7 @@ def _current_body_parts(part):
                     break
 
 
-def _parse_current_submission(mail):
+def _parse_current_submission(mail, *, partial=False):
     bodies = {}
     for part in _current_body_parts(mail.mail):
         kind = part.get_content_type()
@@ -125,7 +132,9 @@ def _parse_current_submission(mail):
                 Finding("submission", "multiple_mime_body_candidates", FindingStatus.CONFLICTING, private_triage=True),
             ))
         bodies[kind] = mail.get_payload(part)
-    return parse_email01(subject=mail.subject, plain_text=bodies.get("text/plain", ""), html=bodies.get("text/html", ""))
+    return parse_email01(
+        subject=mail.subject, plain_text=bodies.get("text/plain", ""), html=bodies.get("text/html", ""), partial=partial,
+    )
 
 
 def _authenticated_sender(mail, facts):
@@ -144,10 +153,11 @@ def _authenticated_sender(mail, facts):
     return sender if author.addresses[0].addr_spec == sender.address else None
 
 
-def _clarification(mail, facts, sender, result, suggestions):
+def _clarification(mail, facts, sender, result, suggestions, *, authorized_reply=False):
     if (
         not sender or not result.relationship or facts.recipient != sender.address
-        or result.requires_private_triage or is_automated(mail) or mail.is_sender_same_as_receiver()
+        or result.requires_private_triage or is_automated(mail, include_echo=not authorized_reply)
+        or mail.is_sender_same_as_receiver()
         or sender.address.casefold() == (mail.email_account.email_id or "").casefold()
         or sender.address.split("@", 1)[0].lower() in {"mailer-daemon", "postmaster", "no-reply", "noreply"}
     ):
@@ -190,102 +200,245 @@ _FINAL_STATE = {
 
 
 class PendingIntakeMail(TicketInboundMail):
-    def reference_document(self):
-        if self._reference_document is not None:
-            return self._reference_document
-
-        reference = super().reference_document()
-        if reference and reference.doctype != PENDING_INTAKE:
-            return reference
-
-        # A failed decision must also fail if the caller retries this object.
-        self._reference_document = None
-        if reference or self.is_reply() or self.mail.get("References"):
-            frappe.throw("Managed pending or unresolved email replies are outside this intake slice.")
-
-        facts = self._intake
-        sender = _authenticated_sender(self, facts)
-        result = validate_email01(
-            _parse_current_submission(self), receiving=facts.receiving, enrollment=facts.enrollment,
-            sender=sender, entitlements=facts.entitlements, locations=facts.locations,
-            equipment=facts.equipment, requirements=facts.requirements,
-        )
-        if result.outcome == Outcome.OUTSIDE_MANAGED_SCOPE:
-            self._reference_document = ""
-            return self._reference_document
-
-        # Native File permissions include an owner grant. Retain the accepted
-        # privileged processing user for every managed disposition.
-        if frappe.session.user != "Administrator":
-            frappe.throw("Pending email intake requires the privileged processing user.", frappe.PermissionError)
-
-        pending = frappe.get_doc({
-            "doctype": PENDING_INTAKE, "email_account": self.email_account.name,
-            "receiving_folder": facts.receiving[1],
-        }).insert(ignore_permissions=True)
-        self._pending_finalization = pending, sender, result
-        self._reference_document = pending
-        return pending
+    # Only this synthetic, account-scoped adapter owns managed receipts.
+    uses_inbound_receipts = True
 
     def process(self):
-        self._pending_finalization = None
+        facts = self._intake
+        sender = _authenticated_sender(self, facts)
+        delivery = delivery_for(self, facts.receiving, sender, facts.uidvalidity)
+        if receipt := existing_receipt(delivery):
+            return self._replay(receipt)
+
+        thread = find_thread(self.mail)
+        parsed = result = None
+        if not thread.pending and not thread.rejected:
+            native_reference = self.reference_document()
+            if native_reference and native_reference.doctype != PENDING_INTAKE:
+                return super().process()
+            if native_reference or self.mail.get("In-Reply-To") or self.mail.get("References"):
+                thread = Thread(rejected=True)
+            else:
+                parsed = _parse_current_submission(self)
+                result = resolve_submission(parsed, facts, sender)
+                if result.outcome == Outcome.OUTSIDE_MANAGED_SCOPE:
+                    return super().process()
+
+        if not delivery:
+            frappe.throw("Managed email lacks a stable delivery identity and requires mailbox recovery.")
+        if frappe.session.user != "Administrator":
+            frappe.throw("Pending email intake requires the privileged processing user.", frappe.PermissionError)
+        receipt, created = reserve_receipt(delivery)
+        if not created:
+            return self._replay(receipt)
+
+        transport_only = delivery.event_key.startswith("T:")
+        if transport_only or thread.rejected:
+            reason = "missing_or_malformed_message_id" if transport_only else "untrusted_thread_anchor"
+            return self._hold(receipt, reason, transport_only=transport_only)
+        if thread.pending:
+            return self._process_reply(receipt, thread, facts, sender)
+
+        pending = self._new_pending()
+        communication = self._save_native(pending, None)
+        payload = self._finalize(pending, communication, parsed, result, sender)
+        self._finish_receipt(receipt, pending, communication, "Submission", payload["revision"])
+        return communication
+
+    def is_exist_in_system(self):
+        if getattr(self, "_transport_only", False):
+            return None
+        existing = super().is_exist_in_system()
+        if existing and getattr(self, "_managed_delivery", False):
+            frappe.throw("Managed email conflicts with a native Communication without a matching receipt.")
+        return existing
+
+    def as_dict(self):
+        data = super().as_dict()
+        if getattr(self, "_transport_only", False):
+            data["message_id"] = None
+        return data
+
+    def _save_native(self, reference, parent, *, transport_only=False):
+        self._managed_delivery = True
+        self._transport_only = transport_only
+        self._reference_document = reference
+        self._parent_communication = parent or ""
+        self._parent_email_queue = ""
         try:
             communication = super().process()
-            if communication.reference_doctype == PENDING_INTAKE:
-                if self._pending_finalization and self.flags.is_new_communication:
-                    self._finalize(communication)
-                # EmailAccount.receive checks this after its first commit.
-                self.flags.is_new_communication = False
+            if (communication.reference_doctype, communication.reference_name) != (reference.doctype, reference.name):
+                raise ValueError("Managed mail did not persist with its authorized reference.")
+            self.flags.is_new_communication = False
             return communication
         finally:
-            if self._pending_finalization:
-                self._pending_finalization = None
-                self._reference_document = None
+            self._managed_delivery = self._transport_only = False
+            self._reference_document = self._parent_communication = self._parent_email_queue = None
 
-    def _finalize(self, communication):
-        pending, sender, result = self._pending_finalization
-        if communication.reference_name != pending.name or not communication.name:
-            raise ValueError("Pending email finalization requires the original received Communication")
+    def _replay(self, receipt):
+        if frappe.session.user != "Administrator":
+            frappe.throw("Managed receipt replay requires the privileged processing user.", frappe.PermissionError)
+        self.flags.is_new_communication = False
+        self._receipt_outcome(receipt)
+        return frappe.get_doc("Communication", receipt.communication, for_update=True)
 
+    def _new_pending(self):
+        return frappe.get_doc({
+            "doctype": PENDING_INTAKE, "email_account": self.email_account.name,
+            "receiving_folder": self._intake.receiving[1],
+        }).insert(ignore_permissions=True)
+
+    def _finish_receipt(self, receipt, pending, communication, disposition, revision=0):
+        receipt.pending_intake = pending.name
+        receipt.communication = communication.name
+        receipt.disposition = disposition
+        receipt.result_state = pending.processing_state
+        receipt.thread_revision = revision
+        receipt.save(ignore_permissions=True)
+        self._receipt_outcome(receipt)
+
+    def _receipt_outcome(self, receipt):
+        self.flags.managed_receipt_outcome = {
+            "disposition": receipt.disposition, "state": receipt.result_state, "revision": receipt.thread_revision,
+        }
+
+    def _hold(self, receipt, reason, *, transport_only=False):
+        pending = self._new_pending()
+        communication = self._save_native(pending, None, transport_only=transport_only)
+        pending.original_communication = communication.name
+        pending.processing_state = "Private Review"
+        pending.validation_payload = json.dumps({"version": 2, "outcome": reason})
+        pending.save(ignore_permissions=True)
+        self._finish_receipt(receipt, pending, communication, "Private Evidence")
+        return communication
+
+    def _process_reply(self, receipt, thread, facts, sender):
+        pending = frappe.get_doc(PENDING_INTAKE, thread.pending, for_update=True)
+        previous = prior_payload(pending)
+        if not can_join(pending, previous, facts, sender) or is_automated(self, include_echo=False):
+            return self._hold(receipt, "thread_authority_unresolved")
+
+        if pending.promoted_ticket:
+            return self._reply_to_promoted(receipt, pending, thread, previous, facts, sender)
+
+        revisions = {}
+        revision = previous.get("revision", 1) + 1
+        if previous.get("version") == 2 and "supplied_values" in previous:
+            parsed, revision, revisions = accumulate(
+                previous, _parse_current_submission(self, partial=True), thread.revision,
+            )
+            result = resolve_submission(parsed, facts, sender)
+        else:
+            # P1 does not attempt to reconstruct a candidate from the native
+            # display body or from normalized, previously accepted values.
+            parsed = _parse_current_submission(self)
+            result = resolve_submission(parsed, facts, sender)
+            if result.outcome != Outcome.COMPLETE:
+                return self._hold(receipt, "legacy_fresh_complete_submission_required")
+        if result.outcome in {Outcome.PRIVATE_IDENTITY_TRIAGE, Outcome.OUTSIDE_MANAGED_SCOPE} or any(
+            finding.field == "customer" for finding in result.findings
+        ):
+            return self._hold(receipt, "thread_identity_conflict")
+
+        parent = frappe.get_doc("Communication", thread.parent, for_update=True)
+        if (parent.reference_doctype, parent.reference_name) != (PENDING_INTAKE, pending.name):
+            return self._hold(receipt, "untrusted_thread_anchor")
+        communication = self._save_native(pending, parent)
+        self._finalize(pending, communication, parsed, result, sender, previous, revision, revisions)
+        self._finish_receipt(receipt, pending, communication, "Authorized Reply", revision)
+        return communication
+
+    def _reply_to_promoted(self, receipt, pending, thread, previous, facts, sender):
+        ticket = frappe.get_doc("HD Ticket", pending.promoted_ticket, for_update=True)
+        authority = previous["established_authority"]
+        if (ticket.customer, ticket.custom_customer, ticket.custom_fulfilment_party) != (
+            authority["hd_customer"], authority["erp_customer"], "Telectro",
+        ) or previous.get("version") != 2 or "supplied_values" not in previous:
+            return self._hold(receipt, "promoted_ticket_authority_unresolved")
+        parsed = stored_submission(previous)
+        result = resolve_submission(parsed, facts, sender)
+        if unresolved_service_authority(parsed, result, previous) or not actionability(parsed, result, facts):
+            return self._hold(receipt, "promoted_ticket_authority_unresolved")
+        parent = frappe.get_doc("Communication", thread.parent, for_update=True)
+        parent_reference = parent.reference_doctype, parent.reference_name
+        if parent_reference not in {(PENDING_INTAKE, pending.name), ("HD Ticket", ticket.name)}:
+            return self._hold(receipt, "untrusted_thread_anchor")
+        ticket_parent = parent if parent.reference_doctype == "HD Ticket" else None
+        communication = self._save_native(ticket, ticket_parent)
+        self._finish_receipt(receipt, pending, communication, "Authorized Ticket Reply", previous["revision"])
+        return communication
+
+    def _finalize(self, pending, communication, parsed, result, sender, previous=None, revision=1, revisions=None):
         suggestions = [
             {"field": item.field, "code": item.code, "value": item.suggestion}
             for item in result.findings if item.suggestion
         ]
+        service_restricted = unresolved_service_authority(parsed, result, previous)
+        ready = None if service_restricted else actionability(parsed, result, self._intake)
+        if not previous and is_automated(self):
+            ready = None
         mode = body = None
         state = _FINAL_STATE.get(result.outcome, "Private Review")
-        if result.outcome in {Outcome.INCOMPLETE, Outcome.INVALID}:
+        if ready:
+            state = "Complete Deferred"
+        elif state == "Complete Deferred":
+            state = "Private Review"
+        elif not service_restricted and result.outcome in {Outcome.INCOMPLETE, Outcome.INVALID}:
             mode, body = _clarification(
                 self, self._intake, sender, result, {item["field"]: item["value"] for item in suggestions},
+                authorized_reply=bool(previous),
             )
             if body:
                 state = "Awaiting Clarification"
 
         relationship = result.relationship
+        authority = dict(previous.get("established_authority", {})) if previous else {
+            "sender": sender.address if sender else None,
+            "contact": relationship.contact if relationship else None,
+            "hd_customer": relationship.hd_customer if relationship else None,
+            "erp_customer": relationship.erp_customer if relationship else None,
+            "clarification_recipient": None,
+        }
+        if body and not authority.get("clarification_recipient"):
+            authority["clarification_recipient"] = self._intake.recipient
+        blocked = {item.field for item in result.findings}
+        accepted = {field: value for field, value in result.accepted_values.items() if field not in blocked}
+        last_accepted = {}
+        if previous:
+            last_accepted = previous.get("last_accepted_values", {}) | previous.get("accepted_values", {})
         payload = {
-            "version": 1,
+            "version": 2,
+            "revision": revision,
+            "field_revisions": revisions or {},
             "outcome": result.outcome,
-            "accepted_values": result.accepted_values,
+            "actionability": ready,
+            "unresolved_service_authority": service_restricted,
+            "supplied_values": parsed.values,
+            "parser_findings": parser_findings(parsed),
+            "accepted_values": accepted,
+            "last_accepted_values": {key: value for key, value in last_accepted.items() if key not in accepted},
             "findings": [
                 {"field": item.field, "code": item.code, "status": item.status, "private_triage": item.private_triage}
                 for item in result.findings
             ],
             "suggestions": suggestions,
-            "established_authority": {
-                "sender": sender.address if sender else None,
-                "contact": relationship.contact if relationship else None,
-                "hd_customer": relationship.hd_customer if relationship else None,
-                "erp_customer": relationship.erp_customer if relationship else None,
-                "clarification_recipient": self._intake.recipient if body else None,
-            },
+            "established_authority": authority,
             "entitlement": asdict(result.entitlement) if result.entitlement else {"decision": "not_evaluated"},
+            "general_support_customer": (
+                self._intake.general_support_customer if ready == "investigation" and not result.entitlement else None
+            ),
             "clarification_mode": mode if body else None,
         }
-        pending.original_communication = communication.name
+        if not pending.original_communication:
+            pending.original_communication = communication.name
         pending.processing_state = state
         pending.validation_payload = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         pending.save(ignore_permissions=True)
-        if body:
+        if previous:
+            finish_clarification(pending.name, actionable=bool(ready), recipient=self._intake.recipient, body=body)
+        elif body:
             capture_clarification(pending.name, self._intake.recipient, body)
+        return payload
 
 
 def keep_pending_communication_private(doc, method=None):

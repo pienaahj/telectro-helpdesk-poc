@@ -39,7 +39,7 @@
       "label": "Processing State",
       "fieldtype": "Select",
       "read_only": 1,
-      "options": "\nAwaiting Clarification\nPrivate Review\nSpecialized Workflow\nOutside Pilot\nComplete Deferred"
+      "options": "\nAwaiting Clarification\nPrivate Review\nSpecialized Workflow\nOutside Pilot\nComplete Deferred\nPromoted"
     },
     {
       "fieldname": "validation_payload",

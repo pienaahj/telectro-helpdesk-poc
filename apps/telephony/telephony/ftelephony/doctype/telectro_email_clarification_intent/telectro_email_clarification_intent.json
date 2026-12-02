@@ -64,7 +64,7 @@
       "label": "Status",
       "fieldtype": "Select",
       "read_only": 1,
-      "options": "Held",
+      "options": "Held\nSuperseded",
       "default": "Held",
       "reqd": 1
     }
