@@ -104,11 +104,21 @@ class Requirements:
 
 
 @dataclass(frozen=True)
+class EntitlementDecision:
+    erp_customer: str
+    service_area: str
+    campus: str | None
+    decision: str
+
+
+@dataclass(frozen=True)
 class ValidationResult:
     outcome: Outcome
     findings: tuple[Finding, ...] = ()
     accepted_values: dict[str, str] = field(default_factory=dict)
     ticket_fields: dict[str, str] | None = None
+    relationship: CustomerRelationship | None = None
+    entitlement: EntitlementDecision | None = None
 
     @property
     def requires_private_triage(self) -> bool:
@@ -244,22 +254,31 @@ def _resolve_location(
     return next(iter(matches), None), None
 
 
-def _entitlement_finding(
+def _evaluate_entitlement(
     rules: tuple[ServiceEntitlement, ...], erp_customer: str, area: str, campus: str | None,
-) -> Finding | None:
+) -> tuple[EntitlementDecision, Finding | None]:
     applicable = [rule for rule in rules if rule.erp_customer == erp_customer and rule.service_area == area]
     scoped = [rule for rule in applicable if rule.campus is not None and rule.campus == campus]
     customer_wide = [rule for rule in applicable if rule.campus is None]
     if campus is None and any(rule.campus is not None for rule in applicable):
-        return Finding("location", "location_required_for_entitlement", FindingStatus.MISSING)
+        return (
+            EntitlementDecision(erp_customer, area, None, "location_required"),
+            Finding("location", "location_required_for_entitlement", FindingStatus.MISSING),
+        )
     decisions = {rule.allowed for rule in (scoped or customer_wide)}
+    scope = campus if scoped or not customer_wide else None
     if decisions == {True}:
-        return None
+        return EntitlementDecision(erp_customer, area, scope, "allowed"), None
     if decisions == {False}:
-        return Finding("service_area", "service_entitlement_denied", FindingStatus.INVALID, private_triage=True)
-    if len(decisions) > 1:
-        return Finding("service_area", "service_entitlement_conflicting", FindingStatus.CONFLICTING, private_triage=True)
-    return Finding("service_area", "service_entitlement_unresolved", FindingStatus.MISSING, private_triage=True)
+        decision, status = "denied", FindingStatus.INVALID
+    elif decisions:
+        decision, status = "conflicting", FindingStatus.CONFLICTING
+    else:
+        decision, status = "unresolved", FindingStatus.MISSING
+    return (
+        EntitlementDecision(erp_customer, area, scope, decision),
+        Finding("service_area", f"service_entitlement_{decision}", status, private_triage=True),
+    )
 
 
 def _equipment_link(
@@ -442,9 +461,9 @@ def validate_email01(
         location=location, requirements=requirements,
     )
 
-    entitlement_issue = None
+    entitlement = entitlement_issue = None
     if area and not area_outside_pilot and area != DATA_REQUEST and "location" not in {item.field for item in findings}:
-        entitlement_issue = _entitlement_finding(
+        entitlement, entitlement_issue = _evaluate_entitlement(
             entitlements, customer.erp_customer, area, location.campus if location else None,
         )
         if not entitlement_issue:
@@ -454,7 +473,7 @@ def validate_email01(
         findings.append(entitlement_issue)
 
     def result(outcome):
-        return ValidationResult(outcome, tuple(findings), accepted)
+        return ValidationResult(outcome, tuple(findings), accepted, relationship=customer, entitlement=entitlement)
 
     if area_outside_pilot:
         findings.append(Finding("service_area", "service_area_outside_pilot", FindingStatus.INVALID, private_triage=True))
@@ -471,4 +490,6 @@ def validate_email01(
     return ValidationResult(
         Outcome.COMPLETE, accepted_values=accepted,
         ticket_fields=_candidate_fields(accepted, ticket_type, customer, location, equipment_name),
+        relationship=customer,
+        entitlement=entitlement,
     )

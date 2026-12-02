@@ -1,5 +1,8 @@
 """Focused synthetic MIME tests for the native inbound reference adapter."""
 
+import json
+from base64 import b64decode
+from dataclasses import replace
 from email.message import EmailMessage
 from pathlib import Path
 from unittest import TestCase
@@ -14,13 +17,20 @@ from helpdesk.overrides.email_account import CustomEmailAccount
 from helpdesk.search_sqlite import HelpdeskSearch
 from werkzeug.exceptions import Forbidden
 
+from telephony.email01_parser import parse_email01
+from telephony.email01_validation import LocationFact, MailboxEnrollment, ServiceEntitlement, VerifiedSender
+from telephony.email02_clarification import INTENT_DOCTYPE, SUBJECT, capture_clarification, render_clarification
+from telephony.jobs import pull_pilot_inboxes
 from telephony.structured_email_intake import (
     PENDING_INTAKE,
     PendingIntakeMail,
+    SyntheticIntake,
     TelectroEmailAccount,
     TicketInboundMail,
     _synthetic_intake,
 )
+
+from telephony.tests.test_email01 import CUSTOMER, GENERAL, as_html, body as submission
 
 
 class TestStructuredEmailIntake(TestCase):
@@ -37,6 +47,9 @@ class TestStructuredEmailIntake(TestCase):
         self.sender = f"{self.key}@intake.example.invalid"
         self.counter = 0
         self.pending_before = set(frappe.get_all(PENDING_INTAKE, pluck="name"))
+        self.commit = frappe.db.commit
+        self.committed = []
+        self.addCleanup(self._cleanup_committed)
         sendmail = patch.object(frappe, "sendmail")
         commit = patch.object(frappe.db, "commit", side_effect=AssertionError("Unexpected test commit"))
         self.sendmail = sendmail.start()
@@ -62,11 +75,14 @@ class TestStructuredEmailIntake(TestCase):
     def tearDown(self):
         frappe.set_user("Administrator")
         tickets = frappe.get_all("HD Ticket", filters={"raised_by": self.sender}, pluck="name")
-        communications = frappe.get_all("Communication", filters={"sender": self.sender}, pluck="name")
+        self._cleanup_committed()
+        communications = frappe.get_all(
+            "Communication", filters={"message_id": ["like", f"{self.key}-%"]}, pluck="name",
+        )
         pending = set(frappe.get_all(PENDING_INTAKE, pluck="name")) - self.pending_before
         attachments = [
             frappe.get_doc("File", name) for name in frappe.get_all(
-                "File", filters={"file_name": f"{self.key}.bin"}, pluck="name",
+                "File", filters={"file_name": ["in", [f"{self.key}.{ext}" for ext in ("bin", "txt", "png")]]}, pluck="name",
             )
         ]
         queued = frappe.get_all(
@@ -80,8 +96,13 @@ class TestStructuredEmailIntake(TestCase):
                     pluck="name",
                 ))
 
+        intents = frappe.get_all(
+            INTENT_DOCTYPE, filters={"pending_intake": ["in", list(pending)]}, pluck="name",
+        ) if pending else []
+
         frappe.db.rollback()
         for doctype, names in (
+            (INTENT_DOCTYPE, intents),
             ("HD Ticket", tickets), ("Communication", communications), (PENDING_INTAKE, pending),
             ("File", [doc.name for doc in attachments]), ("ToDo", todos), ("Email Queue", queued),
         ):
@@ -100,34 +121,102 @@ class TestStructuredEmailIntake(TestCase):
                         read_only=True,
                     ))
 
-    def _enable_fixture(self):
-        token = _synthetic_intake.set(
-            (self.account.name, lambda mail: mail.text_content.strip() == f"Incomplete {self.key}")
+    def _cleanup_committed(self):
+        if not self.committed:
+            return
+        frappe.set_user("Administrator")
+        frappe.db.rollback()
+        for pending_name, communication_name, files in self.committed:
+            for name in frappe.get_all(INTENT_DOCTYPE, filters={"pending_intake": pending_name}, pluck="name"):
+                frappe.delete_doc(INTENT_DOCTYPE, name, ignore_permissions=True)
+            frappe.db.set_value(PENDING_INTAKE, pending_name, "original_communication", None)
+            for file, _ in files:
+                frappe.delete_doc("File", file, ignore_permissions=True)
+            frappe.delete_doc("Communication", communication_name, ignore_permissions=True)
+            frappe.delete_doc(PENDING_INTAKE, pending_name, ignore_permissions=True)
+        self.commit()
+        for pending_name, communication_name, files in self.committed:
+            self.assertFalse(frappe.db.exists(PENDING_INTAKE, pending_name))
+            self.assertFalse(frappe.db.exists("Communication", communication_name))
+            self.assertFalse(frappe.db.exists(INTENT_DOCTYPE, {"pending_intake": pending_name}))
+            for file, path in files:
+                self.assertFalse(frappe.db.exists("File", file))
+                self.assertFalse(path.exists())
+        self.committed.clear()
+
+    def _enable_fixture(self, **options):
+        facts = SyntheticIntake(
+            receiving=(self.account.name, None),
+            enrollment=MailboxEnrollment(self.account.name, None, GENERAL.service_areas),
+            sender=VerifiedSender(self.sender, (CUSTOMER,)),
+            recipient=self.sender,
+            allow_standard=True,
+            allow_restricted_service_area=True,
+            entitlements=(ServiceEntitlement(CUSTOMER.erp_customer, "CCTV", True),),
         )
+        token = _synthetic_intake.set(replace(facts, **options))
         self.addCleanup(_synthetic_intake.reset, token)
 
-    def _mime(self, *, reply_to=None, attachment=False, generated=False, body=None):
+    def _mime(self, *, reply_to=None, attachment=False, generated=False, body=None, html=None,
+              subject=None, headers=None, attachments=(), author=None, inline=False):
         self.counter += 1
         message_id = f"{self.key}-{self.counter}@intake.example.invalid"
         message = EmailMessage()
         message["Message-ID"] = f"<{message_id}>"
-        message["From"] = self.sender
+        message["From"] = author or self.sender
         message["To"] = "helpdesk@example.invalid"
-        message["Subject"] = f"P2 fixture {self.key}"
+        message["Subject"] = subject or f"Intake fixture {self.key}"
         if reply_to:
             message["In-Reply-To"] = f"<{reply_to}>"
         if generated:
-            message["X-Auto-Generated"] = "p2-fixture"
-        message.set_content(body or f"Incomplete {self.key}")
+            message["X-Auto-Generated"] = "intake-fixture"
+        for header, value in (headers or {}).items():
+            message[header] = value
+        message.set_content(body if body is not None else submission(business_impact=""))
+        if html is not None:
+            message.add_alternative(html, subtype="html")
+        if inline:
+            pixel = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=")
+            message.get_payload()[-1].add_related(
+                pixel + self.key.encode(), maintype="image", subtype="png",
+                cid="<intake-inline>", filename=f"{self.key}.png",
+            )
         if attachment:
             message.add_attachment(
                 self.key.encode(), maintype="application", subtype="octet-stream",
                 filename=f"{self.key}.bin",
             )
+        for item in attachments:
+            message.add_attachment(item, filename=f"{self.key}.txt")
         return message_id, message.as_bytes()
+
+    def _pending_result(self, **message_options):
+        message_id, raw = self._mime(**message_options)
+        mail, = self._fetch(raw)
+        communication = mail.process()
+        self.assertEqual(self._received(message_id), [communication.name])
+        self.assertEqual(communication.reference_doctype, PENDING_INTAKE)
+        pending = frappe.get_doc(PENDING_INTAKE, communication.reference_name)
+        self.assertEqual(pending.original_communication, communication.name)
+        if message_options.get("attachment"):
+            attachment, = communication.get_attachments()
+            self.assertTrue(frappe.db.get_value("File", attachment.name, "is_private"))
+        self.assertFalse(mail.flags.is_new_communication)
+        intents = frappe.get_all(INTENT_DOCTYPE, filters={"pending_intake": pending.name}, pluck="name")
+        self.assertLessEqual(len(intents), 1)
+        intent = frappe.get_doc(INTENT_DOCTYPE, intents[0]) if intents else None
+        return pending, json.loads(pending.validation_payload), intent
+
+    def _remember_commit(self, communication):
+        files = [
+            (item.name, Path(frappe.get_doc("File", item.name).get_full_path()))
+            for item in communication.get_attachments()
+        ]
+        self.committed.append((communication.reference_name, communication.name, files))
 
     def _fetch(self, *messages):
         server = Mock()
+        server.settings = {}
         server.get_messages.return_value = {"latest_messages": list(messages)}
         with patch.object(type(self.account), "get_incoming_server", return_value=server):
             return self.account.get_inbound_mails()
@@ -247,6 +336,11 @@ class TestStructuredEmailIntake(TestCase):
         self.assertEqual(communication.reference_doctype, PENDING_INTAKE)
         intake = frappe.get_doc(PENDING_INTAKE, communication.reference_name)
         self.assertEqual(intake.email_account, self.account.name)
+        self.assertEqual(intake.original_communication, communication.name)
+        self.assertEqual(intake.processing_state, "Awaiting Clarification")
+        name, = frappe.get_all(INTENT_DOCTYPE, filters={"pending_intake": intake.name}, pluck="name")
+        intent = frappe.get_doc(INTENT_DOCTYPE, name)
+        self.assertEqual(intent.status, "Held")
         self.assertEqual(self._pending_count(), pending + 1)
         self.assertEqual(self._received(message_id), [communication.name])
         attachment, = communication.get_attachments()
@@ -264,6 +358,10 @@ class TestStructuredEmailIntake(TestCase):
         frappe.set_user(manager)
         self.assertTrue(intake.has_permission("read"))
         self.assertFalse(intake.has_permission("write"))
+        self.assertTrue(intent.has_permission("read"))
+        self.assertFalse(intent.has_permission("write"))
+        self.assertTrue(frappe.get_doc("Communication", communication.name).has_permission("read"))
+        self.assertTrue(file.is_downloadable())
 
         for role in ("TELECTRO-POC Role - Tech", "Customer", "TELECTRO-POC Role - Partner", "Guest"):
             with self.subTest(role=role):
@@ -271,6 +369,7 @@ class TestStructuredEmailIntake(TestCase):
                 user = "Guest" if role == "Guest" else self._enabled_role_user(role)
                 frappe.set_user(user)
                 self.assertFalse(intake.has_permission("read"))
+                self.assertFalse(intent.has_permission("read"))
                 # The native insert returns a worker object with ignore_permissions.
                 # A request loads a new document without that insert flag.
                 self.assertFalse(frappe.get_doc("Communication", communication.name).has_permission("read"))
@@ -279,7 +378,10 @@ class TestStructuredEmailIntake(TestCase):
                     download_private_file(file.file_url)
                 with self.assertRaises(frappe.PermissionError):
                     download_file(file.file_url)
-                for doctype, name in (("Communication", communication.name), ("File", file.name)):
+                for doctype, name in (
+                    (PENDING_INTAKE, intake.name), (INTENT_DOCTYPE, intent.name),
+                    ("Communication", communication.name), ("File", file.name),
+                ):
                     try:
                         rows = frappe.get_list(doctype, filters={"name": name})
                     except frappe.PermissionError:
@@ -294,30 +396,378 @@ class TestStructuredEmailIntake(TestCase):
                 return user
         self.fail(f"DEV needs an enabled representative for {role}")
 
-    def test_sequential_duplicate_reuses_communication_and_attachment(self):
+    def test_sequential_duplicate_reuses_committed_pending_communication_file_and_intent(self):
         self._enable_fixture()
         message_id, raw = self._mime(attachment=True)
         original, = self._fetch(raw)
         communication = original.process()
         attachment, = communication.get_attachments()
-        before = (frappe.db.count("HD Ticket"), self._pending_count(), frappe.db.count("Email Queue"))
+        self._remember_commit(communication)
+        self.commit()
+
+        filters = {"pending_intake": communication.reference_name}
+        event, = frappe.get_all(INTENT_DOCTYPE, filters=filters, pluck="name")
+        before = self._managed_counts()
         replay, = self._fetch(raw)
-        replayed = replay.process()
+        with patch.object(PendingIntakeMail, "_finalize", side_effect=AssertionError("Replay finalized")):
+            replayed = replay.process()
         self.assertEqual((replayed.name, replayed.reference_name), (communication.name, communication.reference_name))
         self.assertEqual(self._received(message_id), [communication.name])
         self.assertEqual([file.name for file in replayed.get_attachments()], [attachment.name])
-        self.assertEqual(
-            (frappe.db.count("HD Ticket"), self._pending_count(), frappe.db.count("Email Queue")), before
-        )
+        self.assertEqual(frappe.get_all(INTENT_DOCTYPE, filters=filters, pluck="name"), [event])
+        self.assertEqual(self._managed_counts(), before)
         self.assertFalse(replay.flags.is_new_communication)
 
-    def test_unsupported_managed_message_does_not_fall_through_to_ticket_creation(self):
+    def _managed_counts(self):
+        return tuple(frappe.db.count(doctype) for doctype in (
+            "HD Ticket", "ToDo", "Email Queue", "Notification Log",
+        )) + (frappe.db.count("Communication", {"sent_or_received": "Sent"}),)
+
+    def test_unmanaged_mail_in_enrolled_fixture_uses_native_ticket_creation(self):
         self._enable_fixture()
-        message_id, raw = self._mime(body="Outside the incomplete fixture")
+        message_id, raw = self._mime(body="Ordinary unstructured message")
         mail, = self._fetch(raw)
-        before = (frappe.db.count("HD Ticket"), self._pending_count())
+        before = self._pending_count()
+        communication = mail.process()
+        self.assertEqual(self._received(message_id), [communication.name])
+        self.assertEqual(communication.reference_doctype, "HD Ticket")
+        self.assertEqual(frappe.db.get_value("HD Ticket", communication.reference_name, "custom_intake_method"), "Email")
+        self.assertEqual(self._pending_count(), before)
+
+    def test_pending_reply_remains_outside_this_slice(self):
+        self._enable_fixture()
+        original_id, raw = self._mime()
+        original, = self._fetch(raw)
+        original.process()
+        reply_id, reply_raw = self._mime(reply_to=original_id)
+        reply, = self._fetch(reply_raw)
+        before = self._pending_count()
         for _ in range(2):
             with self.assertRaises(frappe.ValidationError):
-                mail.process()
+                reply.process()
+        self.assertEqual(self._received(reply_id), [])
+        self.assertEqual(self._pending_count(), before)
+
+    def test_outcome_matrix(self):
+        initial_counts = self._managed_counts()
+        cases = (
+            ({}, submission(), "complete", "Complete Deferred", False),
+            ({}, submission(business_impact=""), "incomplete", "Awaiting Clarification", True),
+            ({}, submission(required_by="tomorrow"), "invalid_or_conflicting", "Awaiting Clarification", True),
+            ({"sender": None}, submission(), "private_identity_triage", "Private Review", False),
+            ({"entitlements": ()}, submission(), "service_entitlement_unresolved_or_denied", "Private Review", False),
+            ({}, submission(request_type="Service Request", service_area="5"), "specialized_workflow_required",
+             "Specialized Workflow", False),
+            ({}, submission(service_area="Other"), "service_area_outside_pilot", "Outside Pilot", False),
+            ({"entitlements": ()}, submission(required_by="soon"), "invalid_or_conflicting", "Private Review", False),
+            ({}, submission(service_area="5"), "invalid_or_conflicting", "Private Review", False),
+            ({"entitlements": (ServiceEntitlement(CUSTOMER.erp_customer, "CCTV", False),)}, submission(),
+             "service_entitlement_unresolved_or_denied", "Private Review", False),
+        )
+        for facts, body, outcome, state, held in cases:
+            with self.subTest(outcome=outcome, state=state):
+                self._enable_fixture(**facts)
+                pending, payload, intent = self._pending_result(body=body, attachment=True)
+                self.assertEqual(pending.processing_state, state)
+                self.assertEqual(payload["version"], 1)
+                self.assertEqual(payload["outcome"], outcome)
+                self.assertIs(bool(intent), held)
+                self.assertFalse(pending.promoted_ticket)
+                self.assertIsNone(pending.receiving_folder)
+        self.assertEqual(initial_counts, self._managed_counts())
+
+    def test_authorized_standard_prefill_and_entitlement_scope(self):
+        self._enable_fixture(
+            locations=(LocationFact(CUSTOMER.erp_customer, "campus-secret", "Workshop", is_default=True),),
+            entitlements=(ServiceEntitlement(CUSTOMER.erp_customer, "CCTV", True, "campus-secret"),),
+        )
+        exact_description = "Camera stopped.\nThe second camera is working."
+        _, payload, intent = self._pending_result(body=submission(description=exact_description, business_impact=""))
+        self.assertEqual(payload["accepted_values"]["description"], exact_description)
+        self.assertEqual(payload["clarification_mode"], "standard")
+        self.assertEqual(payload["entitlement"], {
+            "erp_customer": CUSTOMER.erp_customer, "service_area": "CCTV", "decision": "allowed", "campus": "campus-secret",
+        })
+        self.assertEqual(payload["established_authority"]["contact"], CUSTOMER.contact)
+        parsed = parse_email01(subject=intent.rendered_subject, plain_text=intent.rendered_body)
+        self.assertEqual(parsed.values["customer"], CUSTOMER.customer_labels[0])
+        self.assertEqual(parsed.values["request_type"], "Fault Report")
+        self.assertEqual(parsed.values["location"], "Workshop")
+        self.assertEqual(parsed.values["description"], exact_description)
+        self.assertEqual(parsed.values["business_impact"], "")
+        self.assertIn("- Business Impact", intent.rendered_body)
+        self.assertFalse(parsed.findings)
+        for internal_id in (CUSTOMER.contact, CUSTOMER.erp_customer, CUSTOMER.hd_customer, "campus-secret"):
+            self.assertNotIn(internal_id, intent.rendered_body)
+
+    def test_restricted_not_sure_asks_only_for_service_area_without_customer_disclosure(self):
+        self._enable_fixture(
+            allow_standard=False,
+            locations=(LocationFact(CUSTOMER.erp_customer, "campus-secret", "Secret site", is_default=True),),
+        )
+        pending, payload, intent = self._pending_result(
+            body=submission(service_area="6", description="Security camera fault.", business_impact=""),
+        )
+        self.assertEqual(pending.processing_state, "Awaiting Clarification")
+        self.assertEqual(payload["clarification_mode"], "restricted_service_area")
+        self.assertEqual(payload["entitlement"], {"decision": "not_evaluated"})
+        self.assertNotIn("service_area", payload["accepted_values"])
+        self.assertEqual(payload["suggestions"], [{"field": "service_area", "code": "service_area_unresolved", "value": "CCTV"}])
+        parsed = parse_email01(subject=SUBJECT, plain_text=intent.rendered_body)
+        self.assertFalse(parsed.findings)
+        self.assertEqual({key: value for key, value in parsed.values.items() if value}, {"request_type": "Fault Report"})
+        self.assertIn("Advisory Service Area suggestion — CCTV", intent.rendered_body.split("--- BEGIN")[0])
+        self.assertNotIn("- Business Impact", intent.rendered_body)
+        for secret in ("Secret site", CUSTOMER.contact_name, CUSTOMER.callback_number, CUSTOMER.customer_labels[0],
+                       CUSTOMER.contact, CUSTOMER.hd_customer, CUSTOMER.erp_customer, "loading-bay"):
+            self.assertNotIn(secret, intent.rendered_body)
+
+    def test_restricted_permission_does_not_cover_identified_service_or_unverified_authority(self):
+        other = replace(CUSTOMER, contact="other-contact", erp_customer="other-customer")
+        cases = (
+            ({"allow_restricted_service_area": False}, {}),
+            ({"recipient": "third-party@example.invalid"}, {}),
+            ({"recipient": self.sender + "\r\nCc: third-party@example.invalid"}, {}),
+            ({"sender": VerifiedSender(self.sender, (CUSTOMER, other))}, {}),
+            ({"sender": VerifiedSender(self.sender, (CUSTOMER,), "unauthorized-delegate")}, {}),
+            ({}, {"customer": "Unrelated organization"}),
+            ({"entitlements": ()}, {"service_area": "CCTV"}),
+        )
+        for facts, values in cases:
+            with self.subTest(facts=list(facts), fields=values):
+                self._enable_fixture(**facts)
+                pending, _, intent = self._pending_result(body=submission(**({"service_area": "Not sure"} | values)))
+                self.assertEqual(pending.processing_state, "Private Review")
+                self.assertIsNone(intent)
+
+    def test_reply_to_cannot_substitute_recipient_or_authenticate_author(self):
+        self._enable_fixture()
+        _, _, intent = self._pending_result(headers={"Reply-To": "third-party@example.invalid"})
+        self.assertEqual(intent.recipient, self.sender)
+        pending, payload, intent = self._pending_result(
+            author="third-party@example.invalid", headers={"Reply-To": self.sender},
+        )
+        self.assertIsNone(intent)
+        self.assertEqual(pending.processing_state, "Private Review")
+        self.assertEqual(payload["outcome"], "private_identity_triage")
+        self.assertIsNone(payload["established_authority"]["sender"])
+
+    def test_malformed_author_uses_private_review_even_with_valid_reply_to(self):
+        self._enable_fixture()
+        _, raw = self._mime(headers={"Reply-To": self.sender})
+        raw = raw.replace(f"From: {self.sender}".encode(), b"From: <", 1)
+        mail, = self._fetch(raw)
+        communication = mail.process()
+        self.assertEqual(communication.reference_doctype, PENDING_INTAKE)
+        pending = frappe.get_doc(PENDING_INTAKE, communication.reference_name)
+        payload = json.loads(pending.validation_payload)
+        self.assertEqual(pending.processing_state, "Private Review")
+        self.assertIsNone(payload["established_authority"]["sender"])
+        self.assertFalse(frappe.db.exists(INTENT_DOCTYPE, {"pending_intake": pending.name}))
+
+    def test_mime_attachment_forward_and_quote_are_not_submission_fields(self):
+        self._enable_fixture()
+        forwarded = EmailMessage()
+        forwarded["From"] = "other@example.invalid"
+        forwarded["Subject"] = "Forwarded form"
+        forwarded.set_content(submission(business_impact="forwarded-secret"))
+        for text, html in (
+            (submission(business_impact=""), None),
+            (submission(business_impact="") + "\n> Business Impact: quoted-secret", None),
+            ("Please see the HTML form", as_html(submission(business_impact="")) + "<blockquote>quoted-secret</blockquote>"),
+        ):
+            _, payload, intent = self._pending_result(
+                body=text, html=html, attachments=(submission(business_impact="attached-secret"), forwarded),
+            )
+            self.assertNotIn("business_impact", payload["accepted_values"])
+            self.assertTrue(intent)
+            for forbidden in ("forwarded-secret", "quoted-secret", "attached-secret"):
+                self.assertNotIn(forbidden, intent.rendered_body)
+
+    def test_native_inline_file_remains_private_and_cid_is_rewritten(self):
+        self._enable_fixture()
+        _, raw = self._mime(
+            html=as_html(submission(business_impact="")) + '<img src="cid:intake-inline">',
+            inline=True,
+        )
+        mail, = self._fetch(raw)
+        communication = mail.process()
+        self.assertEqual(communication.reference_doctype, PENDING_INTAKE)
+        attachment, = communication.get_attachments()
+        file = frappe.get_doc("File", attachment.name)
+        self.assertTrue(file.is_private)
+        self.assertEqual(file.attached_to_name, communication.name)
+        self.assertIn(file.file_url, communication.content)
+        self.assertNotIn("cid:intake-inline", communication.content)
+        self.assertTrue(frappe.db.exists(INTENT_DOCTYPE, {"pending_intake": communication.reference_name}))
+
+    def test_unsafe_rendering_retains_private_review(self):
+        for unsafe in (
+            "first\nContact Person: injected",
+            "first\n--- END EMAIL-01 ---",
+            "first\nOn Monday Someone wrote:",
+            "first\r\nBcc: third-party@example.invalid",
+        ):
+            with self.subTest(value=unsafe):
+                self.assertIsNone(render_clarification({"description": unsafe}, {"business_impact"}, {}))
+        self._enable_fixture()
+        pending, payload, intent = self._pending_result(body=submission(description="invisible\u202epayload", business_impact=""))
+        self.assertEqual(payload["accepted_values"]["description"], "invisible\u202epayload")
+        self.assertEqual(pending.processing_state, "Private Review")
+        self.assertIsNone(intent)
+
+    def test_automated_loop_cases_hold_no_intent(self):
+        self._enable_fixture()
+        for headers in (
+            {"Auto-Submitted": "auto-replied"}, {"Return-Path": "<>"}, {"Precedence": "bulk"},
+            {"List-Id": "list.example.invalid"}, {"X-Autoreply": "yes"}, {"isnotification": "notification"},
+        ):
+            with self.subTest(headers=headers):
+                pending, _, intent = self._pending_result(headers=headers)
+                self.assertEqual(pending.processing_state, "Private Review")
+                self.assertIsNone(intent)
+        _, _, intent = self._pending_result(subject="Re: " + SUBJECT)
+        self.assertIsNone(intent)
+        _, generated = self._mime(generated=True)
+        self.assertFalse(self._fetch(generated))
+
+    def test_held_intent_reuse_verifies_recipient_and_immutable_rendering(self):
+        self._enable_fixture()
+        pending, _, intent = self._pending_result()
+        original_body = intent.rendered_body
+        self.assertEqual(capture_clarification(pending.name, intent.recipient, original_body), intent.name)
+        for recipient, body in ((self.sender, "Changed"), ("other@example.invalid", intent.rendered_body)):
+            with self.assertRaisesRegex(ValueError, "conflicting identity"):
+                capture_clarification(pending.name, recipient, body)
+        self.assertEqual(intent.reload().rendered_body, original_body)
+        self.assertEqual(intent.recipient, self.sender)
+
+    def test_legacy_shape_and_native_references_are_readable(self):
+        pending = frappe.get_doc({"doctype": PENDING_INTAKE, "email_account": self.account.name}).insert()
+        _, raw = self._mime(attachment=True)
+        mail = InboundMail(raw, self.account)
+        mail._reference_document = pending
+        communication = mail.process()
+        self.assertFalse(pending.reload().processing_state)
+        self.assertFalse(pending.original_communication)
+        self.assertFalse(pending.validation_payload)
+        self.assertEqual(communication.reference_name, pending.name)
+        attachment, = communication.get_attachments()
+        self.assertTrue(frappe.db.get_value("File", attachment.name, "is_private"))
+
+    def test_synthetic_imap_folder_is_persisted_exactly(self):
+        self.account.use_imap = 1
+        self.account.set("imap_folder", [{"folder_name": "Synthetic Requests", "append_to": "HD Ticket"}])
+        self._enable_fixture(
+            receiving=(self.account.name, "Synthetic Requests"),
+            enrollment=MailboxEnrollment(self.account.name, "Synthetic Requests", GENERAL.service_areas),
+        )
+        pending, _, intent = self._pending_result()
+        self.assertEqual(pending.receiving_folder, "Synthetic Requests")
+        self.assertTrue(intent)
+
+    def test_native_receive_suppresses_auto_reply_and_thread_notification(self):
+        self._enable_fixture()
+        self.account.enable_auto_reply = 1
+        _, raw = self._mime(attachment=True)
+        mail, = self._fetch(raw)
+        with (
+            patch.object(type(self.account), "get_inbound_mails", return_value=[mail]),
+            patch.object(type(self.account), "send_auto_reply") as auto_reply,
+            patch("frappe.core.doctype.communication.communication.Communication.send_email") as notify,
+            patch.object(frappe.db, "commit") as commit,
+        ):
+            self.account.receive()
+        self.assertEqual(commit.call_count, 2)
+        auto_reply.assert_not_called()
+        notify.assert_not_called()
+        self.assertFalse(mail.flags.is_new_communication)
+        self.assertEqual(frappe.db.count(INTENT_DOCTYPE, {"recipient": self.sender}), 1)
+
+    def test_telephony_poller_commits_managed_outcome_without_notification(self):
+        self._enable_fixture()
+        message_id, raw = self._mime(attachment=True)
+        mail, = self._fetch(raw)
+        lock = Mock()
+        lock.acquire.return_value = True
+        get_doc = frappe.get_doc
+
+        def get_fixture_account(*args, **kwargs):
+            if args == ("Email Account", self.account.name):
+                return self.account
+            return get_doc(*args, **kwargs)
+
+        with (
+            patch.object(pull_pilot_inboxes, "ACCOUNTS", [self.account.name]),
+            patch.object(frappe, "get_doc", side_effect=get_fixture_account),
+            patch.object(pull_pilot_inboxes, "_set") as breadcrumb,
+            patch.object(pull_pilot_inboxes, "_dedupe_seen", return_value=False),
+            patch.object(pull_pilot_inboxes, "_dedupe_mark"),
+            patch.object(frappe.cache, "lock", return_value=lock),
+            patch.object(type(self.account), "get_inbound_mails", return_value=[mail]),
+            patch("frappe.core.doctype.communication.communication.Communication.send_email") as notify,
+            patch.object(frappe.db, "commit") as commit,
+        ):
+            pull_pilot_inboxes.run()
+        commit.assert_called_once()
+        breadcrumb.assert_any_call("processed_total", 1)
+        notify.assert_not_called()
+        self.assertFalse(mail.flags.is_new_communication)
+        self.assertEqual(len(self._received(message_id)), 1)
+        self.assertEqual(frappe.db.count(INTENT_DOCTYPE, {"recipient": self.sender}), 1)
+
+    def test_native_rollback_removes_all_rows_and_bytes_after_intent_insert(self):
+        self._prove_receive_rollback(shared_file=False)
+
+    def test_native_rollback_preserves_preexisting_shared_attachment_bytes(self):
+        self._prove_receive_rollback(shared_file=True)
+
+    def _prove_receive_rollback(self, *, shared_file):
+        self._enable_fixture()
+        shared_path = None
+        if shared_file:
+            _, first = self._mime(attachment=True)
+            original, = self._fetch(first)
+            communication = original.process()
+            self._remember_commit(communication)
+            shared_path = self.committed[0][2][0][1]
+            self.commit()
+
+        message_id, raw = self._mime(attachment=True)
+        mail, = self._fetch(raw)
+        seen = {}
+
+        def capture_then_fail(pending_name, recipient, body):
+            event = capture_clarification(pending_name, recipient, body)
+            name, = self._received(message_id)
+            communication = frappe.get_doc("Communication", name)
+            attachment, = communication.get_attachments()
+            file = frappe.get_doc("File", attachment.name)
+            path = Path(file.get_full_path())
+            seen.update(pending=pending_name, event=event, communication=name, file=file.name, path=path)
+            self.assertEqual(path.read_bytes(), self.key.encode())
+            if shared_file:
+                self.assertEqual(path, shared_path)
+            raise RuntimeError("synthetic finalization failure")
+
+        before = self._managed_counts()
+        with (
+            patch("telephony.structured_email_intake.capture_clarification", side_effect=capture_then_fail),
+            patch.object(type(self.account), "get_inbound_mails", return_value=[mail]),
+            patch.object(type(self.account), "log_error") as log_error,
+            patch.object(frappe.db, "commit"),
+        ):
+            with self.assertRaisesRegex(Exception, "RuntimeError: synthetic finalization failure"):
+                self.account.receive()
+        log_error.assert_called_once()
+        self.assertTrue(seen)
+        for doctype, key in ((PENDING_INTAKE, "pending"), (INTENT_DOCTYPE, "event"),
+                             ("Communication", "communication"), ("File", "file")):
+            self.assertFalse(frappe.db.exists(doctype, seen[key]))
         self.assertEqual(self._received(message_id), [])
-        self.assertEqual((frappe.db.count("HD Ticket"), self._pending_count()), before)
+        if shared_file:
+            self.assertEqual(seen["path"], shared_path)
+            self.assertEqual(shared_path.read_bytes(), self.key.encode())
+        else:
+            self.assertFalse(seen["path"].exists())
+        self.assertEqual(before, self._managed_counts())
