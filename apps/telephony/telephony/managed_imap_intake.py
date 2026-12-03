@@ -136,6 +136,15 @@ def _new_uids(client, account, folder, epoch, limit):
 
 def receive_captured(account, folder, *, limit, open_client, process, clean_transaction, retry=None):
     """The receiving owner commits capture and business processing separately."""
+    from telephony.structured_email_intake import _require_receiving_scope
+
+    scope = _require_receiving_scope()
+    if (
+        scope.receiving != (account, folder)
+        or (scope.enrollment.account, scope.enrollment.folder) != scope.receiving
+        or not callable(open_client) or open_client != scope.open_imap_fixture
+    ):
+        raise ManagedIMAPError("Managed IMAP requires the exact active receiving scope.")
     if type(limit) is not int or not 0 < limit <= MAX_MANAGED_MAILS:
         raise ManagedIMAPError("Managed IMAP processing cap is invalid.")
     if frappe.session.user != "Administrator" or not clean_transaction():

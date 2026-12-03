@@ -576,6 +576,106 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         with patch.object(frappe.db, "commit", side_effect=self.commit):
             return delivery.deliver(binding.queue_name, **options)
 
+    def test_g1_native_receive_cannot_append_to_existing_managed_ticket(self):
+        self._start_delivery()
+        _, pending, intent = self._make_outbound_intent(complete=True)
+        binding = self._bind_delivery(intent)
+        self.assertEqual(self._send_delivery(binding), "Accepted")
+        binding.reload()
+        before = frappe.db.count("Communication", {
+            "reference_doctype": "HD Ticket", "reference_name": pending.promoted_ticket,
+        })
+        reply_mid, reply = self._mime(reply_to=binding.actual_message_id, body="Unverified native correction.")
+        receiving_token = _synthetic_intake.set(None)
+        delivery_token = delivery.synthetic_delivery.set(None)
+        try:
+            mail, = self._fetch(reply)
+            with self.assertRaisesRegex(frappe.PermissionError, "requires managed intake"):
+                mail.process()
+            self.assertEqual(self._received(reply_mid), [])
+            self.assertEqual(frappe.db.count("Communication", {
+                "reference_doctype": "HD Ticket", "reference_name": pending.promoted_ticket,
+            }), before)
+            self.assertEqual(binding.reload().state, "Accepted")
+            self.assertEqual(binding.actual_message_id, binding.message_id)
+            self.assertEqual(binding.actual_fingerprint, binding.mime_fingerprint)
+        finally:
+            delivery.synthetic_delivery.reset(delivery_token)
+            _synthetic_intake.reset(receiving_token)
+
+    def test_g1_independent_scopes_and_persisted_delivery_containment(self):
+        self._start_delivery()
+        _, pending, clarification = self._make_outbound_intent()
+        _, _, acknowledgement = self._make_outbound_intent(complete=True)
+        deferred = pending.validation_payload
+        correction_mid, raw = self._mime(
+            reply_to=frappe.db.get_value("Communication", pending.original_communication, "message_id"),
+            body="Business Impact: Synthetic correction.",
+        )
+        facts = _synthetic_intake.get()
+        identity = imap_capture.TransportIdentity(self.account.name, self.authority_server.folder, 42, 77)
+        correction = PendingIntakeMail.from_capture(
+            raw, self.account, identity, "HD Ticket", replace(facts, uidvalidity=42),
+        )
+        held = self._bind_delivery(clarification)
+        self.wire_outcome = "Failed"
+        self.assertEqual(self._send_delivery(held), "Failed")
+        self.assertEqual(len(self.transmissions), 1)
+
+        failed_before = held.reload().as_dict()
+        receiving_scope = _synthetic_intake.get()
+        for receiving_on in (False, True):
+            for delivery_on in (False, True):
+                with self.subTest(receiving=receiving_on, delivery=delivery_on):
+                    receive_token = _synthetic_intake.set(receiving_scope if receiving_on else None)
+                    deliver_token = delivery.synthetic_delivery.set(self.dispatch if delivery_on else None)
+                    try:
+                        with delivery_containment(), patch.object(frappe.db, "commit", side_effect=self.commit):
+                            result = self.account.receive_managed_imap(detailed=True)
+                        self.assertEqual(result.attempted, 0)
+                        if not receiving_on:
+                            with self.assertRaisesRegex(frappe.PermissionError, "Structured email intake is disabled"):
+                                correction.process()
+                            self.assertEqual(self._received(correction_mid), [])
+                            self.assertFalse(pending.reload().promoted_ticket)
+                            self.assertEqual(pending.validation_payload, deferred)
+                        if delivery_on:
+                            self.assertEqual(self._bind_delivery(clarification).queue_name, held.queue_name)
+                            self.assertEqual(self._send_delivery(held), "Failed")
+                        else:
+                            for intent in (clarification, acknowledgement):
+                                with self.assertRaisesRegex(frappe.PermissionError, "delivery is disabled"):
+                                    delivery.bind_queue(intent.doctype, intent.name)
+                            with self.assertRaisesRegex(frappe.PermissionError, "delivery is disabled"):
+                                self._send_delivery(held, retry_definite=True)
+                            self.assertEqual(held.reload().as_dict(), failed_before)
+                            self.assertEqual(pending.reload().validation_payload, deferred)
+                        self.assertEqual(len(self.transmissions), 1)
+                    finally:
+                        delivery.synthetic_delivery.reset(deliver_token)
+                        _synthetic_intake.reset(receive_token)
+
+        self.wire_outcome = "Exception"
+        self.assertEqual(self._send_delivery(held, retry_definite=True), "Ambiguous")
+        interrupted = self._bind_delivery(acknowledgement)
+        with patch.object(delivery, "_record_outcome", side_effect=RuntimeError("Synthetic interruption")):
+            with self.assertRaisesRegex(RuntimeError, "interruption"):
+                self._send_delivery(interrupted)
+        snapshots = [binding.reload().as_dict() for binding in (held, interrupted)]
+        token = delivery.synthetic_delivery.set(None)
+        try:
+            for binding, snapshot in zip((held, interrupted), snapshots, strict=True):
+                with self.assertRaisesRegex(frappe.PermissionError, "delivery is disabled"):
+                    self._send_delivery(binding, retry_definite=True)
+                with self.assertRaises(frappe.PermissionError):
+                    frappe.get_doc("Email Queue", binding.queue_name).retry_sending()
+                send_now(binding.queue_name, force_send=True)
+                self.assertEqual(binding.reload().as_dict(), snapshot)
+        finally:
+            delivery.synthetic_delivery.reset(token)
+        self.assertEqual([row.state for row in (held, interrupted)], ["Ambiguous", "In Flight"])
+        self.assertEqual(len(self.transmissions), 3)
+
     def test_controlled_delivery_frozen_native_queue_and_default_off(self):
         self._start_delivery()
         _, pending, intent = self._make_outbound_intent()

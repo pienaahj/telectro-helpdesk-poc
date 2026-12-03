@@ -38,7 +38,8 @@ from telephony.pending_email_replies import (
 )
 from telephony.managed_imap_capture import ManagedIMAPError, TransportIdentity, mark_processed
 from telephony.managed_imap_intake import MAX_MANAGED_MAILS, ReceiveResult, receive_captured, selected_folder
-from telephony.managed_ticket_promotion import is_managed_ticket, promote_pending, record_promotion
+from telephony.managed_email_delivery import DELIVERY
+from telephony.managed_ticket_promotion import is_managed_ticket, promote_pending, promoted_pending, record_promotion
 from telephony.ticket_intake_method import ticket_creation
 from telephony.time_booking_assignment_history import _canonical_ticket_identity, _matches_ticket_identity
 
@@ -72,6 +73,30 @@ _synthetic_intake = ContextVar("telectro_synthetic_structured_email_intake", def
 _receive_owner = ContextVar("telectro_managed_receive_owner", default=None)
 
 
+def _require_receiving_scope():
+    scope = _synthetic_intake.get()
+    if scope is None or frappe.session.user != "Administrator":
+        raise frappe.PermissionError("Structured email intake is disabled for this processing context.")
+    return scope
+
+
+def _require_capture_scope(account, identity, facts):
+    scope = _require_receiving_scope()
+    if (
+        not account.enable_incoming or account.name != identity.account
+        or scope.receiving != (identity.account, identity.folder)
+        or replace(scope, uidvalidity=identity.uidvalidity) != facts
+        or account._managed_imap_folder(scope) is None
+    ):
+        raise frappe.PermissionError("Captured email requires its active account and folder scope.")
+
+
+def _managed_reference(doctype, name):
+    return doctype in (PENDING_INTAKE, DELIVERY) or (
+        doctype == "HD Ticket" and bool(promoted_pending(name))
+    )
+
+
 class _PromotedTicketOutsideSnapshot(frappe.ValidationError):
     """A current locking read saw the Ticket but this message's snapshot did not."""
 
@@ -96,9 +121,14 @@ def _clean_receive_transaction():
 
 class TelectroEmailAccount(CustomEmailAccount):
     def _managed_imap_folder(self, intake):
-        if intake and intake.open_imap_fixture and self.name == intake.receiving[0]:
-            return selected_folder(self, intake.receiving, intake.enrollment)
-        return None
+        if not intake or self.name != intake.receiving[0]:
+            return None
+        if intake.open_imap_fixture is None and not (self.use_imap and intake.receiving[1] is not None):
+            return None
+        _require_receiving_scope()
+        if not callable(intake.open_imap_fixture):
+            raise ManagedIMAPError("Managed IMAP enrolment requires a configured reader.")
+        return selected_folder(self, intake.receiving, intake.enrollment)
 
     def receive_managed_imap(self, limit=MAX_MANAGED_MAILS, *, detailed=False, retry=None):
         intake = _synthetic_intake.get()
@@ -151,13 +181,10 @@ class TelectroEmailAccount(CustomEmailAccount):
             intake = None
         for index, mail in enumerate(mails):
             append_to = mail.append_to if self.use_imap else self.append_to
-            if append_to != "HD Ticket":
-                continue
-
-            if intake is not None and self.name == intake.receiving[0]:
+            if append_to == "HD Ticket" and intake is not None and self.name == intake.receiving[0]:
                 mail = PendingIntakeMail.from_parsed_mail(mail)
                 mail._intake = intake
-            else:
+            elif append_to == "HD Ticket" or self.append_to == "HD Ticket" or mail.in_reply_to:
                 mail = TicketInboundMail.from_parsed_mail(mail)
 
             mails[index] = mail
@@ -173,6 +200,27 @@ class TicketInboundMail(InboundMail):
         adapted.__dict__.update(vars(mail))
         adapted.flags = frappe._dict(mail.flags)
         return adapted
+
+    def is_exist_in_system(self):
+        communication = super().is_exist_in_system()
+        if communication and not getattr(self, "_managed_delivery", False):
+            self._reject_managed_reference(communication.reference_doctype, communication.reference_name)
+        return communication
+
+    def _build_communication_doc(self):
+        if not getattr(self, "_managed_delivery", False):
+            reference = self.reference_document()
+            if reference:
+                self._reject_managed_reference(reference.doctype, reference.name)
+            parent = self.parent_communication()
+            if parent:
+                self._reject_managed_reference(parent.reference_doctype, parent.reference_name)
+        return super()._build_communication_doc()
+
+    @staticmethod
+    def _reject_managed_reference(doctype, name):
+        if _managed_reference(doctype, name):
+            raise frappe.PermissionError("This email thread requires managed intake.")
 
     def _create_reference_document(self, doctype):
         if doctype != "HD Ticket":
@@ -329,6 +377,7 @@ class PendingIntakeMail(TicketInboundMail):
 
     @classmethod
     def from_capture(cls, mime, account, identity, append_to, facts):
+        _require_capture_scope(account, identity, facts)
         mail = cls.__new__(cls)
         mail._exact_transport = True
         mail._transport_identity = identity
@@ -379,6 +428,10 @@ class PendingIntakeMail(TicketInboundMail):
 
     def _process_once(self):
         facts = self._intake
+        if self._exact_transport:
+            _require_capture_scope(self.email_account, self._transport_identity, facts)
+        else:
+            _require_receiving_scope()
         current = self._uses_current_authority()
         authenticated = _authenticated_sender(self, facts)
         address = authenticated.address if current and authenticated else None
@@ -430,8 +483,6 @@ class PendingIntakeMail(TicketInboundMail):
 
         if not delivery:
             frappe.throw("Managed email lacks a stable delivery identity and requires mailbox recovery.")
-        if frappe.session.user != "Administrator":
-            frappe.throw("Pending email intake requires the privileged processing user.", frappe.PermissionError)
         receipt, created = reserve_receipt(delivery)
         if not created:
             return self._replay(receipt)

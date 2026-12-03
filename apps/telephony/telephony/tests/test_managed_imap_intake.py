@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 import frappe
 import frappe.client
 from frappe.core.doctype.communication.communication import Communication
+from frappe.email.doctype.email_account.email_account import pull_from_email_account
 from frappe.email.doctype.email_queue.email_queue import EmailQueue
 from helpdesk.overrides.email_account import CustomEmailAccount
 from pymysql.err import IntegrityError
@@ -200,8 +201,66 @@ class TestManagedIMAP(StructuredEmailIntakeFixture):
                     self.account.receive()
             finally:
                 _synthetic_intake.reset(token)
+            token = _synthetic_intake.set(replace(facts, open_imap_fixture=None))
+            try:
+                with self.assertRaisesRegex(store.ManagedIMAPError, "configured reader"):
+                    self.account.receive()
+            finally:
+                _synthetic_intake.reset(token)
             self.assertEqual(len(native_folders), 2)
         self.assertEqual(self.transport.commands, [b"CAPABILITY"])
+
+    def test_g1_disabled_receive_cannot_resume_captured_mail_through_parsed_object(self):
+        mid, raw = self._mime()
+        identity = self._stage(raw)
+        facts = replace(_synthetic_intake.get(), uidvalidity=identity.uidvalidity)
+        mail = PendingIntakeMail.from_capture(raw, self.account, identity, "HD Ticket", facts)
+        self.transport.messages[11] = raw
+        self.transport.incomplete.add(11)
+        with delivery_containment():
+            store.record_fetch_exception(self._identity(uid=11), "incomplete_mime")
+            self.commit()
+            commands = self.transport.commands[:]
+            token = _synthetic_intake.set(None)
+            try:
+                self.assertEqual(self.account.receive_managed_imap(detailed=True).attempted, 0)
+                with self.assertRaisesRegex(store.ManagedIMAPError, "enabled enrolled folder"):
+                    self.account.receive_managed_imap(retry=self._identity(uid=11))
+                with self.assertRaisesRegex(frappe.PermissionError, "Structured email intake is disabled"):
+                    managed_imap_intake.receive_captured(
+                        self.account.name, self.folder, limit=1, open_client=self.transport.connection,
+                        process=mail.process, clean_transaction=lambda: True,
+                    )
+                with self.assertRaisesRegex(frappe.PermissionError, "Structured email intake is disabled"):
+                    mail.process()
+                with self.assertRaisesRegex(frappe.PermissionError, "Structured email intake is disabled"):
+                    PendingIntakeMail.from_capture(raw, self.account, identity, "HD Ticket", facts)
+
+                account = self.account
+                get_doc = frappe.get_doc
+
+                def fixture_account(*args, **kwargs):
+                    return account if args == ("Email Account", account.name) else get_doc(*args, **kwargs)
+
+                lock = Mock()
+                lock.acquire.return_value = True
+                with (
+                    patch.object(frappe, "get_doc", side_effect=fixture_account),
+                    patch.object(CustomEmailAccount, "get_inbound_mails", return_value=[]) as native,
+                    patch.object(pull_pilot_inboxes, "ACCOUNTS", [account.name]),
+                    patch.object(frappe.cache, "lock", return_value=lock),
+                    patch.object(pull_pilot_inboxes, "_set") as breadcrumb,
+                ):
+                    pull_from_email_account(account.name)
+                    pull_pilot_inboxes.run()
+                self.assertEqual(native.call_count, 2)
+                breadcrumb.assert_any_call("processed_total", 0)
+                self.assertEqual(self._received(mid), [])
+                self.assertIsNone(store.load(identity.key).receipt)
+                self.assertEqual(len(self._exceptions()), 1)
+                self.assertEqual(self.transport.commands, commands)
+            finally:
+                _synthetic_intake.reset(token)
 
     def test_fetch_cap_exact_mime_seen_and_durable_progress(self):
         first_mid, first = self._mime()

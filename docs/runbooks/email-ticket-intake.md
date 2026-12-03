@@ -518,6 +518,41 @@ isolated mailbox and SMTP sink. Activation also requires approved
 sending identity, reply route, provider trust, retry policy,
 reconciliation procedure and owner, and evidence retention policy.
 
+## Default-off controls and disabled receiving
+
+Managed receiving and delivery use separate private, process-local synthetic
+scopes. Fresh scheduler and worker contexts start with both absent. Email
+Account and folder rows, private DocTypes, captures, intents and queue bindings
+provide configuration or evidence. Managed processing still requires its
+respective active scope and the current authorization checks.
+
+| Receiving | Delivery | DEV behavior |
+| --- | --- | --- |
+| Off | Off | Managed captures, exceptions, pending intakes and outbound work stay held. |
+| On | Off | The exact synthetic receiving scope can process authorized messages. Outbound intents and bindings remain held. |
+| Off | On | Managed receiving remains held. An existing eligible intent can use the separate synthetic delivery scope, subject to current authority and the delivery state. |
+| On | On | Both managed paths are available within their respective synthetic scopes and current authority. |
+
+The native receive path keeps ordinary behavior, including the trusted
+Email intake stamp. Native receiving cannot use a resolved managed Ticket,
+managed queue or private pending-intake reference to continue a managed
+thread. An active exact-folder scope with a missing reader fails before
+native folder retrieval.
+
+Once the synthetic scope is cleared, the native receiver still sees any
+ordinary Email Account folder rows. The operational treatment of a formerly
+managed folder with unacknowledged messages requires a mailbox-state policy
+decision. In particular, native folder retrieval can change flags before
+business processing, and a durable capture or exceptional UID does not by
+itself reserve that folder against native retrieval.
+
+Native scheduled send and administrative retry continue to exclude managed
+bindings. A controlled retry of a definite failure requires active delivery
+scope and fresh eligibility. Ambiguous and unresolved In Flight attempts
+stay held for reconciliation. Confirmed historical send evidence remains
+valid. The committed In Flight authorization can precede a later disable
+and the already authorized external transmission cannot be recalled.
+
 ## Scope and current boundary
 
 A valid inbound ticket currently aims to preserve enough information to:

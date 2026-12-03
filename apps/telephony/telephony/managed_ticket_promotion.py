@@ -34,7 +34,7 @@ def promoted_pending(ticket):
         return None
     return frappe.db.get_value(PENDING_INTAKE, {
         "promoted_ticket": str(ticket), "processing_state": "Promoted",
-    }, "name")
+    }, "name", ignore=True)
 
 
 def is_managed_ticket(ticket):
@@ -50,7 +50,14 @@ def may_establish_promotion(pending):
 
 def promote_pending(pending, parsed, facts, sender, previous, subject):
     """Use the receipt owner's transaction and the caller's pending row lock."""
-    if not facts.allow_promotion or frappe.session.user != "Administrator":
+    from telephony.structured_email_intake import _require_receiving_scope
+
+    scope = _require_receiving_scope()
+    if (
+        not scope.allow_promotion or not facts.allow_promotion
+        or (pending.email_account, pending.receiving_folder or None) != scope.receiving
+        or facts.receiving != scope.receiving or facts.enrollment != scope.enrollment
+    ):
         return None
     if pending.promoted_ticket:
         return pending.promoted_ticket
