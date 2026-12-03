@@ -30,6 +30,7 @@ from telephony.email03_acknowledgement import INTENT_DOCTYPE as ACK_INTENT
 from telephony.email03_acknowledgement import capture_acknowledgement
 from telephony.email_intake_receipts import RECEIPT, reserve_receipt
 from telephony import customer_ticket_api_guard, structured_email_intake
+from telephony import managed_imap_capture as imap_capture
 from telephony.jobs import pull_pilot_inboxes
 from telephony.managed_ticket_evidence import download_submission_attachment
 from telephony.realtime_ticket_authorization import require_ticket_realtime_access
@@ -39,6 +40,9 @@ from telephony.time_booking_coverage import covers_booking_interval
 from telephony.pending_email_replies import PENDING_INTAKE
 from telephony.structured_email_intake import PendingIntakeMail, TelectroEmailAccount, _synthetic_intake
 from telephony.tests.test_email01 import CUSTOMER, body
+from telephony.tests.test_managed_imap_intake import (
+    ScriptedIMAP, clear_captures, configure_fixture, delivery_containment,
+)
 from telephony.tests.test_structured_email_intake import StructuredEmailIntakeFixture
 
 
@@ -89,6 +93,85 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
     def _acknowledgement(self, pending):
         name, = frappe.get_all(ACK_INTENT, filters={"pending_intake": pending}, pluck="name")
         return frappe.get_doc(ACK_INTENT, name)
+
+    def test_imap_capture_rollback_and_post_commit_replay_reuse_ticket_and_intent(self):
+        folder = f"Synthetic Promotion {self.key}"
+        server = ScriptedIMAP(folder)
+        token = configure_fixture(self.account, folder, server)
+        self.addCleanup(_synthetic_intake.reset, token)
+
+        def cleanup_captures():
+            clear_captures(self.account.name, folder)
+            self.commit()
+            self.assertFalse(frappe.db.sql(
+                "SELECT 1 FROM telectro_inbound_mime_capture WHERE account = %s AND folder = %s",
+                (self.account.name, folder),
+            ))
+
+        self.addCleanup(cleanup_captures)
+        self.commit()
+        self.fixture_committed = True
+        message_id, raw = self._message()
+        server.messages[10] = raw
+        original = imap_capture.TransportIdentity(self.account.name, folder, 42, 10)
+        before = self._managed_counts()
+
+        def fail_completion(*args):
+            self.assertEqual(len(self._ticket_names()), 1)
+            raise RuntimeError("Synthetic failure before business commit")
+
+        with (
+            delivery_containment(),
+            patch.object(structured_email_intake, "mark_processed", side_effect=fail_completion) as completion,
+            patch.object(frappe.db, "commit", side_effect=self.commit),
+            self.assertRaisesRegex(imap_capture.ManagedIMAPError, "mailbox state was preserved"),
+        ):
+            self.account.receive()
+        completion.assert_called_once()
+        self.assertEqual(self._managed_counts(), before)
+        self.assertEqual(imap_capture.load(original.key).mime, raw)
+        self.assertFalse(imap_capture.load(original.key).receipt)
+        self.assertFalse(self._ticket_names())
+        self.assertFalse(self._received(message_id))
+
+        # The captured UID disappears before recovery. Lose control after
+        # the native business commit but before any mailbox acknowledgement.
+        server.messages.clear()
+        server.fail_open = True
+
+        def crash_after_commit():
+            self.commit()
+            raise RuntimeError("Synthetic loss after durable commit")
+
+        with (
+            delivery_containment(),
+            patch.object(frappe.db, "commit", side_effect=crash_after_commit),
+            self.assertRaisesRegex(imap_capture.ManagedIMAPError, "mailbox state was preserved"),
+        ):
+            self.account.receive_managed_imap(1)
+
+        receipt_name = imap_capture.load(original.key).receipt
+        receipt = frappe.get_doc(RECEIPT, receipt_name)
+        ticket, = self._ticket_names()
+        intent = self._acknowledgement(receipt.pending_intake).name
+        self.assertEqual(self._received(message_id), [receipt.communication])
+        self.assertEqual(server.fetched, [10])
+        self.assertFalse(server.seen)
+
+        # The original is still unacknowledged, and a different transport
+        # UID presents the same MIME. The existing receipt owns replay.
+        server.fail_open = False
+        server.messages = {10: raw, 11: raw}
+        with delivery_containment(), patch.object(frappe.db, "commit", side_effect=self.commit):
+            self.assertEqual(self.account.receive_managed_imap(), 1)
+        replay = imap_capture.TransportIdentity(self.account.name, folder, 42, 11)
+        self.assertEqual(imap_capture.load(replay.key).receipt, receipt_name)
+        self.assertEqual(self._ticket_names(), [ticket])
+        self.assertEqual(self._acknowledgement(receipt.pending_intake).name, intent)
+        self.assertEqual(self._received(message_id), [receipt.communication])
+        self.assertEqual(server.fetched, [10, 11])
+        self.assertFalse(server.seen)
+        self.assertFalse(frappe.db.exists("ToDo", {"reference_type": "HD Ticket", "reference_name": ticket}))
 
     def test_initial_acknowledgement_exact_frozen_payload_and_replay(self):
         _, raw = self._message(headers={"Reply-To": "unverified@example.invalid", "Cc": "cc@example.invalid"})

@@ -339,6 +339,10 @@ import os
 # Restore and verify controlled Workspace visibility after migrations.
 after_migrate = list(globals().get("after_migrate") or [])
 
+managed_imap_capture_after_migrate = "telephony.managed_imap_capture.install_capture_table"
+if managed_imap_capture_after_migrate not in after_migrate:
+    after_migrate.append(managed_imap_capture_after_migrate)
+
 workspace_visibility_after_migrate = (
     "telephony.setup.workspace_visibility.after_migrate"
 )

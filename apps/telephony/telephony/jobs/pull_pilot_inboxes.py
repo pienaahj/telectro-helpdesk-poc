@@ -1,11 +1,12 @@
 import frappe
 
+from telephony.managed_imap_intake import MAX_MANAGED_MAILS
 from telephony.structured_email_intake import managed_receive_boundary
 
-MAX_MAILS_PER_ACCOUNT = 25
+MAX_MAILS_PER_ACCOUNT = MAX_MANAGED_MAILS
 
 # Bump this any time you change logic so you can confirm the scheduler is running the new code.
-JOB_FINGERPRINT = "managed-receive-retry-01"
+JOB_FINGERPRINT = "managed-imap-capture-01"
 
 BASE = "telephony:pull_pilot_inboxes"
 
@@ -118,13 +119,16 @@ def run():
                     per[acct_name] = {"disabled": True, "mails": 0, "processed": 0}
                     continue
 
-                # Pull + process ourselves so we can count + capture last Communication
-                mails = acc.get_inbound_mails() or []
-                mails_total = len(mails)
-                mails = mails[:MAX_MAILS_PER_ACCOUNT]
+                # Managed IMAP owns capture and per-message commit before
+                # ordinary filtering, breadcrumbs or Redis deduplication.
+                managed = acc.receive_managed_imap(MAX_MAILS_PER_ACCOUNT)
+                remaining = MAX_MAILS_PER_ACCOUNT - managed
+                mails = (acc.get_inbound_mails() or []) if remaining else []
+                mails_total = managed + len(mails)
+                mails = mails[:remaining]
                 skipped_blocked = 0
                 skipped_dedupe = 0
-                processed = 0
+                processed = managed
                 last_comm = None
                 last_ticket = None
                 mail_errors = 0
@@ -198,7 +202,7 @@ def run():
 
                 entry = {
                     "disabled": False,
-                    "mails": len(mails),
+                    "mails": managed + len(mails),
                     "mails_total": mails_total,
                     "processed": processed,
                     "skipped_blocked": skipped_blocked,

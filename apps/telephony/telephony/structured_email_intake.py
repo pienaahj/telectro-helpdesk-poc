@@ -1,9 +1,10 @@
 """Default-off native email adapter with synthetic-only structured intake."""
 
 import json
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from email.headerregistry import HeaderRegistry
 
 import frappe
@@ -35,6 +36,8 @@ from telephony.pending_email_replies import (
     PENDING_INTAKE, Thread, accumulate, actionability, can_join, find_thread, parser_findings,
     prior_payload, resolve_submission, stored_submission, unresolved_service_authority,
 )
+from telephony.managed_imap_capture import ManagedIMAPError, mark_processed
+from telephony.managed_imap_intake import MAX_MANAGED_MAILS, receive_captured, selected_folder
 from telephony.managed_ticket_promotion import is_managed_ticket, promote_pending, record_promotion
 from telephony.ticket_intake_method import ticket_creation
 from telephony.time_booking_assignment_history import _canonical_ticket_identity, _matches_ticket_identity
@@ -59,6 +62,8 @@ class SyntheticIntake:
     uidvalidity: int | None = None
     # Separate disclosure grant for (recipient, HD Customer, ERP Customer).
     acknowledgement_authority: tuple[str, str, str] | None = None
+    # Process-local fixture only. A.12.9A/C has no live enrolment or reader configuration.
+    open_imap_fixture: Callable[[], AbstractContextManager] | None = None
 
 
 # Only isolated DEV acceptance may inject enrollment and authorization facts.
@@ -89,15 +94,58 @@ def _clean_receive_transaction():
 
 
 class TelectroEmailAccount(CustomEmailAccount):
+    def _managed_imap_folder(self, intake):
+        if intake and intake.open_imap_fixture and self.name == intake.receiving[0]:
+            return selected_folder(self, intake.receiving, intake.enrollment)
+        return None
+
+    def receive_managed_imap(self, limit=MAX_MANAGED_MAILS):
+        intake = _synthetic_intake.get()
+        folder = self._managed_imap_folder(intake)
+        if not self.enable_incoming or folder is None:
+            return 0
+
+        def process(saved):
+            identity = saved.identity
+            mail = PendingIntakeMail(saved.mime, self, str(identity.uid), append_to=folder.append_to)
+            mail._exact_transport = True
+            mail._intake = replace(intake, receiving=(identity.account, identity.folder), uidvalidity=identity.uidvalidity)
+            mail.process()
+            mark_processed(identity, mail.flags.get("managed_receipt_name"))
+
+        with managed_receive_boundary():
+            return receive_captured(
+                self.name, folder.folder_name, limit=limit, open_client=intake.open_imap_fixture,
+                process=process, clean_transaction=_clean_receive_transaction,
+            )
+
     def receive(self):
+        if self._managed_imap_folder(_synthetic_intake.get()) is not None:
+            self.receive_managed_imap()
+            return super().receive()
         if _synthetic_intake.get() is None:
             return super().receive()
         with managed_receive_boundary():
             return super().receive()
 
     def get_inbound_mails(self) -> list[InboundMail]:
-        mails = super().get_inbound_mails()
         intake = _synthetic_intake.get()
+        folder = self._managed_imap_folder(intake)
+        if folder is None:
+            mails = super().get_inbound_mails()
+        else:
+            # The native fetch may run for other exact folders. Never give
+            # it the managed folder or let a native mail inherit its scope.
+            original = self.imap_folder
+            others = [row for row in original if row is not folder]
+            if not others:
+                return []
+            self.imap_folder = others
+            try:
+                mails = super().get_inbound_mails()
+            finally:
+                self.imap_folder = original
+            intake = None
         for index, mail in enumerate(mails):
             append_to = mail.append_to if self.use_imap else self.append_to
             if append_to != "HD Ticket":
@@ -266,8 +314,8 @@ _FINAL_STATE = {
 
 
 class PendingIntakeMail(TicketInboundMail):
-    # Only this synthetic, account-scoped adapter owns managed receipts.
     uses_inbound_receipts = True
+    _exact_transport = False
 
     def process(self):
         can_retry = _clean_receive_transaction()
@@ -284,6 +332,7 @@ class PendingIntakeMail(TicketInboundMail):
             self.raw_message, self.email_account, self.uid, self.seen_status, self.append_to,
         )
         attempt._intake = self._intake
+        attempt._exact_transport = self._exact_transport
         communication = attempt._process_once()
         self.flags = attempt.flags
         return communication
@@ -295,25 +344,40 @@ class PendingIntakeMail(TicketInboundMail):
         if receipt := existing_receipt(delivery):
             return self._replay(receipt)
 
-        thread = find_thread(self.mail)
+        private_reason = None
+        transport_only = delivery and delivery.event_key.startswith("T:")
+        if self._exact_transport:
+            if not delivery:
+                raise ManagedIMAPError("Managed IMAP message has no stable delivery identity.")
+            if transport_only:
+                private_reason = "missing_or_malformed_message_id"
+            elif self.mail.get("X-Auto-Generated"):
+                private_reason = "generated_message"
+
+        thread = Thread() if private_reason else find_thread(self.mail)
         parsed = result = None
-        if not thread.pending and not thread.rejected:
+        if not private_reason and not thread.pending and not thread.rejected:
             native_reference = self.reference_document()
             managed_target = (
                 native_reference and native_reference.doctype == "HD Ticket" and is_managed_ticket(native_reference)
             )
             if native_reference and native_reference.doctype != PENDING_INTAKE and not managed_target:
-                return super().process()
-            if (native_reference and not managed_target) or self.mail.get("In-Reply-To") or self.mail.get("References"):
+                if not self._exact_transport:
+                    return super().process()
+                private_reason = "unapproved_native_reference"
+            elif (native_reference and not managed_target) or self.mail.get("In-Reply-To") or self.mail.get("References"):
                 thread = Thread(rejected=True)
             else:
                 parsed = _parse_current_submission(self)
                 result = resolve_submission(parsed, facts, sender)
                 if result.outcome == Outcome.OUTSIDE_MANAGED_SCOPE:
                     if not managed_target:
-                        return super().process()
-                    # A native subject match alone never establishes managed thread authority.
-                    thread = Thread(rejected=True)
+                        if not self._exact_transport:
+                            return super().process()
+                        private_reason = "unstructured_policy_unapproved"
+                    else:
+                        # A native subject match alone never establishes managed thread authority.
+                        thread = Thread(rejected=True)
 
         if not delivery:
             frappe.throw("Managed email lacks a stable delivery identity and requires mailbox recovery.")
@@ -323,7 +387,8 @@ class PendingIntakeMail(TicketInboundMail):
         if not created:
             return self._replay(receipt)
 
-        transport_only = delivery.event_key.startswith("T:")
+        if private_reason:
+            return self._hold(receipt, private_reason, transport_only=transport_only)
         if transport_only or thread.rejected:
             reason = "missing_or_malformed_message_id" if transport_only else "untrusted_thread_anchor"
             return self._hold(receipt, reason, transport_only=transport_only)
@@ -389,6 +454,7 @@ class PendingIntakeMail(TicketInboundMail):
         self._receipt_outcome(receipt)
 
     def _receipt_outcome(self, receipt):
+        self.flags.managed_receipt_name = receipt.name
         self.flags.managed_receipt_outcome = {
             "disposition": receipt.disposition, "state": receipt.result_state, "revision": receipt.thread_revision,
         }

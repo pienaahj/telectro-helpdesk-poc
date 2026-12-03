@@ -373,6 +373,52 @@ in the passing run. For A.12.9, record attempted notifications at the
 notification or queue boundary while preventing actual delivery, including
 work handled by background workers.
 
+## Exact-folder IMAP capture and recovery
+
+A.12.9A/C is default-off. The synthetic enrolment binds one receiving
+Email Account to one exact configured IMAP folder and uses that folder's
+Ticket target. Other folders retain their native receive path. The managed
+reader uses read-only selection, obtains UIDVALIDITY from that selection,
+and searches UIDs irrespective of Seen flags. It fetches one
+`BODY.PEEK[]` literal at a time and verifies the UID, declared size and
+literal length. The pilot cap of 25 includes recovery attempts before
+new MIME fetches. The UID search returns metadata for the selected folder.
+
+MariaDB stores original MIME as a binary value, with its length, SHA-256
+and durable transport identity (account, exact folder, UIDVALIDITY, UID).
+An identical replay keeps the first capture. Conflicting bytes for the
+same identity raise an error and preserve the first capture. The private
+table has no DocType, download route or File record. Normalised native
+Communication and attachment data still follow their existing access
+rules. The original MIME adds a separate copy to the database and its
+backups, including attachments already stored through the native path.
+Full database dumps include the capture table. Access to database dumps,
+restores and replication logs must preserve the same evidence privacy.
+There is no automatic evidence deletion or retention schedule.
+
+Capture commits before the receive transaction. A subsequent rollback
+leaves the capture available for the next bounded recovery pass, including
+captures whose original UID disappeared or whose UIDVALIDITY epoch ended.
+The existing inbound receipt and capture completion commit together. A
+replay after that commit reuses the receipt and its business effects. The
+reader makes no mailbox flag, move or delete changes. Completed captures
+provide durable progress while the original mail remains unacknowledged.
+
+The per-message capture limit is 4 MiB. An oversized, incomplete or
+unverifiable fetch stops the managed pass with a sanitized error and
+leaves the mailbox untouched. A parsing or processing failure retains
+any capture that committed. Repeated failures and oversized messages
+require an approved operational resolution before live use. Review
+mailbox volume, database packet limits, backup capacity and capture
+retention before activation.
+
+Recovery is proven for successfully captured MIME. A message removed
+before capture commits can still be lost. Provider-specific retention
+and replay, actual account and folder enrolment, native handling policy
+for unstructured messages, and external delivery remain activation
+dependencies. The synthetic managed path keeps unstructured messages
+private and creates no ordinary Ticket from them.
+
 ## Scope and current boundary
 
 A valid inbound ticket currently aims to preserve enough information to:
