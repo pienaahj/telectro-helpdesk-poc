@@ -1776,6 +1776,33 @@ their own validators and evidence. Keep the Phase 2 approval and release order.
 Candidate site test results and clean-install and two-pass upgrade evidence are
 required before dormant deployment readiness is accepted.
 
+#### Phase 2 Reporting Containment
+
+Run `bin/release-validators/validate-phase2-reporting-containment.sh` as its
+own Phase 5 `SEMANTIC_VALIDATOR` against the same immutable candidate and
+embedded source SHA as the other applicable validators. Retain a unique log
+with `PHASE2_REPORTING_CONTAINMENT_PACKAGED_CONTRACT=PASS`,
+`PHASE2_REPORTING_CONTAINMENT_ACCESS_PATHS=PASS`,
+`PHASE2_REPORTING_CONTAINMENT_OFFLINE_TESTS=57`,
+`PHASE2_REPORTING_CONTAINMENT_SEMANTIC_VALIDATION=PASS` and
+`CANDIDATE_RUNTIME_VALIDATION_OK=YES`.
+
+After the separately approved isolated installation and migration, run the
+same validator with `--isolated-site` in that candidate image. Use a disposable
+MariaDB site named `frontend`, with workers stopped, scheduler paused, Time
+Booking dormant and commercial activation settings unset or off. The accepted
+native cases require fictional Technician and Supervisor identities, a
+fictional `Boschendal` HD Customer and an unused eligible grant scope. Retain
+`PHASE2_REPORTING_CONTAINMENT_INSTALLED_CONTRACT=PASS`,
+`PHASE2_REPORTING_CONTAINMENT_SITE_TESTS=2` and
+`PHASE2_REPORTING_CONTAINMENT_SITE_VALIDATION=PASS`. These cases exercise the
+native Report and CSV/XLSX paths, saved variants, prepared-report prevention
+and concurrent grant uniqueness. Any skipped case blocks site validation.
+
+Keep the Phase 5 site and image logs with the candidate evidence. The
+production runbook's site-aware and browser gates and the separately governed
+commercial activation checks still apply.
+
 ### Validation-log contract
 
 By default the helper writes:

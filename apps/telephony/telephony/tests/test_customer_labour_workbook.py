@@ -88,7 +88,8 @@ class TestCustomerLabourWorkbook(TestCase):
 
 class TestCostExportGate(TestCase):
     def test_scope_is_resolved_before_validation_or_export(self):
-        with patch.object(page, "_authorized_scope", side_effect=frappe.PermissionError), \
+        with patch.object(frappe.local, "flags", frappe._dict(), create=True), \
+                patch.object(page, "require_cost_scope", side_effect=frappe.PermissionError), \
                 patch.object(page, "_period") as period, self.assertRaises(frappe.PermissionError):
             page._selection("this_month", None, None)
         period.assert_not_called()
@@ -99,7 +100,7 @@ class TestCostExportGate(TestCase):
 
         fake = Mock(form_dict={"cmd": "download_workbook", "revenue": "1000"})
         fake.throw.side_effect = deny
-        with patch.object(page, "_authorized_scope", return_value=frozenset()), \
+        with patch.object(page, "require_cost_scope", return_value=frozenset()), \
                 patch.object(page, "frappe", fake), patch.object(page, "_", lambda message: message), \
                 patch.object(page, "_period") as period, self.assertRaises(frappe.ValidationError):
             page._selection("this_month", None, None)
