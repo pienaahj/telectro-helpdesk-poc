@@ -37,7 +37,7 @@ from telephony.pending_email_replies import (
     prior_payload, resolve_submission, stored_submission, unresolved_service_authority,
 )
 from telephony.managed_imap_capture import ManagedIMAPError, TransportIdentity, mark_processed
-from telephony.managed_imap_intake import MAX_MANAGED_MAILS, receive_captured, selected_folder
+from telephony.managed_imap_intake import MAX_MANAGED_MAILS, ReceiveResult, receive_captured, selected_folder
 from telephony.managed_ticket_promotion import is_managed_ticket, promote_pending, record_promotion
 from telephony.ticket_intake_method import ticket_creation
 from telephony.time_booking_assignment_history import _canonical_ticket_identity, _matches_ticket_identity
@@ -100,11 +100,13 @@ class TelectroEmailAccount(CustomEmailAccount):
             return selected_folder(self, intake.receiving, intake.enrollment)
         return None
 
-    def receive_managed_imap(self, limit=MAX_MANAGED_MAILS):
+    def receive_managed_imap(self, limit=MAX_MANAGED_MAILS, *, detailed=False, retry=None):
         intake = _synthetic_intake.get()
         folder = self._managed_imap_folder(intake)
         if not self.enable_incoming or folder is None:
-            return 0
+            if retry is not None:
+                raise ManagedIMAPError("Managed IMAP recovery requires an enabled enrolled folder.")
+            return ReceiveResult() if detailed else 0
 
         def process(saved):
             identity = saved.identity
@@ -114,10 +116,11 @@ class TelectroEmailAccount(CustomEmailAccount):
             mark_processed(identity, mail.flags.get("managed_receipt_name"))
 
         with managed_receive_boundary():
-            return receive_captured(
+            result = receive_captured(
                 self.name, folder.folder_name, limit=limit, open_client=intake.open_imap_fixture,
-                process=process, clean_transaction=_clean_receive_transaction,
+                process=process, clean_transaction=_clean_receive_transaction, retry=retry,
             )
+        return result if detailed else result.completed
 
     def receive(self):
         if self._managed_imap_folder(_synthetic_intake.get()) is not None:

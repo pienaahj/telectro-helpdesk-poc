@@ -10,6 +10,8 @@ import frappe
 from telephony.email_intake_receipts import _positive_imap
 
 TABLE = "telectro_inbound_mime_capture"
+EXCEPTION_TABLE = "telectro_imap_fetch_exception"
+EXCEPTION_CODES = frozenset({"oversized_mime", "incomplete_mime"})
 MAX_MIME_BYTES = 4 * 1024 * 1024
 
 
@@ -18,28 +20,46 @@ class ManagedIMAPError(RuntimeError):
 
 
 def install_capture_table():
-    if TABLE in frappe.db.get_tables():
-        return
-    frappe.db.sql_ddl("""
-        CREATE TABLE IF NOT EXISTS telectro_inbound_mime_capture (
-            capture_no BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-            transport_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            scope_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            account VARCHAR(140) NOT NULL,
-            folder VARCHAR(140) NOT NULL,
-            uidvalidity INT UNSIGNED NOT NULL,
-            uid INT UNSIGNED NOT NULL,
-            mime MEDIUMBLOB NOT NULL,
-            byte_length INT UNSIGNED NOT NULL,
-            fingerprint CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            captured_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            receipt VARCHAR(140) DEFAULT NULL,
-            processed_at DATETIME(6) DEFAULT NULL,
-            UNIQUE KEY transport_identity (transport_key),
-            KEY outstanding (scope_key, processed_at, capture_no),
-            KEY mailbox_epoch (scope_key, uidvalidity, uid)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
-    """)
+    tables = set(frappe.db.get_tables())
+    if TABLE not in tables:
+        frappe.db.sql_ddl("""
+            CREATE TABLE IF NOT EXISTS telectro_inbound_mime_capture (
+                capture_no BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                transport_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                scope_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                account VARCHAR(140) NOT NULL,
+                folder VARCHAR(140) NOT NULL,
+                uidvalidity INT UNSIGNED NOT NULL,
+                uid INT UNSIGNED NOT NULL,
+                mime MEDIUMBLOB NOT NULL,
+                byte_length INT UNSIGNED NOT NULL,
+                fingerprint CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                captured_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                receipt VARCHAR(140) DEFAULT NULL,
+                processed_at DATETIME(6) DEFAULT NULL,
+                UNIQUE KEY transport_identity (transport_key),
+                KEY outstanding (scope_key, processed_at, capture_no),
+                KEY mailbox_epoch (scope_key, uidvalidity, uid)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+        """)
+    if EXCEPTION_TABLE not in tables:
+        frappe.db.sql_ddl("""
+            CREATE TABLE IF NOT EXISTS telectro_imap_fetch_exception (
+                transport_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+                scope_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                account VARCHAR(140) NOT NULL,
+                folder VARCHAR(140) NOT NULL,
+                uidvalidity INT UNSIGNED NOT NULL,
+                uid INT UNSIGNED NOT NULL,
+                failure_code VARCHAR(32) NOT NULL,
+                attempts BIGINT UNSIGNED NOT NULL DEFAULT 1,
+                first_failed_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                last_failed_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+                resolved_at DATETIME(6) DEFAULT NULL,
+                KEY mailbox_epoch (scope_key, uidvalidity, uid),
+                KEY outstanding (scope_key, resolved_at, first_failed_at, transport_key)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+        """)
 
 
 def _identity_hash(*parts):
@@ -106,6 +126,10 @@ def capture(identity, mime):
     row = load(identity.key, for_update=True)
     if row.identity != identity or row.mime != mime:
         raise ManagedIMAPError("Managed IMAP transport identity conflicts with captured evidence.")
+    frappe.db.sql("""
+        UPDATE telectro_imap_fetch_exception SET resolved_at = CURRENT_TIMESTAMP(6)
+        WHERE transport_key = %s AND resolved_at IS NULL
+    """, identity.key)
     return row
 
 
@@ -134,11 +158,63 @@ def outstanding(account, folder, limit):
     """, (_identity_hash(account, folder), limit), pluck=True)
 
 
-def captured_uids(account, folder, epoch, uids):
+def known_uids(account, folder, epoch, uids):
+    """Exclude captured and durably recorded exceptions from the fresh fetch lane."""
+    values = (_identity_hash(account, folder), epoch, tuple(uids))
     return set(frappe.db.sql("""
         SELECT uid FROM telectro_inbound_mime_capture
         WHERE scope_key = %s AND uidvalidity = %s AND uid IN %s
-    """, (_identity_hash(account, folder), epoch, tuple(uids)), pluck=True))
+        UNION
+        SELECT uid FROM telectro_imap_fetch_exception
+        WHERE scope_key = %s AND uidvalidity = %s AND uid IN %s
+    """, (*values, *values), pluck=True))
+
+
+def record_fetch_exception(identity, code):
+    if code not in EXCEPTION_CODES:
+        raise ManagedIMAPError("Managed IMAP exception code is invalid.")
+    # Same lock order as successful capture. A concurrent winner's
+    # already captured MIME cannot be reopened by a failed fetch.
+    captured = frappe.db.sql("""
+        SELECT transport_key FROM telectro_inbound_mime_capture
+        WHERE transport_key = %s FOR UPDATE
+    """, identity.key)
+    frappe.db.sql("""
+        INSERT INTO telectro_imap_fetch_exception
+            (transport_key, scope_key, account, folder, uidvalidity, uid, failure_code, resolved_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, CASE WHEN %s THEN CURRENT_TIMESTAMP(6) ELSE NULL END)
+        ON DUPLICATE KEY UPDATE
+            attempts = attempts + 1, failure_code = VALUES(failure_code),
+            last_failed_at = CURRENT_TIMESTAMP(6),
+            resolved_at = COALESCE(resolved_at, VALUES(resolved_at))
+    """, (
+        identity.key, _identity_hash(identity.account, identity.folder), identity.account,
+        identity.folder, identity.uidvalidity, identity.uid, code, bool(captured),
+    ))
+
+
+def can_retry_fetch(identity):
+    return bool(frappe.db.sql("""
+        SELECT 1 FROM telectro_imap_fetch_exception
+        WHERE transport_key = %s AND resolved_at IS NULL
+    """, identity.key))
+
+
+def fetch_exceptions(account, folder, *, limit=25):
+    """Private operational view, including the capture and business completion states."""
+    if frappe.session.user != "Administrator":
+        raise frappe.PermissionError("Managed IMAP exceptions require privileged access.")
+    if type(limit) is not int or not 0 < limit <= 25:
+        raise ManagedIMAPError("Managed IMAP exception view limit is invalid.")
+    return frappe.db.sql("""
+        SELECT e.account, e.folder, e.uidvalidity, e.uid, e.failure_code, e.attempts,
+               e.first_failed_at, e.last_failed_at, e.resolved_at,
+               c.transport_key IS NOT NULL AS mime_captured, c.receipt IS NOT NULL AS processed
+        FROM telectro_imap_fetch_exception e
+        LEFT JOIN telectro_inbound_mime_capture c ON c.transport_key = e.transport_key
+        WHERE e.scope_key = %s
+        ORDER BY e.resolved_at IS NOT NULL, e.first_failed_at, e.transport_key LIMIT %s
+    """, (_identity_hash(account, folder), limit), as_dict=True)
 
 
 def mark_processed(identity, receipt):

@@ -38,6 +38,8 @@ class ScriptedIMAP(imaplib.IMAP4):
         self.seen = set()
         self.disappear = set()
         self.bad_uid = set()
+        self.incomplete = set()
+        self.changed_epoch = None
         self.fail_open = False
         self.commands = []
         super().__init__()
@@ -68,11 +70,15 @@ class ScriptedIMAP(imaplib.IMAP4):
             if uid in self.messages and uid not in self.disappear:
                 maximum = int(command.split(b"<0.")[1].split(b">")[0])
                 mime = self.messages[uid][:maximum]
+                if uid in self.incomplete:
+                    mime = mime[:-1]
                 response_uid = uid + 1 if uid in self.bad_uid else uid
                 data = (
                     b"* 1 FETCH (UID %d RFC822.SIZE %d BODY[]<0> {%d}\r\n"
                     % (response_uid, len(self.messages[uid]), len(mime))
                 ) + mime + b")\r\n"
+                if self.changed_epoch:
+                    data += b"* OK [UIDVALIDITY %d] changed epoch\r\n" % self.changed_epoch
         else:
             raise AssertionError("Unexpected fixture command")
         self.wire = BytesIO(data + tag + b" OK fixture\r\n")
@@ -138,19 +144,27 @@ class TestManagedIMAP(StructuredEmailIntakeFixture):
             WHERE capture.account = %s AND capture.folder = %s
         """, (self.account.name, self.folder)))
         clear_captures(self.account.name, self.folder)
+        frappe.db.sql(
+            "DELETE FROM telectro_imap_fetch_exception WHERE account = %s AND folder = %s",
+            (self.account.name, self.folder),
+        )
         self.commit()
         self.assertFalse(frappe.db.sql(
             "SELECT 1 FROM telectro_inbound_mime_capture WHERE account = %s AND folder = %s",
             (self.account.name, self.folder),
         ))
+        self.assertFalse(store.fetch_exceptions(self.account.name, self.folder))
         super().tearDown()
 
     def _identity(self, uid=10, epoch=42):
         return store.TransportIdentity(self.account.name, self.folder, epoch, uid)
 
-    def _receive(self, cap=25):
+    def _receive(self, cap=25, **options):
         with patch.object(frappe.db, "commit", side_effect=self.commit), delivery_containment():
-            return self.account.receive_managed_imap(cap)
+            return self.account.receive_managed_imap(cap, **options)
+
+    def _exceptions(self):
+        return store.fetch_exceptions(self.account.name, self.folder)
 
     def _stage(self, raw, uid=10):
         identity = self._identity(uid)
@@ -279,14 +293,14 @@ class TestManagedIMAP(StructuredEmailIntakeFixture):
         with self.assertRaisesRegex(store.ManagedIMAPError, "requested UID"):
             self._receive()
         self.transport.bad_uid.clear()
-        with (
-            patch.object(managed_imap_intake, "MAX_MIME_BYTES", 256),
-            self.assertRaisesRegex(store.ManagedIMAPError, "exceeds the capture limit"),
-        ):
-            self._receive()
+        with patch.object(managed_imap_intake, "MAX_MIME_BYTES", 256):
+            self.assertEqual(self._receive(detailed=True), managed_imap_intake.ReceiveResult(1, 0, 1))
         self.assertEqual(store.outstanding(self.account.name, self.folder, 1), [])
         self.assertEqual(self.transport.fetched, [10, 10, 10])
         self.assertFalse(self.transport.seen)
+        row, = self._exceptions()
+        self.assertEqual(row.failure_code, "oversized_mime")
+        self.assertFalse(row.mime_captured or row.resolved_at or row.processed)
 
     def test_parse_failure_retains_capture_and_recovery_needs_no_fetch(self):
         mid, raw = self._mime()
@@ -316,6 +330,117 @@ class TestManagedIMAP(StructuredEmailIntakeFixture):
         self.assertEqual(self.transport.fetched, [10])
         self.assertEqual(len(self._received(old_mid)), 1)
         self.assertEqual(len(self._received(new_mid)), 1)
+
+    def test_exception_budget_and_persistent_forward_progress(self):
+        _, mail = self._mime()
+        self.transport.messages = {10: b"x" * (store.MAX_MIME_BYTES + 1), 11: mail, 12: self._mime()[1]}
+        self.transport.incomplete.add(11)
+        self.assertEqual(self._receive(1, detailed=True), managed_imap_intake.ReceiveResult(1, 0, 1))
+
+        # A new instance and process-local reader have no skip list.
+        restarted = ScriptedIMAP(self.folder)
+        restarted.messages = self.transport.messages.copy()
+        restarted.incomplete.add(11)
+        token = _synthetic_intake.set(replace(_synthetic_intake.get(), open_imap_fixture=restarted.connection))
+        try:
+            self.assertEqual(self._receive(1, detailed=True), managed_imap_intake.ReceiveResult(1, 0, 1))
+            self.assertEqual(self._receive(1, detailed=True), managed_imap_intake.ReceiveResult(1, 1, 0))
+            self.assertEqual(self._receive(1, detailed=True), managed_imap_intake.ReceiveResult())
+        finally:
+            _synthetic_intake.reset(token)
+        self.assertEqual(self.transport.fetched, [10])
+        self.assertEqual(restarted.fetched, [11, 12])
+        rows = self._exceptions()
+        self.assertEqual([(row.uid, row.attempts, row.mime_captured) for row in rows], [(10, 1, 0), (11, 1, 0)])
+        self.assertTrue(store.load(self._identity(12).key).receipt)
+        for uid in (10, 11):
+            with self.assertRaisesRegex(store.ManagedIMAPError, "capture is missing"):
+                store.load(self._identity(uid).key)
+
+    def test_incomplete_mime_retry_and_success_preserve_receipt_identity(self):
+        mid, mail = self._mime(attachment=True)
+        self.transport.messages[10] = mail
+        self.transport.incomplete.add(10)
+        self.assertEqual(self._receive(1), 0)
+        self.assertFalse(self._received(mid))
+        identity = self._identity()
+        self.assertEqual(self._receive(1, retry=identity), 0)
+        self.assertEqual(self._exceptions()[0].attempts, 2)
+        self.transport.incomplete.clear()
+        self.assertEqual(self._receive(1, retry=identity), 1)
+        recovered = store.load(identity.key)
+        self.assertEqual(recovered.mime, mail)
+        row, = self._exceptions()
+        self.assertTrue(row.mime_captured and row.resolved_at and row.processed)
+        self.assertEqual(row.attempts, 2)
+        self.assertEqual(len(self._received(mid)), 1)
+        with self.assertRaisesRegex(store.ManagedIMAPError, "no outstanding"):
+            self._receive(1, retry=identity)
+        self.transport.messages[11] = mail
+        self.assertEqual(self._receive(1), 1)
+        self.assertEqual(store.load(self._identity(11).key).receipt, recovered.receipt)
+        self.assertEqual(len(self._received(mid)), 1)
+
+    def test_epoch_change_refuses_stale_exception_and_stops_mid_fetch(self):
+        self.transport.messages[10] = self._mime()[1]
+        self.transport.incomplete.add(10)
+        self.assertEqual(self._receive(1), 0)
+        self.transport.epoch = 43
+        with self.assertRaisesRegex(store.ManagedIMAPError, "prior UIDVALIDITY"):
+            self._receive(1, retry=self._identity())
+        self.assertEqual(self.transport.fetched, [10])
+        self.transport.incomplete.clear()
+        self.transport.changed_epoch = 44
+        self.transport.messages[11] = self._mime()[1]
+        with self.assertRaisesRegex(store.ManagedIMAPError, "UIDVALIDITY changed"):
+            self._receive(2)
+        self.assertEqual(self.transport.fetched, [10, 10])
+        self.assertEqual(len(self._exceptions()), 1)
+        self.transport.changed_epoch = None
+        self.assertEqual(self._receive(2), 2)
+        self.assertIsNone(self._exceptions()[0].resolved_at)
+
+    def test_exception_persistence_failure_stops_before_later_uid(self):
+        self.transport.messages = {uid: self._mime()[1] for uid in (10, 11)}
+        self.transport.incomplete.add(10)
+        with (
+            patch.object(managed_imap_intake, "record_fetch_exception", side_effect=OSError("fixture write failure")),
+            self.assertRaisesRegex(store.ManagedIMAPError, "mailbox state was preserved"),
+        ):
+            self._receive(2)
+        self.assertEqual(self.transport.fetched, [10])
+        self.assertEqual(self._exceptions(), [])
+        self.assertFalse(self.transport.seen)
+
+    def test_concurrent_exceptions_are_one_private_record(self):
+        identity = self._identity()
+        barrier = Barrier(2)
+        site = frappe.local.site
+
+        def record():
+            frappe.init(site=site, sites_path=".")
+            frappe.connect()
+            try:
+                barrier.wait(timeout=10)
+                store.record_fetch_exception(identity, "incomplete_mime")
+                frappe.db.commit()
+            finally:
+                frappe.destroy()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(record) for _ in range(2)]
+            for job in jobs:
+                job.result(timeout=15)
+        frappe.db.rollback()
+        row, = self._exceptions()
+        self.assertEqual((row.uid, row.attempts, row.failure_code), (10, 2, "incomplete_mime"))
+        self.assertFalse(frappe.db.exists("DocType", store.EXCEPTION_TABLE))
+        frappe.set_user("Guest")
+        try:
+            with self.assertRaises(frappe.PermissionError):
+                self._exceptions()
+        finally:
+            frappe.set_user("Administrator")
 
     def test_no_stable_uidvalidity_holds_without_fetch(self):
         self.transport.epoch = None

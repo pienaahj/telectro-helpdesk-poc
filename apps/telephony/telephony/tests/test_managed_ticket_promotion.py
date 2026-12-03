@@ -99,6 +99,41 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         name, = frappe.get_all(ACK_INTENT, filters={"pending_intake": pending}, pluck="name")
         return frappe.get_doc(ACK_INTENT, name)
 
+    def test_imap_exception_recovery_creates_one_ticket_and_acknowledgement(self):
+        self._start_email_authority()
+        self._authority_rule("Service", area="CCTV")
+        self._authority_rule("Disclosure", address=self.sender)
+        _, raw = self._message()
+        server = self.authority_server
+        server.messages[10] = raw
+        server.incomplete.add(10)
+
+        def identity_for(uid):
+            identity = imap_capture.TransportIdentity(self.account.name, server.folder, server.epoch, uid)
+            digest = sha256(raw).hexdigest()
+            self.authority_evidence[(identity, digest)] = SenderAuthentication(identity, digest, self.sender)
+            return identity
+
+        first = identity_for(10)
+
+        def cleanup_exception():
+            frappe.db.sql("DELETE FROM telectro_imap_fetch_exception WHERE transport_key = %s", first.key)
+            self.commit()
+
+        self.addCleanup(cleanup_exception)
+        with delivery_containment(), patch.object(frappe.db, "commit", side_effect=self.commit):
+            self.assertEqual(self.account.receive_managed_imap(1), 0)
+            self.assertFalse(self._ticket_names())
+            self.assertFalse(frappe.db.exists(ACK_INTENT, {"recipient": self.sender}))
+            server.incomplete.clear()
+            self.assertEqual(self.account.receive_managed_imap(1, retry=first), 1)
+            server.messages[11] = raw
+            second = identity_for(11)
+            self.assertEqual(self.account.receive_managed_imap(1), 1)
+        self.assertEqual(imap_capture.load(first.key).receipt, imap_capture.load(second.key).receipt)
+        ticket, = self._ticket_names()
+        self.assertEqual(frappe.db.count(ACK_INTENT, {"ticket": ticket}), 1)
+
     def test_imap_capture_rollback_and_post_commit_replay_reuse_ticket_and_intent(self):
         folder = f"Synthetic Promotion {self.key}"
         server = ScriptedIMAP(folder)

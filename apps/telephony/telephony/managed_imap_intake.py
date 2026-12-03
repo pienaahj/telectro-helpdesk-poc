@@ -1,6 +1,7 @@
 """Read-only IMAP selection, bounded capture, and ordered receive recovery."""
 
 import re
+from dataclasses import dataclass
 
 import frappe
 
@@ -9,17 +10,34 @@ from telephony.managed_imap_capture import (
     MAX_MIME_BYTES,
     ManagedIMAPError,
     TransportIdentity,
+    can_retry_fetch,
     capture,
-    captured_uids,
+    known_uids,
     load,
     outstanding,
+    record_fetch_exception,
     valid_scope,
 )
 
 MAX_MANAGED_MAILS = 25
+_MAX_SEARCH_BYTES = 1_000_000
+_UID_PAGE_SIZE = 500
 _UID = re.compile(rb"(?:^|[ (])UID ([0-9]+)(?=[ )]|$)", re.I)
 _SIZE = re.compile(rb"(?:^|[ (])RFC822\.SIZE ([0-9]+)(?=[ )]|$)", re.I)
 _BODY = re.compile(rb" BODY\[\]<0> \{([0-9]+)\}$", re.I)
+
+
+@dataclass(frozen=True)
+class ReceiveResult:
+    attempted: int = 0
+    completed: int = 0
+    exceptional: int = 0
+
+
+class _MessageFetchError(ManagedIMAPError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
 
 
 def selected_folder(account, receiving, enrollment):
@@ -60,8 +78,15 @@ def _select(client, folder):
     return _number(epoch[0])
 
 
-def _fetch(client, uid):
+def _check_epoch(client, epoch):
+    _, reported = client.response("UIDVALIDITY")
+    if reported != [None] and (len(reported) != 1 or _number(reported[0]) != epoch):
+        raise ManagedIMAPError("Managed IMAP UIDVALIDITY changed during the pass.")
+
+
+def _fetch(client, uid, epoch):
     status, parts = client.uid("FETCH", str(uid), f"(UID RFC822.SIZE BODY.PEEK[]<0.{MAX_MIME_BYTES + 1}>)")
+    _check_epoch(client, epoch)
     # A single FETCH literal with optional attributes before its closing
     # parenthesis. Reject unsolicited or ambiguous responses instead of
     # attaching bytes from a different UID to this envelope.
@@ -80,11 +105,13 @@ def _fetch(client, uid):
     if not literal or reported_uids != [str(uid).encode("ascii")] or len(sizes) != 1:
         raise ManagedIMAPError("Managed IMAP fetch did not verify the requested UID and MIME size.")
     if any(len(value) > 10 for value in (literal[1], sizes[0])):
-        raise ManagedIMAPError("Managed IMAP MIME exceeds the capture limit.")
+        raise _MessageFetchError("oversized_mime")
     if len(mime) > MAX_MIME_BYTES or int(sizes[0]) > MAX_MIME_BYTES:
-        raise ManagedIMAPError("Managed IMAP MIME exceeds the capture limit.")
-    if not mime or len(mime) != int(literal[1]) or len(mime) != int(sizes[0]):
-        raise ManagedIMAPError("Managed IMAP returned incomplete MIME.")
+        raise _MessageFetchError("oversized_mime")
+    if len(mime) != int(literal[1]):
+        raise ManagedIMAPError("Managed IMAP fetch literal length is inconsistent.")
+    if not mime or len(mime) != int(sizes[0]):
+        raise _MessageFetchError("incomplete_mime")
     return mime
 
 
@@ -92,13 +119,14 @@ def _new_uids(client, account, folder, epoch, limit):
     # ALL deliberately includes mail marked Seen by another reader. SEARCH
     # returns only UID metadata. MIME literals are fetched singly, up to the cap.
     status, parts = client.uid("SEARCH", None, "ALL")
-    if status != "OK" or len(parts) != 1 or not isinstance(parts[0], bytes):
+    _check_epoch(client, epoch)
+    if status != "OK" or len(parts) != 1 or not isinstance(parts[0], bytes) or len(parts[0]) > _MAX_SEARCH_BYTES:
         raise ManagedIMAPError("Managed IMAP UID search failed.")
     uids = sorted({_number(value) for value in parts[0].split()})
     remaining = limit
-    for offset in range(0, len(uids), 100):
-        page = uids[offset:offset + 100]
-        known = captured_uids(account, folder, epoch, page)
+    for offset in range(0, len(uids), _UID_PAGE_SIZE):
+        page = uids[offset:offset + _UID_PAGE_SIZE]
+        known = known_uids(account, folder, epoch, page)
         pending = [uid for uid in page if uid not in known][:remaining]
         yield from pending
         remaining -= len(pending)
@@ -106,13 +134,15 @@ def _new_uids(client, account, folder, epoch, limit):
             break
 
 
-def receive_captured(account, folder, *, limit, open_client, process, clean_transaction):
+def receive_captured(account, folder, *, limit, open_client, process, clean_transaction, retry=None):
     """The receiving owner commits capture and business processing separately."""
     if type(limit) is not int or not 0 < limit <= MAX_MANAGED_MAILS:
         raise ManagedIMAPError("Managed IMAP processing cap is invalid.")
     if frappe.session.user != "Administrator" or not clean_transaction():
         raise ManagedIMAPError("Managed IMAP requires a clean privileged receiving transaction.")
     try:
+        if retry is not None:
+            return _retry_fetch(account, folder, retry, open_client, process)
         return _receive_batch(account, folder, limit, open_client, process)
     except ManagedIMAPError as exc:
         message = str(exc)
@@ -125,22 +155,48 @@ def receive_captured(account, folder, *, limit, open_client, process, clean_tran
 
 
 def _receive_batch(account, folder, limit, open_client, process):
-    count = 0
+    completed = 0
     for key in outstanding(account, folder, limit):
         _process(load(key), account, folder, process)
-        count += 1
-    if count == limit:
-        return count
+        completed += 1
+    if completed == limit:
+        return ReceiveResult(completed, completed)
 
+    exceptional = 0
     with open_client() as client:
         epoch = _select(client, folder)
-        for uid in _new_uids(client, account, folder, epoch, limit - count):
+        for uid in _new_uids(client, account, folder, epoch, limit - completed):
             identity = TransportIdentity(account, folder, epoch, uid)
-            saved = capture(identity, _fetch(client, uid))
-            frappe.db.commit()
-            _process(saved, account, folder, process)
-            count += 1
-    return count
+            if _capture_uid(client, identity, process):
+                completed += 1
+            else:
+                exceptional += 1
+    return ReceiveResult(completed + exceptional, completed, exceptional)
+
+
+def _retry_fetch(account, folder, identity, open_client, process):
+    if type(identity) is not TransportIdentity or (identity.account, identity.folder) != (account, folder):
+        raise ManagedIMAPError("Managed IMAP recovery requires the exact enrolled identity.")
+    with open_client() as client:
+        if _select(client, folder) != identity.uidvalidity:
+            raise ManagedIMAPError("Managed IMAP recovery cannot fetch a prior UIDVALIDITY epoch.")
+        if not can_retry_fetch(identity):
+            raise ManagedIMAPError("Managed IMAP identity has no outstanding transport exception.")
+        completed = int(_capture_uid(client, identity, process))
+    return ReceiveResult(1, completed, 1 - completed)
+
+
+def _capture_uid(client, identity, process):
+    try:
+        mime = _fetch(client, identity.uid, identity.uidvalidity)
+    except _MessageFetchError as exc:
+        record_fetch_exception(identity, exc.code)
+        frappe.db.commit()
+        return False
+    saved = capture(identity, mime)
+    frappe.db.commit()
+    _process(saved, identity.account, identity.folder, process)
+    return True
 
 
 def _process(saved, account, folder, process):

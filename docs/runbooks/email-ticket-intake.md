@@ -404,13 +404,24 @@ replay after that commit reuses the receipt and its business effects. The
 reader makes no mailbox flag, move or delete changes. Completed captures
 provide durable progress while the original mail remains unacknowledged.
 
-The per-message capture limit is 4 MiB. An oversized, incomplete or
-unverifiable fetch stops the managed pass with a sanitized error and
-leaves the mailbox untouched. A parsing or processing failure retains
-any capture that committed. Repeated failures and oversized messages
-require an approved operational resolution before live use. Review
-mailbox volume, database packet limits, backup capacity and capture
-retention before activation.
+The per-message capture limit is 4 MiB. An oversized message or a short
+MIME literal verified against the requested UID records a private
+transport exception and consumes one slot in the processing cap. The
+pass can fetch later UIDs with the remaining slots. Fresh passes skip
+recorded exceptions, including after restart. A privileged, explicitly
+scoped recovery attempt can refetch one outstanding UID in the same
+UIDVALIDITY epoch. Successful capture resolves the transport exception
+and leaves business completion to the authoritative inbound receipt.
+The private exception view reports sanitized categories, failed attempt
+counts, capture status and business completion.
+
+Unverified responses, UIDVALIDITY changes, connection failures and
+exception persistence failures stop the pass. A parse or receive
+failure after capture leaves the committed MIME available through
+capture recovery. No automatic transport retry interval, exhaustion
+policy, evidence deletion or operational message-size policy is
+approved. Review mailbox volume, database packet limits, backup capacity
+and capture retention before activation.
 
 Recovery is proven for successfully captured MIME. A message removed
 before capture commits can still be lost. Provider-specific retention
