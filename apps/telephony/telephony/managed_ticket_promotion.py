@@ -29,12 +29,12 @@ def inserting_managed_ticket(ticket):
     return _inserting.get() is ticket
 
 
-def promoted_pending(ticket):
+def promoted_pending(ticket, *, for_update=False):
     if not ticket:
         return None
     return frappe.db.get_value(PENDING_INTAKE, {
         "promoted_ticket": str(ticket), "processing_state": "Promoted",
-    }, "name", ignore=True)
+    }, "name", ignore=not for_update, for_update=for_update)
 
 
 def is_managed_ticket(ticket):

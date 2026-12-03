@@ -257,23 +257,36 @@ def _normalize_to_pool(ticket: str, note: str | None = None):
         return comment.name
 
 
-def _require_claim_authorization(ticket, user):
-    """Fail-closed manual Claim eligibility; does not acquire ownership.
-
-    True Pool contextual hold deliberately does NOT prohibit manual Claim.
-    Ticket state and team membership are also rechecked by the atomic UPDATE.
-    """
+def _require_claim_authorization(ticket, user, *, for_update=False):
+    """Check Claim eligibility, using current reads for the locked decision."""
     user = str(user or "").strip()
     if not user or user == "Guest":
         return None
 
+    fields = ["name", "status", "agent_group", "custom_fulfilment_party"]
+    if for_update:
+        # In REPEATABLE READ a regular SELECT after taking the Ticket lock can
+        # still see the preliminary snapshot. Read the current row first and
+        # use current reads for the mutable Claim authority below.
+        row = frappe.db.get_value("HD Ticket", ticket, fields, as_dict=True, for_update=True)
     identity = frappe.db.get_value(
-        "User", user, ["enabled", "user_type"], as_dict=True
+        "User", user, ["enabled", "user_type"], as_dict=True, for_update=for_update,
     )
     if not identity or not identity.get("enabled") or identity.get("user_type") != "System User":
         return None
 
     roles = set(frappe.get_roles(user) or [])
+    if for_update and user != "Administrator":
+        from frappe.permissions import AUTOMATIC_ROLES
+
+        current_roles = set(frappe.db.get_values(
+            "Has Role", {"parent": user, "parenttype": "User", "parentfield": "roles"},
+            "role", pluck=True, for_update=True,
+        ))
+        # The standard permission check below uses Frappe's role cache. A
+        # disagreement with persisted roles must fail closed for this request.
+        if roles.difference(AUTOMATIC_ROLES) != current_roles.difference(AUTOMATIC_ROLES):
+            return None
     if roles & {
         "TELECTRO-POC Role - Partner",
         "TELECTRO-POC Role- Partner Creator",
@@ -291,45 +304,52 @@ def _require_claim_authorization(ticket, user):
     if not privileged and "TELECTRO-POC Role - Tech" not in roles:
         return None
 
-    row = frappe.db.get_value(
-        "HD Ticket", ticket,
-        ["name", "status", "agent_group", "custom_fulfilment_party"],
-        as_dict=True,
-    )
+    if not for_update:
+        row = frappe.db.get_value("HD Ticket", ticket, fields, as_dict=True)
     if not row:
         return None
     team = str(row.get("agent_group") or "").strip()
     if row.get("status") != "Open" or row.get("custom_fulfilment_party") != "Telectro":
         return None
-    if not team or not frappe.db.exists("HD Team", team):
+    if not team:
         return None
 
-    # A genuine pool has neither an owner ToDo nor an ownership JSON entry.
-    if frappe.db.exists("ToDo", {
+    def exists(doctype, filters):
+        if for_update:
+            return frappe.db.get_value(doctype, filters, for_update=True)
+        return frappe.db.exists(doctype, filters)
+
+    if not exists("HD Team", team):
+        return None
+    if exists("ToDo", {
         "reference_type": "HD Ticket",
         "reference_name": ticket,
         "status": "Open",
     }):
         return None
-
-    if not frappe.has_permission("HD Ticket", ptype="read", doc=ticket, user=user):
-        return None
-
-    if not privileged and not frappe.db.exists("HD Team Member", {
+    if not privileged and not exists("HD Team Member", {
         "parent": team,
         "parenttype": "HD Team",
         "user": user,
     }):
         return None
 
-    if not privileged:
-        from telephony.managed_ticket_promotion import promoted_pending
+    from telephony.managed_ticket_promotion import promoted_pending
 
-        if promoted_pending(ticket):
-            from telephony.managed_ticket_access import technician_eligible
+    managed = bool(promoted_pending(ticket, for_update=for_update))
+    # Supply the current document to the native permission hooks rather than
+    # making them load the Ticket again from the preliminary snapshot.
+    doc = frappe.get_doc("HD Ticket", ticket, for_update=True) if for_update else ticket
+    if not frappe.has_permission("HD Ticket", ptype="read", doc=doc, user=user):
+        return None
 
-            if not technician_eligible(frappe.get_doc("HD Ticket", ticket), user):
-                return None
+    if managed and not privileged:
+        from telephony.managed_ticket_access import technician_eligible
+
+        if not for_update:
+            doc = frappe.get_doc("HD Ticket", ticket)
+        if not technician_eligible(doc, user, for_update=for_update):
+            return None
 
     return {"agent_group": team, "privileged": privileged}
 
@@ -404,20 +424,17 @@ def _claim_with_assignment_capture(ticket):
     from telephony.time_booking_cooption import _require_recipient_identity
 
     user = frappe.session.user
-    account = frappe.db.get_value("User", user, ["enabled", "user_type"], as_dict=True)
-    if (not user or user == "Guest" or not account or not account.get("enabled")
-            or account.get("user_type") != "System User"):
+    if _require_claim_authorization(ticket, user) is None:
         return {"ok": 0, "reason": "not_authorized"}
+    if not frappe.db.table_exists("TELECTRO Task Notification Intent", cached=False):
+        return {"ok": 0, "ticket": ticket, "reason": "notification_schema_unavailable"}
     eligibility = None
 
     def authorize(locked_ticket, actor):
         nonlocal eligibility
-        eligibility = _require_claim_authorization(locked_ticket, actor)
+        eligibility = _require_claim_authorization(locked_ticket, actor, for_update=True)
         if eligibility is None:
             raise _ClaimCaptureRejected({"ok": 0, "reason": "not_authorized"})
-        if not frappe.db.table_exists("TELECTRO Task Notification Intent", cached=False):
-            raise _ClaimCaptureRejected({"ok": 0, "ticket": ticket,
-                                         "reason": "notification_schema_unavailable"})
         return True
 
     def assignment_state():
@@ -478,12 +495,7 @@ def telectro_claim_ticket(ticket: str):
         return _claim_with_assignment_capture(ticket)
 
     user = frappe.session.user
-    from telephony.managed_ticket_promotion import promoted_pending
-
-    if promoted_pending(ticket):
-        frappe.get_doc("HD Ticket", ticket, for_update=True)
-    eligibility = _require_claim_authorization(ticket, user)
-    if eligibility is None:
+    if _require_claim_authorization(ticket, user) is None:
         return {"ok": 0, "reason": "not_authorized"}
 
     # The new runtime can become active before site migration.
@@ -501,6 +513,10 @@ def telectro_claim_ticket(ticket: str):
             "ticket": ticket,
             "reason": "notification_schema_unavailable",
         }
+
+    eligibility = _require_claim_authorization(ticket, user, for_update=True)
+    if eligibility is None:
+        return {"ok": 0, "reason": "not_authorized"}
 
     claimed_rows, current = _atomic_claim(ticket, user, eligibility)
     assign_json = json.dumps([user])

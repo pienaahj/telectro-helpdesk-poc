@@ -100,12 +100,14 @@ class TestCustomerTicketApiGuard(unittest.TestCase):
                 guarded,
                 "helpdesk_api",
             ) as upstream,
+            mock.patch("telephony.managed_ticket_evidence.submission_evidence", return_value=None) as evidence,
         ):
             upstream.get_ticket_activities.return_value = expected
 
             result = guarded.get_ticket_activities("902")
 
             self.assertEqual(result, expected)
+            evidence.assert_called_once_with("902")
             upstream.get_ticket_activities.assert_called_once_with(
                 "902"
             )

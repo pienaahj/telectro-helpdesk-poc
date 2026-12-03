@@ -119,7 +119,7 @@ class TestTaskNotificationClaimSchemaGuard(unittest.TestCase):
         # Replace only authorization in the isolated test namespace.
         # The actual Claim function body remains unchanged.
         claim.__globals__["_require_claim_authorization"] = (
-            lambda ticket, user: None
+            lambda ticket, user, *, for_update=False: None
         )
 
         db.notification_schema_available = False

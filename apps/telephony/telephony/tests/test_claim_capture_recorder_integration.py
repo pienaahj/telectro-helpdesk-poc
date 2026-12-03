@@ -36,12 +36,23 @@ class ClaimDB(MemoryDB):
             return self.notification_schema
         return super().table_exists(doctype, **kwargs)
 
-    def get_value(self, doctype, name, fields, **kwargs):
+    def get_value(self, doctype, name, fields="name", **kwargs):
         if doctype == "HD Ticket":
-            assert self.locked, "authoritative ticket read before lock"
+            if kwargs.get("for_update"):
+                self.locked = True
+            if type(fields) is not list:
+                assert self.locked, "ownership read before lock"
             row = self.assignments["ticket"]
             return {f: row.get(f) for f in fields} if type(fields) is list else row.get(fields)
+        if doctype in {"HD Team", "HD Team Member", "ToDo"}:
+            assert self.locked and kwargs.get("for_update")
+            return self.exists(doctype, name)
         return super().get_value(doctype, name, fields, **kwargs)
+
+    def get_values(self, doctype, filters, field, **kwargs):
+        assert doctype == "Has Role" and field == "role"
+        assert self.locked and kwargs == {"pluck": True, "for_update": True}
+        return ["TELECTRO-POC Role - Tech"]
 
     def exists(self, doctype, filters):
         if doctype == "ToDo":
@@ -100,7 +111,7 @@ class TestClaimCaptureRecorderIntegration(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         unmanaged = patch.dict(sys.modules, {
-            "telephony.managed_ticket_promotion": SimpleNamespace(promoted_pending=lambda ticket: None),
+            "telephony.managed_ticket_promotion": SimpleNamespace(promoted_pending=Mock(return_value=None)),
         })
         unmanaged.start()
         self.addCleanup(unmanaged.stop)
@@ -129,7 +140,10 @@ class TestClaimCaptureRecorderIntegration(unittest.TestCase):
             @property
             def name(self):
                 return self.get("name")
-        def get_doc(*args):
+        def get_doc(*args, **kwargs):
+            if args[0] == "HD Ticket" and kwargs.get("for_update"):
+                assert self.db.locked
+                return copy.deepcopy(self.db.assignments["ticket"])
             if type(args[0]) is dict and args[0]["doctype"] in ("ToDo", "Comment"):
                 return AssignmentDoc(args[0])
             return original_get_doc(*args)
@@ -281,13 +295,17 @@ class TestClaimCaptureRecorderIntegration(unittest.TestCase):
         self.assert_no_effects()
 
     def test_authorization_rechecked_under_lock(self):
-        self.db.member = False
+        exists = self.db.exists
+        self.db.exists = lambda doctype, filters: (
+            not self.db.locked if doctype == "HD Team Member" else exists(doctype, filters)
+        )
         self.assertEqual(self.claim("T"), {"ok": 0, "reason": "not_authorized"})
         self.assertTrue(self.db.locked)
         self.assert_no_effects()
-        self.db.member = True
+        self.db.locked = False
         self.f.has_permission = lambda *a, **kw: False
         self.assertEqual(self.claim("T")["reason"], "not_authorized")
+        self.assertFalse(self.db.locked)
         self.assert_no_effects()
 
     def test_lock_first_and_only_one_final_commit(self):
@@ -299,8 +317,8 @@ class TestClaimCaptureRecorderIntegration(unittest.TestCase):
     def test_capture_disabled_compatibility(self):
         self.f.conf.clear()
         self.db.expect_capture = False
-        self.db.locked = True  # The legacy branch uses the SQL predicate, no explicit lock.
         self.assertEqual(self.claim("T")["ok"], 1)
+        self.assertTrue(self.db.locked)
         self.assertEqual(self.db.history, [])
         self.assertEqual(self.db.receipts, [])
         self.assertFalse(any("Capture Receipt" in q for q in self.db.events))

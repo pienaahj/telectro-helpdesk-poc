@@ -50,6 +50,7 @@ def get_matching_coverage_rows(
     customer: str | None = None,
     campus: str | None = None,
     service_area: str | None = None,
+    for_update: bool = False,
 ) -> list[dict]:
     """
     Return enabled TELECTRO Service Coverage rows matching a ticket context.
@@ -59,6 +60,7 @@ def get_matching_coverage_rows(
     - does not create ToDos
     - does not write _assign
     - does not make routing decisions by itself
+    - for_update uses current reads in a caller-owned Claim transaction
 
     Matching order:
     1. Customer/Campus + Service Area
@@ -122,12 +124,18 @@ def get_matching_coverage_rows(
         if not should_run:
             continue
 
-        rows = frappe.get_all(
-            COVERAGE_DOCTYPE,
-            filters=filters,
-            fields=_coverage_fields(),
-            order_by="priority asc, user asc",
-        )
+        if for_update:
+            rows = frappe.db.get_values(
+                COVERAGE_DOCTYPE, filters, _coverage_fields(),
+                as_dict=True, order_by="priority asc, user asc", for_update=True,
+            )
+        else:
+            rows = frappe.get_all(
+                COVERAGE_DOCTYPE,
+                filters=filters,
+                fields=_coverage_fields(),
+                order_by="priority asc, user asc",
+            )
 
         for row in rows:
             row["_match_rank"] = match_rank
@@ -197,7 +205,7 @@ def get_ticket_context(ticket_or_name) -> dict:
     }
 
 
-def get_matching_coverage_rows_for_ticket(ticket_or_name) -> list[dict]:
+def get_matching_coverage_rows_for_ticket(ticket_or_name, *, for_update=False) -> list[dict]:
     """
     Convenience wrapper for ticket-driven coverage lookup.
     """
@@ -207,6 +215,7 @@ def get_matching_coverage_rows_for_ticket(ticket_or_name) -> list[dict]:
         customer=context["customer"],
         campus=context["campus"],
         service_area=context["service_area"],
+        for_update=for_update,
     )
 
 def _parse_assign_users(assign_val) -> list[str]:

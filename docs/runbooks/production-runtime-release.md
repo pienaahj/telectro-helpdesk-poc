@@ -1662,7 +1662,7 @@ regression safeguards. The fourth adds the Task Notification contract.
 The Task Notification validator must report:
 
 - `TASK_NOTIFICATION_REGRESSION_MODULES=14`
-- `TASK_NOTIFICATION_REGRESSION_TEST_COUNT=100`
+- `TASK_NOTIFICATION_REGRESSION_TEST_COUNT=104`
 - `TASK_NOTIFICATION_PYTHON_REGRESSIONS=PASS`
 - `TASK_NOTIFICATION_CLAIM_SCHEMA_GUARD=PASS`
 - `TASK_NOTIFICATION_CLAIM_CAPTURE_INTEGRATION=PASS`
@@ -1725,7 +1725,7 @@ its required event-key schema has been applied.
 Do not treat a successful migration command alone as proof
 that the notification schema is operationally ready.
 
-The 100 Task Notification regressions establish source-level
+The 104 Task Notification regressions establish source-level
 capture, event identity, authorization, outbox isolation and
 Claim schema-safety contracts. The separate DEV MariaDB
 lifecycle proof establishes committed Claim and Intent

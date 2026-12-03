@@ -86,7 +86,7 @@ print("=== Task Notification regression inventory ===")
 
 expected_modules = {
     "capture_boundary": 6,
-    "claim_authorization": 18,
+    "claim_authorization": 22,
     "claim_boundary": 4,
     "claim_capture": 7,
     "claim_event_identity": 3,
@@ -102,7 +102,7 @@ expected_modules = {
 }
 
 require(len(expected_modules) == 14, "Incorrect module inventory")
-require(sum(expected_modules.values()) == 100, "Incorrect test total")
+require(sum(expected_modules.values()) == 104, "Incorrect test total")
 
 loader = unittest.TestLoader()
 suite = unittest.TestSuite()
@@ -134,10 +134,10 @@ for name, expected_count in expected_modules.items():
 
 print()
 print("=== Execute Task Notification regressions ===")
-run_regressions(suite, 100)
+run_regressions(suite, 104)
 
 print("TASK_NOTIFICATION_REGRESSION_MODULES=14")
-print("TASK_NOTIFICATION_REGRESSION_TEST_COUNT=100")
+print("TASK_NOTIFICATION_REGRESSION_TEST_COUNT=104")
 print("TASK_NOTIFICATION_PYTHON_REGRESSIONS=PASS")
 
 
@@ -174,7 +174,8 @@ claim = load_function(
 )
 
 def check_schema_guard(node):
-    authorization = one_call(node, "_require_claim_authorization")
+    preliminary = [call for call in calls(node, "_require_claim_authorization") if not call.keywords]
+    require(len(preliminary) == 1, f"{node.name}: expected one preliminary authorization check")
     schema = one_call(node, "frappe.db.table_exists")
     require(
         len(schema.args) == 1
@@ -187,13 +188,22 @@ def check_schema_guard(node):
             and k.value.value is False for k in schema.keywords),
         f"{node.name}: schema check must bypass cached table inventory",
     )
-    require(authorization.lineno < schema.lineno, f"{node.name}: schema check before authorization")
+    require(preliminary[0].lineno < schema.lineno, f"{node.name}: schema check before authorization")
     require(
         any(isinstance(value, ast.Constant) and value.value == "notification_schema_unavailable"
             for value in ast.walk(node)),
         f"{node.name}: missing schema rejection response",
     )
     return schema
+
+
+def check_current_authorization(node):
+    locked = [call for call in calls(node, "_require_claim_authorization") if any(
+        keyword.arg == "for_update" and isinstance(keyword.value, ast.Constant)
+        and keyword.value.value is True for keyword in call.keywords
+    )]
+    require(len(locked) == 1, f"{node.name}: expected one current authorization check")
+    return locked[0]
 
 
 def check_notification_arguments(capture, event_id):
@@ -236,6 +246,7 @@ require(row_count.args[0].value.strip().upper() == "SELECT ROW_COUNT()"
 require(not calls(atomic_claim, "frappe.db.commit"), "Shared Claim mutation must not commit")
 
 legacy_schema = check_schema_guard(claim)
+legacy_authorization = check_current_authorization(claim)
 legacy_update = one_call(claim, "_atomic_claim")
 legacy_normalize = one_call(claim, "_normalize_assignment")
 legacy_capture = one_call(claim, "capture_verified_task_ownership_transition")
@@ -243,7 +254,7 @@ legacy_commit = one_call(claim, "frappe.db.commit")
 capture_gate = one_call(claim, "_assignment_history_capture_enabled")
 delegate = one_call(claim, "_claim_with_assignment_capture")
 require(
-    capture_gate.lineno < delegate.lineno < legacy_schema.lineno < legacy_update.lineno
+    capture_gate.lineno < delegate.lineno < legacy_schema.lineno < legacy_authorization.lineno < legacy_update.lineno
     < legacy_normalize.lineno < legacy_capture.lineno < legacy_commit.lineno,
     "Legacy Claim schema/update/normalization/capture/commit order changed",
 )
@@ -253,7 +264,8 @@ recorded_claim = load_function("telectro_claim.py", "_claim_with_assignment_capt
 callbacks = {node.name: node for node in ast.walk(recorded_claim)
              if isinstance(node, ast.FunctionDef)}
 require({"authorize", "claim_transition"} <= callbacks.keys(), "Claim recorder callbacks missing")
-check_schema_guard(callbacks["authorize"])
+recorded_schema = check_schema_guard(recorded_claim)
+check_current_authorization(callbacks["authorize"])
 transition = callbacks["claim_transition"]
 recorded_update = one_call(recorded_claim, "_atomic_claim")
 identity = one_call(transition, "_require_recipient_identity")
@@ -268,6 +280,8 @@ require(any(k.arg == "comment_name" and dotted(k.value) == "event_id" for k in n
         "Recorder Claim Comment must share the event identity")
 
 scope = one_call(recorded_claim, "_assignment_capture_operation")
+require(recorded_schema.lineno < scope.lineno,
+        "Recorder Claim must check eligibility and notification schema before entering the locking scope")
 recorder = one_call(recorded_claim, "_record_assignment_history")
 commit = one_call(recorded_claim, "frappe.db.commit")
 scope_nodes = [node for node in ast.walk(recorded_claim) if isinstance(node, ast.With)
