@@ -1803,6 +1803,47 @@ Keep the Phase 5 site and image logs with the candidate evidence. The
 production runbook's site-aware and browser gates and the separately governed
 commercial activation checks still apply.
 
+#### Phase 2 Migration Packaging
+
+Prepare the Phase 5 validator from the exact reviewed Phase 3 source artifact.
+Use the compressed archive SHA-256 recorded by the source-artifact helper.
+Set `PACKAGING_VALIDATOR` to a new file in the release evidence directory.
+
+```bash
+bash bin/release-validators/validate-phase2-migration-packaging.sh \
+  --prepare "$SOURCE_ARTIFACT" "$SOURCE_ARTIFACT_SHA256" > "$PACKAGING_VALIDATOR" &&
+  bash -n "$PACKAGING_VALIDATOR"
+```
+
+Retain the prepared file and its checksum in release evidence, then use it as
+`SEMANTIC_VALIDATOR` with a dedicated log. Verify the logged source commit and
+archive hash against the approved release identity. Require
+`PHASE2_MIGRATION_PACKAGING_STATIC_CONTRACT=PASS`,
+`PHASE2_MIGRATION_PACKAGING_REGRESSION_TESTS=25`,
+`PHASE2_MIGRATION_PACKAGING_SEMANTIC_VALIDATION=PASS` and
+`CANDIDATE_RUNTIME_VALIDATION_OK=YES` on the same immutable image and embedded
+source SHA as the other required validators. The prepared validator compares
+every tracked Telephony and Helpdesk overlay from the archive. For the
+generated Helpdesk template it allows the build's bundle names and whitespace
+changes and verifies that the linked JavaScript and CSS exist.
+
+Mount the same prepared validator read-only in the isolated candidate bench.
+Run it with `--site-clean SITE` after the approved clean installation and
+first migration, and `--site-upgrade SITE` after each approved upgrade pass.
+Use the exact approved isolated site name and keep the scheduler and normal
+workers held. Retain `PHASE2_MIGRATION_PACKAGING_SITE_SCHEMA=PASS` with the
+corresponding mode. These read-only checks confirm installed metadata,
+permissions, full indexes, effective controllers, reservation coverage,
+Workspace and report wiring, scheduler ownership and the Activity Type catalogue.
+
+Capture clean-install and both upgrade logs and before/after preservation
+evidence under the accepted G2/G2-A procedure. Verify configuration key
+presence and values, fixture and job disposition, held mail and reservations,
+and protected data. Prove that the prior eleven-item catalogue gains only
+Waiting Time with existing records preserved and that the second pass is
+idempotent. Site schema results accompany those migration results. Keep the
+other Phase 5 validators, Phase 2 human review and production gates in order.
+
 ### Validation-log contract
 
 By default the helper writes:
