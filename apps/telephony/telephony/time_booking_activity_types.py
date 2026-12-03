@@ -10,6 +10,7 @@ BOOKING_ACTIVITY_TYPES = (
     "Technical Planning & Documentation",
     "Technical Support & Communication",
     "Travel",
+    "Waiting Time",
     "Technical Training",
     "Other Technical Work",
 )

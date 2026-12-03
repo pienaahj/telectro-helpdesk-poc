@@ -1691,6 +1691,13 @@ Ad-hoc** is one of its choices. Other contexts receive the system-derived
 **Not applicable** value. **Emergency / Unplanned** is a separate
 classification that Technicians choose explicitly in every context.
 
+**Waiting Time** appears immediately after **Travel** in the Activity Type
+catalogue. Use it for unavoidable operational delays while a Technician's
+working capacity remains committed to the relevant activity. Explain the
+circumstances in **Description** and select the applicable **Work Location**.
+Keep travel delays under **Travel**. Emergency / Unplanned and billability
+follow their existing rules.
+
 ### B3.88A.12 future Ticket Intake Method
 
 Management wants the percentage of Tickets created through each intake

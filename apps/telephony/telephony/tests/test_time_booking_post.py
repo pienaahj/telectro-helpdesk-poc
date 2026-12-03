@@ -228,6 +228,29 @@ class TestBookingPost(unittest.TestCase):
         self.call(activity_type="Repair & Maintenance")
         self.assertEqual(self.db.writes[0].time_logs[0]["activity_type"], "Repair & Maintenance")
 
+    def test_waiting_time_uses_existing_context_description_and_emergency_rules(self):
+        activity = "Waiting Time"
+        self.refs[("Activity Type", activity)] = Reference("Activity Type", activity)
+        description = "Waiting for approved equipment isolation."
+        for context, references in (
+            ("Helpdesk", {}),
+            ("Project", {"ticket_name": None, "project_name": "P"}),
+            ("Internal", {"ticket_name": None}),
+            ("Customer Support", {"ticket_name": None, "customer_name": "C"}),
+        ):
+            for emergency in (0, 1):
+                with self.subTest(context=context, emergency=emergency):
+                    self.call(
+                        work_context=context, description=description, activity_type=activity,
+                        emergency=emergency, **references,
+                    )
+                    row = self.db.writes[-1].time_logs[0]
+                    self.assertEqual(row["activity_type"], activity)
+                    self.assertEqual(row["description"], description)
+                    self.assertEqual(row["custom_work_location"], "Remote")
+                    self.assertEqual(row["custom_emergency"], emergency)
+                    self.assertNotIn("is_billable", row)
+
     def test_creation_still_requires_read_permission_for_approved_activity(self):
         self.refs["Activity Type", "Repair & Maintenance"].visible = False
 

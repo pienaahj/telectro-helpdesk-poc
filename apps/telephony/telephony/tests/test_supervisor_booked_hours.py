@@ -171,6 +171,7 @@ class TestSupervisorBookedHours(unittest.TestCase):
             self.assertEqual(result["snapfix_reference"], ["SF-visible"])
             self.assertIn("Retired activity", result["activity_type"])
             self.assertIn("Fault Finding & Diagnosis", result["activity_type"])
+            self.assertIn("Waiting Time", result["activity_type"])
             self.assertEqual(result["service_area"], ["Other", "PABX"])
             all_tasks = selectors.get_options(REPORT_NAME, **DATES)
             self.assertEqual({item["value"] for item in all_tasks["task"]}, {"K-visible", "K-another"})
@@ -178,6 +179,17 @@ class TestSupervisorBookedHours(unittest.TestCase):
             self.assertEqual(empty["employee"], [{"value": OTHER.employee, "label": "No Booking Technician (EMP-2)"}])
             self.assertEqual(empty["project"], [])
             self.assertEqual(empty["ticket"], [])
+
+    def test_waiting_time_can_be_filtered_and_grouped_separately_from_travel(self):
+        self.add("wait")
+        self.add("travel")
+        self.db.execute("UPDATE `tabTimesheet Detail` SET activity_type = 'Waiting Time' "
+                        "WHERE parent = 'wait'")
+
+        waiting, = self.rows(detail=True, activity_type="Waiting Time")
+        self.assertEqual(waiting["activity_type"], "Waiting Time")
+        breakdown = self.rows(view="Activity Breakdown")
+        self.assertEqual({row["activity_type"] for row in breakdown}, {"Travel", "Waiting Time"})
 
     def test_work_origin_filter_distinguishes_system_legacy_and_unknown_values(self):
         self.add("system", origin="Not applicable")

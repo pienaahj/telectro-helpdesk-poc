@@ -49,6 +49,7 @@ class TestBookingActivityTypeDurability(unittest.TestCase):
                 "Technical Planning & Documentation",
                 "Technical Support & Communication",
                 "Travel",
+                "Waiting Time",
                 "Technical Training",
                 "Other Technical Work",
             ),
@@ -96,3 +97,15 @@ class TestBookingActivityTypeDurability(unittest.TestCase):
         self.frappe.db.set_value.assert_not_called()
         self.frappe.delete_doc.assert_not_called()
         self.frappe.rename_doc.assert_not_called()
+
+    def test_upgrade_inserts_only_waiting_time(self):
+        self.records.update({
+            name: {"activity_type": name, "disabled": name == "Travel", "billing_rate": 150}
+            for name in BOOKING_ACTIVITY_TYPES if name != "Waiting Time"
+        })
+        self.assertEqual(len(self.records), 11)
+        existing = deepcopy(self.records)
+
+        self.assertEqual(booking_activity_type_durability.after_migrate(), ["Waiting Time"])
+        self.assertEqual({name: self.records[name] for name in existing}, existing)
+        self.assertEqual(booking_activity_type_durability.after_migrate(), [])

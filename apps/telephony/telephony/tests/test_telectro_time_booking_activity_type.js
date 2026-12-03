@@ -205,13 +205,17 @@ test("Travel hides Work Location and omits even a previously selected location",
   assert.equal(Object.hasOwn(payload, "work_location"), false);
 });
 
-test("An approved non-Travel activity requires and includes Work Location", () => {
+test("Waiting Time retains Work Location and the explicit Emergency choice", () => {
   const form = loadBookingForm();
-  const activity = approvedActivities.find((value) => value !== "Travel");
+  const activity = "Waiting Time";
   const location = field(form.open(), "work_location");
   assert.equal(location.depends_on({ activity_type: activity }), true);
   assert.equal(location.mandatory_depends_on({ activity_type: activity }), true);
-  assert.equal(form.payload(activity).work_location, "Remote");
+  const payload = form.payload(activity);
+  assert.equal(payload.activity_type, activity);
+  assert.equal(payload.work_location, "Remote");
+  assert.equal(payload.emergency, 0);
+  assert.equal(payload.description, "Test work");
 });
 
 test("Historical classifications appear as guidance without becoming choices", async () => {
