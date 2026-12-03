@@ -5,7 +5,6 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
-from email.headerregistry import HeaderRegistry
 
 import frappe
 from frappe.email.receive import InboundMail
@@ -31,12 +30,13 @@ from telephony.email02_clarification import (
     render_clarification,
 )
 from telephony.email03_acknowledgement import capture_acknowledgement, is_acknowledgement_echo
+from telephony.email_authority import SenderAuthentication, attested_address, current_authority, matches_from
 from telephony.email_intake_receipts import delivery_for, existing_receipt, reserve_receipt
 from telephony.pending_email_replies import (
     PENDING_INTAKE, Thread, accumulate, actionability, can_join, find_thread, parser_findings,
     prior_payload, resolve_submission, stored_submission, unresolved_service_authority,
 )
-from telephony.managed_imap_capture import ManagedIMAPError, mark_processed
+from telephony.managed_imap_capture import ManagedIMAPError, TransportIdentity, mark_processed
 from telephony.managed_imap_intake import MAX_MANAGED_MAILS, receive_captured, selected_folder
 from telephony.managed_ticket_promotion import is_managed_ticket, promote_pending, record_promotion
 from telephony.ticket_intake_method import ticket_creation
@@ -64,6 +64,7 @@ class SyntheticIntake:
     acknowledgement_authority: tuple[str, str, str] | None = None
     # Process-local fixture only. A.12.9A/C has no live enrolment or reader configuration.
     open_imap_fixture: Callable[[], AbstractContextManager] | None = None
+    authenticate_imap_fixture: Callable[[TransportIdentity, str], SenderAuthentication | None] | None = None
 
 
 # Only isolated DEV acceptance may inject enrollment and authorization facts.
@@ -107,9 +108,8 @@ class TelectroEmailAccount(CustomEmailAccount):
 
         def process(saved):
             identity = saved.identity
-            mail = PendingIntakeMail(saved.mime, self, str(identity.uid), append_to=folder.append_to)
-            mail._exact_transport = True
-            mail._intake = replace(intake, receiving=(identity.account, identity.folder), uidvalidity=identity.uidvalidity)
+            facts = replace(intake, receiving=(identity.account, identity.folder), uidvalidity=identity.uidvalidity)
+            mail = PendingIntakeMail.from_capture(saved.mime, self, identity, folder.append_to, facts)
             mail.process()
             mark_processed(identity, mail.flags.get("managed_receipt_name"))
 
@@ -223,19 +223,24 @@ def _parse_current_submission(mail, *, partial=False):
 
 
 def _authenticated_sender(mail, facts):
+    if facts.authenticate_imap_fixture is not None:
+        address = mail._receiver_authenticated_address
+        return VerifiedSender(address, ()) if address else None
     sender = facts.sender
-    headers = mail.mail.get_all("From", [])
-    if not sender or not is_single_address(sender.address) or len(headers) != 1:
-        return None
-    # The fixture attests to authentication. Bind that evidence to this
-    # message's author without using native from_email (which can be Reply-To).
-    try:
-        author = HeaderRegistry()("From", headers[0])
-    except (ValueError, IndexError):
-        return None
-    if author.defects or len(author.addresses) != 1 or any(group.display_name for group in author.groups):
-        return None
-    return sender if author.addresses[0].addr_spec == sender.address else None
+    return sender if sender and matches_from(mail.mail, sender.address) else None
+
+
+def _authority_facts(facts, authority, campus):
+    if authority is None:
+        return facts
+    relationship = authority.relationship
+    address = authority.sender.address if authority.sender and authority.allows_disclosure(campus) else None
+    support = authority.allows_support(campus)
+    return replace(
+        facts, recipient=address,
+        acknowledgement_authority=(address, relationship.hd_customer, relationship.erp_customer) if address else None,
+        general_support_customer=relationship.erp_customer if support else None, ordinary_support_confirmed=support,
+    )
 
 
 def _safe_response_sender(mail, address):
@@ -316,6 +321,36 @@ _FINAL_STATE = {
 class PendingIntakeMail(TicketInboundMail):
     uses_inbound_receipts = True
     _exact_transport = False
+    _transport_identity = None
+    _receiver_authenticated_address = None
+
+    @classmethod
+    def from_capture(cls, mime, account, identity, append_to, facts):
+        mail = cls.__new__(cls)
+        mail._exact_transport = True
+        mail._transport_identity = identity
+        mail._intake = facts
+        mail.__init__(mime, account, str(identity.uid), append_to=append_to)
+        return mail
+
+    def _uses_current_authority(self):
+        return self._exact_transport and self._intake.authenticate_imap_fixture is not None
+
+    def set_from(self):
+        if not self._uses_current_authority():
+            return super().set_from()
+        self._receiver_authenticated_address = attested_address(
+            self, self._transport_identity, self._intake.authenticate_imap_fixture,
+        )
+        self.from_email = self._receiver_authenticated_address
+        self.from_real_name = ""
+
+    def _load_authority(self, facts, sender, address):
+        if not self._uses_current_authority():
+            return facts, sender, None
+        authority = current_authority(address)
+        facts = replace(facts, entitlements=authority.entitlements, locations=authority.locations, equipment=())
+        return facts, authority.sender, authority
 
     def process(self):
         can_retry = _clean_receive_transaction()
@@ -328,19 +363,27 @@ class PendingIntakeMail(TicketInboundMail):
         # The first attempt only reserved a receipt. Discard its transaction
         # and all parsed state; fetch and transport metadata belong to the owner.
         frappe.db.rollback()
-        attempt = type(self)(
-            self.raw_message, self.email_account, self.uid, self.seen_status, self.append_to,
-        )
-        attempt._intake = self._intake
-        attempt._exact_transport = self._exact_transport
+        if self._exact_transport:
+            attempt = type(self).from_capture(
+                self.raw_message, self.email_account, self._transport_identity, self.append_to, self._intake,
+            )
+        else:
+            attempt = type(self)(self.raw_message, self.email_account, self.uid, self.seen_status, self.append_to)
+            attempt._intake = self._intake
         communication = attempt._process_once()
         self.flags = attempt.flags
         return communication
 
     def _process_once(self):
         facts = self._intake
-        sender = _authenticated_sender(self, facts)
-        delivery = delivery_for(self, facts.receiving, sender, facts.uidvalidity)
+        current = self._uses_current_authority()
+        authenticated = _authenticated_sender(self, facts)
+        address = authenticated.address if current and authenticated else None
+        sender = None if current else authenticated
+        delivery = delivery_for(
+            self, facts.receiving, sender, facts.uidvalidity,
+            receiver_authenticated=current, authenticated_address=address,
+        )
         if receipt := existing_receipt(delivery):
             return self._replay(receipt)
 
@@ -369,8 +412,11 @@ class PendingIntakeMail(TicketInboundMail):
                 thread = Thread(rejected=True)
             else:
                 parsed = _parse_current_submission(self)
-                result = resolve_submission(parsed, facts, sender)
-                if result.outcome == Outcome.OUTSIDE_MANAGED_SCOPE:
+                outside = not parsed.recognized and not parsed.findings
+                if not current:
+                    result = resolve_submission(parsed, facts, sender)
+                    outside = result.outcome == Outcome.OUTSIDE_MANAGED_SCOPE
+                if outside:
                     if not managed_target:
                         if not self._exact_transport:
                             return super().process()
@@ -393,11 +439,14 @@ class PendingIntakeMail(TicketInboundMail):
             reason = "missing_or_malformed_message_id" if transport_only else "untrusted_thread_anchor"
             return self._hold(receipt, reason, transport_only=transport_only)
         if thread.pending:
-            return self._process_reply(receipt, thread, facts, sender)
+            return self._process_reply(receipt, thread, facts, sender, address)
 
+        facts, sender, authority = self._load_authority(facts, sender, address)
+        if authority is not None:
+            result = resolve_submission(parsed, facts, sender)
         pending = self._new_pending()
         communication = self._save_native(pending, None)
-        payload = self._finalize(receipt, pending, communication, parsed, result, sender)
+        payload = self._finalize(receipt, pending, communication, parsed, result, sender, facts=facts, authority=authority)
         self._finish_receipt(receipt, pending, communication, "Submission", payload["revision"])
         return communication
 
@@ -413,6 +462,9 @@ class PendingIntakeMail(TicketInboundMail):
         data = super().as_dict()
         if getattr(self, "_transport_only", False):
             data["message_id"] = None
+        if self._uses_current_authority():
+            # Reply-To and copied addresses remain in the private original MIME.
+            data.update(recipients=self.email_account.email_id, cc=None, bcc=None)
         return data
 
     def _save_native(self, reference, parent, *, transport_only=False):
@@ -469,14 +521,21 @@ class PendingIntakeMail(TicketInboundMail):
         self._finish_receipt(receipt, pending, communication, "Private Evidence")
         return communication
 
-    def _process_reply(self, receipt, thread, facts, sender):
+    def _process_reply(self, receipt, thread, facts, sender, address=None):
         pending = frappe.get_doc(PENDING_INTAKE, thread.pending, for_update=True)
         previous = prior_payload(pending)
+        facts, sender, authority = self._load_authority(facts, sender, address)
         if not can_join(pending, previous, facts, sender) or is_automated(self, include_echo=False):
             return self._hold(receipt, "thread_authority_unresolved")
+        original_scope = None
+        if authority is not None:
+            original = self._current_thread_authority(previous, authority)
+            if original is None:
+                return self._hold(receipt, "thread_authority_unresolved")
+            original_scope = original.sender.authorized_campus
 
         if pending.promoted_ticket:
-            return self._reply_to_promoted(receipt, pending, thread, previous, facts, sender)
+            return self._reply_to_promoted(receipt, pending, thread, previous, facts, sender, authority, original_scope)
 
         revisions = {}
         revision = previous.get("revision", 1) + 1
@@ -493,33 +552,60 @@ class PendingIntakeMail(TicketInboundMail):
             if result.outcome != Outcome.COMPLETE:
                 return self._hold(receipt, "legacy_fresh_complete_submission_required")
         if result.outcome in {Outcome.PRIVATE_IDENTITY_TRIAGE, Outcome.OUTSIDE_MANAGED_SCOPE} or any(
-            finding.field == "customer" for finding in result.findings
-        ):
+            finding.field == "customer" or (authority and finding.field == "location" and finding.private_triage)
+            for finding in result.findings
+        ) or (original_scope and (not result.location or result.location.campus != original_scope)):
             return self._hold(receipt, "thread_identity_conflict")
 
         parent = frappe.get_doc("Communication", thread.parent, for_update=True)
         if (parent.reference_doctype, parent.reference_name) != (PENDING_INTAKE, pending.name):
             return self._hold(receipt, "untrusted_thread_anchor")
         communication = self._save_native(pending, parent)
-        self._finalize(receipt, pending, communication, parsed, result, sender, previous, revision, revisions)
+        self._finalize(
+            receipt, pending, communication, parsed, result, sender, previous, revision, revisions,
+            facts=facts, authority=authority,
+        )
         self._finish_receipt(receipt, pending, communication, "Authorized Reply", revision)
         return communication
 
-    def _reply_to_promoted(self, receipt, pending, thread, previous, facts, sender):
+    @staticmethod
+    def _current_thread_authority(previous, authority):
+        stored = previous["established_authority"]
+        if stored.get("source") != "receiver" or not authority.relationship:
+            return None
+        campus = stored.get("campus")
+        address = stored.get("sender")
+        original = authority if address == authority.sender.address else current_authority(address)
+        if (
+            original.relationship == authority.relationship
+            and original.sender.authorized_campus in (None, campus)
+            and authority.sender.authorized_campus in (None, campus)
+            and (not campus or campus in {row.campus for row in authority.locations})
+        ):
+            return original
+        return None
+
+    def _reply_to_promoted(self, receipt, pending, thread, previous, facts, sender, authority=None, original_scope=None):
         ticket = frappe.get_doc("HD Ticket", pending.promoted_ticket, for_update=True)
         if not _matches_ticket_identity(ticket.name, pending.promoted_ticket):
             return self._hold(receipt, "promoted_ticket_authority_unresolved")
-        authority = previous["established_authority"]
+        established = previous["established_authority"]
         if (ticket.customer, ticket.custom_customer, ticket.custom_fulfilment_party) != (
-            authority["hd_customer"], authority["erp_customer"], "Telectro",
+            established["hd_customer"], established["erp_customer"], "Telectro",
         ) or previous.get("version") != 2 or "supplied_values" not in previous:
             return self._hold(receipt, "promoted_ticket_authority_unresolved")
         parsed = stored_submission(previous)
         result = resolve_submission(parsed, facts, sender)
+        campus = ticket.get("custom_site_group") or None
+        facts = _authority_facts(facts, authority, campus)
         if (
             unresolved_service_authority(parsed, result, previous)
             or not actionability(parsed, result, facts)
             or not _current_route_authorized(ticket, facts)
+            or (authority and (
+                original_scope not in (None, campus) or sender.authorized_campus not in (None, campus)
+                or (campus and campus not in {row.campus for row in authority.locations})
+            ))
         ):
             return self._hold(receipt, "promoted_ticket_authority_unresolved")
         parent = frappe.get_doc("Communication", thread.parent, for_update=True)
@@ -538,13 +624,16 @@ class PendingIntakeMail(TicketInboundMail):
 
     def _finalize(
         self, receipt, pending, communication, parsed, result, sender, previous=None, revision=1, revisions=None,
+        *, facts, authority=None,
     ):
+        campus = result.location.campus if result.location else None
+        facts = _authority_facts(facts, authority, campus)
         suggestions = [
             {"field": item.field, "code": item.code, "value": item.suggestion}
             for item in result.findings if item.suggestion
         ]
         service_restricted = unresolved_service_authority(parsed, result, previous)
-        ready = None if service_restricted else actionability(parsed, result, self._intake)
+        ready = None if service_restricted else actionability(parsed, result, facts)
         if not previous and is_automated(self):
             ready = None
         mode = body = None
@@ -555,22 +644,24 @@ class PendingIntakeMail(TicketInboundMail):
             state = "Private Review"
         elif not service_restricted and result.outcome in {Outcome.INCOMPLETE, Outcome.INVALID}:
             mode, body = _clarification(
-                self, self._intake, sender, result, {item["field"]: item["value"] for item in suggestions},
+                self, facts, sender, result, {item["field"]: item["value"] for item in suggestions},
                 authorized_reply=bool(previous),
             )
             if body:
                 state = "Awaiting Clarification"
 
         relationship = result.relationship
-        authority = dict(previous.get("established_authority", {})) if previous else {
+        established = dict(previous.get("established_authority", {})) if previous else {
             "sender": sender.address if sender else None,
             "contact": relationship.contact if relationship else None,
             "hd_customer": relationship.hd_customer if relationship else None,
             "erp_customer": relationship.erp_customer if relationship else None,
             "clarification_recipient": None,
         }
-        if body and not authority.get("clarification_recipient"):
-            authority["clarification_recipient"] = self._intake.recipient
+        if authority is not None:
+            established.update(source="receiver", campus=campus)
+        if body and not established.get("clarification_recipient"):
+            established["clarification_recipient"] = facts.recipient
         blocked = {item.field for item in result.findings}
         accepted = {field: value for field, value in result.accepted_values.items() if field not in blocked}
         last_accepted = {}
@@ -592,15 +683,15 @@ class PendingIntakeMail(TicketInboundMail):
                 for item in result.findings
             ],
             "suggestions": suggestions,
-            "established_authority": authority,
+            "established_authority": established,
             "entitlement": asdict(result.entitlement) if result.entitlement else {"decision": "not_evaluated"},
             "general_support_customer": (
-                self._intake.general_support_customer if ready == "investigation" and not result.entitlement else None
+                facts.general_support_customer if ready == "investigation" and not result.entitlement else None
             ),
             "clarification_mode": mode if body else None,
         }
         if ready and not pending.promoted_ticket:
-            ticket = promote_pending(pending, parsed, self._intake, sender, previous, self.subject)
+            ticket = promote_pending(pending, parsed, facts, sender, previous, self.subject)
         else:
             ticket = None
         if not pending.original_communication:
@@ -612,12 +703,12 @@ class PendingIntakeMail(TicketInboundMail):
         else:
             pending.save(ignore_permissions=True)
         if previous:
-            finish_clarification(pending.name, actionable=bool(ready), recipient=self._intake.recipient, body=body)
+            finish_clarification(pending.name, actionable=bool(ready), recipient=facts.recipient, body=body)
         elif body:
-            capture_clarification(pending.name, self._intake.recipient, body)
+            capture_clarification(pending.name, facts.recipient, body)
         if (
             ticket and sender and relationship
-            and self._intake.acknowledgement_authority == (
+            and facts.acknowledgement_authority == (
                 sender.address, relationship.hd_customer, relationship.erp_customer,
             )
             and _safe_response_sender(self, sender.address)

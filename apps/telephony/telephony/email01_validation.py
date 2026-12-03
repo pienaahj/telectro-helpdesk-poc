@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 from enum import StrEnum
+from functools import partial
 
 import frappe
 
@@ -59,6 +60,8 @@ class VerifiedSender:
     address: str
     relationships: tuple[CustomerRelationship, ...]
     authorized_contact: str | None = None
+    authorized_campus: str | None = None
+    current_policy: bool = False
 
 
 @dataclass(frozen=True)
@@ -132,9 +135,20 @@ def _is_usable_phone(value: str) -> bool:
     return bool(match and 7 <= sum(character.isdigit() for character in match[1]) <= 15)
 
 
-def _read_contact_relationships(contact: str) -> list[CustomerRelationship]:
-    details = frappe.db.get_value("Contact", contact, ["full_name", "phone", "mobile_no"], as_dict=True)
-    links = frappe.get_all(
+def _read_contact_relationships(contact: str, *, for_update=False) -> list[CustomerRelationship]:
+    get_value = partial(frappe.db.get_value, for_update=True) if for_update else frappe.db.get_value
+
+    def get_rows(doctype, filters, *, fields=None, pluck=None):
+        if for_update:
+            return frappe.db.get_values(
+                doctype, filters, fields or pluck, as_dict=bool(fields), pluck=bool(pluck), for_update=True,
+            )
+        if fields:
+            return frappe.get_all(doctype, filters=filters, fields=fields)
+        return frappe.get_all(doctype, filters=filters, pluck=pluck)
+
+    details = get_value("Contact", contact, ["full_name", "phone", "mobile_no"], as_dict=True)
+    links = get_rows(
         "Dynamic Link",
         filters={
             "parenttype": "Contact",
@@ -148,24 +162,25 @@ def _read_contact_relationships(contact: str) -> list[CustomerRelationship]:
         return [CustomerRelationship(contact, None, None)]
 
     numbers = [details.phone, details.mobile_no]
-    numbers.extend(frappe.get_all(
+    numbers.extend(get_rows(
         "Contact Phone", filters={"parenttype": "Contact", "parent": contact}, pluck="phone",
     ))
     phone = next((number for number in numbers if number and _is_usable_phone(number.strip())), "")
     relationships = {}
+    bridge = partial(_hd_customers_for, for_update=True) if for_update else _hd_customers_for
     for link in links:
         if link.link_doctype == "HD Customer":
             hd_customer = link.link_name
-            erp_customer = frappe.db.get_value("HD Customer", hd_customer, "custom_erp_customer")
+            erp_customer = get_value("HD Customer", hd_customer, "custom_erp_customer")
         else:
             hd_customer = None
             erp_customer = link.link_name
-        candidates = _hd_customers_for(erp_customer) if erp_customer else []
+        candidates = bridge(erp_customer) if erp_customer else []
         if len(candidates) != 1 or (hd_customer and hd_customer != candidates[0]):
             relationships[(hd_customer, None)] = CustomerRelationship(contact, hd_customer, None)
             continue
         hd_customer = candidates[0]
-        erp_label = frappe.db.get_value("Customer", erp_customer, "customer_name")
+        erp_label = get_value("Customer", erp_customer, "customer_name")
         if not erp_label:
             relationships[(hd_customer, None)] = CustomerRelationship(contact, hd_customer, None)
             continue
@@ -175,7 +190,9 @@ def _read_contact_relationships(contact: str) -> list[CustomerRelationship]:
     return list(relationships.values())
 
 
-def read_verified_sender(address: str, *, authorized_contact: str | None = None) -> VerifiedSender:
+def read_verified_sender(
+    address: str, *, authorized_contact: str | None = None, for_update=False,
+) -> VerifiedSender:
     """Read exact Contact relationships for an already verified sender.
 
     An explicitly authorized Contact may be supplied for a shared or delegated
@@ -184,11 +201,16 @@ def read_verified_sender(address: str, *, authorized_contact: str | None = None)
     address = address.strip()
     if not address:
         return VerifiedSender("", ())
-    contacts = set(_get_contact_names_for_user(address))
-    if authorized_contact:
-        contacts.add(authorized_contact)
+    if for_update and authorized_contact:
+        contacts = {authorized_contact}
+    else:
+        directory = partial(_get_contact_names_for_user, for_update=True) if for_update else _get_contact_names_for_user
+        contacts = set(directory(address))
+        if authorized_contact:
+            contacts.add(authorized_contact)
+    read_relationships = partial(_read_contact_relationships, for_update=True) if for_update else _read_contact_relationships
     return VerifiedSender(address, tuple(
-        relationship for contact in sorted(contacts) for relationship in _read_contact_relationships(contact)
+        relationship for contact in sorted(contacts) for relationship in read_relationships(contact)
     ), authorized_contact)
 
 
@@ -458,9 +480,15 @@ def validate_email01(
     if "location" not in blocked:
         location, issue = _resolve_location(values.get("location", ""), locations, customer.erp_customer)
         if issue:
+            if sender.current_policy:
+                issue = Finding(issue.field, issue.code, issue.status, private_triage=True)
             findings.append(issue)
         elif location:
             accepted["location"] = location.label
+    if sender.authorized_campus and (not location or location.campus != sender.authorized_campus):
+        return ValidationResult(Outcome.PRIVATE_IDENTITY_TRIAGE, (
+            Finding("location", "sender_campus_outside_authority", FindingStatus.INVALID, private_triage=True),
+        ))
 
     equipment_name = None
     if "equipment" not in blocked:

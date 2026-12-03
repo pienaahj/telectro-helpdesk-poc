@@ -24,6 +24,7 @@ from pymysql.err import IntegrityError
 from werkzeug.exceptions import Forbidden
 from werkzeug.http import parse_options_header
 
+from telephony.email_authority import RULE, SenderAuthentication, current_authority
 from telephony.email01_validation import ServiceEntitlement, VerifiedSender
 from telephony.email02_clarification import INTENT_DOCTYPE
 from telephony.email03_acknowledgement import INTENT_DOCTYPE as ACK_INTENT
@@ -32,6 +33,7 @@ from telephony.email_intake_receipts import RECEIPT, reserve_receipt
 from telephony import customer_ticket_api_guard, structured_email_intake
 from telephony import managed_imap_capture as imap_capture
 from telephony.jobs import pull_pilot_inboxes
+from telephony.managed_ticket_classification import eligible_destination
 from telephony.managed_ticket_evidence import download_submission_attachment
 from telephony.realtime_ticket_authorization import require_ticket_realtime_access
 from telephony.telectro_claim import telectro_claim_ticket, telectro_handoff_ticket
@@ -172,6 +174,333 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         self.assertEqual(server.fetched, [10, 11])
         self.assertFalse(server.seen)
         self.assertFalse(frappe.db.exists("ToDo", {"reference_type": "HD Ticket", "reference_name": ticket}))
+
+    def _start_email_authority(self):
+        folder = f"Synthetic Authority {self.key}"
+        self.authority_server = ScriptedIMAP(folder)
+        self.authority_evidence = {}
+
+        def attest(identity, fingerprint):
+            return self.authority_evidence.get((identity, fingerprint))
+
+        transport_token = configure_fixture(self.account, folder, self.authority_server)
+        self.addCleanup(_synthetic_intake.reset, transport_token)
+        authority_token = _synthetic_intake.set(replace(_synthetic_intake.get(), authenticate_imap_fixture=attest))
+        self.addCleanup(_synthetic_intake.reset, authority_token)
+
+        def cleanup_captures():
+            clear_captures(self.account.name, folder)
+            self.commit()
+            self.assertFalse(frappe.db.sql(
+                "SELECT 1 FROM telectro_inbound_mime_capture WHERE account = %s AND folder = %s",
+                (self.account.name, folder),
+            ))
+
+        self.addCleanup(cleanup_captures)
+        self.commit()
+        self.fixture_committed = True
+
+    def _authority_rule(self, purpose, *, decision="Allow", address=None, area=None, campus=None):
+        row = frappe.get_doc({
+            "doctype": RULE, "purpose": purpose, "customer": self.relationship.erp_customer,
+            "campus": campus, "decision": decision, "service_area": area, "address": address,
+            "contact": self.relationship.contact if address else None,
+        }).insert()
+        self.fixture_documents.insert(0, (RULE, row.name))
+        self.commit()
+        return row
+
+    def _authority_campus(self, suffix):
+        campus = frappe.get_doc({
+            "doctype": "Location", "location_name": f"Authority {self.key} {suffix}",
+            "is_group": 1, "parent_location": "Pilot Sites",
+            "custom_customer": self.relationship.erp_customer,
+        }).insert()
+        self.fixture_documents.insert(0, (campus.doctype, campus.name))
+        self.commit()
+        return campus
+
+    def _authorized_message(self, *, authenticated=True, identity_matches=True, author=None, submitted=None, **options):
+        author = author or self.sender
+        if submitted is None:
+            submitted = body(customer=self.relationship.customer_labels[0])
+        message_id, raw = self._mime(body=submitted, author=author, **options)
+        uid = self.counter
+        folder = self.authority_server.folder
+        identity = imap_capture.TransportIdentity(self.account.name, folder, self.authority_server.epoch, uid)
+        if authenticated:
+            evidence_identity = identity if identity_matches else replace(identity, uidvalidity=identity.uidvalidity + 1)
+            fingerprint = sha256(raw).hexdigest()
+            attested = author if authenticated is True else authenticated
+            self.authority_evidence[(identity, fingerprint)] = SenderAuthentication(evidence_identity, fingerprint, attested)
+        self.authority_server.messages[uid] = raw
+        with delivery_containment(), patch.object(frappe.db, "commit", side_effect=self.commit):
+            self.account.receive()
+        receipt = frappe.get_doc(RECEIPT, imap_capture.load(identity.key).receipt)
+        return message_id, frappe.get_doc(PENDING_INTAKE, receipt.pending_intake), receipt
+
+    def test_email_authority_authenticated_direct_and_explicit_disclosure(self):
+        self._start_email_authority()
+        self._authority_rule("Service", area="CCTV")
+        self._authority_rule("Disclosure", address=self.sender)
+        _, pending, receipt = self._authorized_message(headers={
+            "Reply-To": "unverified@example.invalid", "Cc": "unverified@example.invalid",
+            "X-Original-From": "forged@example.invalid",
+        })
+        ticket = frappe.get_doc("HD Ticket", pending.promoted_ticket)
+        self.assertEqual((ticket.contact, ticket.custom_customer, ticket.custom_service_area, ticket.agent_group),
+                         (self.relationship.contact, self.relationship.erp_customer, "CCTV", "CCTV"))
+        self.assertEqual(self._acknowledgement(pending.name).recipient, self.sender)
+        communication = frappe.get_doc("Communication", receipt.communication)
+        self.assertEqual(communication.sender, self.sender)
+        self.assertFalse(communication.cc)
+        self.assertFalse(frappe.db.exists("TELECTRO Service Coverage", {"customer": self.relationship.erp_customer}))
+
+    def test_email_authority_forged_headers_and_mismatched_attestation_are_private(self):
+        self._start_email_authority()
+        self._authority_rule("Service", area="CCTV")
+        self._authority_rule("Disclosure", address=self.sender)
+        for options in (
+            {"authenticated": False, "headers": {
+                "Authentication-Results": "forged.example; dmarc=pass header.from=intake.example.invalid",
+                "Reply-To": self.sender, "Cc": self.sender,
+            }},
+            {"identity_matches": False},
+            {"authenticated": "other@example.invalid"},
+        ):
+            with self.subTest(options=options):
+                _, pending, _ = self._authorized_message(**options)
+                self.assertEqual(pending.processing_state, "Private Review")
+                self.assertFalse(pending.promoted_ticket)
+                self.assertFalse(frappe.db.exists(INTENT_DOCTYPE, {"pending_intake": pending.name}))
+                self.assertFalse(frappe.db.exists(ACK_INTENT, {"pending_intake": pending.name}))
+
+    def test_email_authority_shared_address_and_delegate_require_current_representation(self):
+        self._start_email_authority()
+        shared = f"{self.key}-shared@intake.example.invalid"
+        delegate = f"{self.key}-delegate@intake.example.invalid"
+        contact = frappe.get_doc("Contact", self.relationship.contact)
+        contact.append("email_ids", {"email_id": shared})
+        contact.save()
+        self._authority_rule("Shared Sender", address=shared)
+        self._authority_rule("Service", area="CCTV")
+        _, denied, _ = self._authorized_message(author=delegate)
+        self.assertFalse(denied.promoted_ticket)
+        self._authority_rule("Delegate", address=delegate)
+        self._authority_rule("Disclosure", address=delegate)
+        _, represented, _ = self._authorized_message(author=shared)
+        self.assertTrue(represented.promoted_ticket)
+        self.assertFalse(frappe.db.exists(ACK_INTENT, {"pending_intake": represented.name}))
+        _, delegated, _ = self._authorized_message(author=delegate, headers={"Reply-To": shared})
+        self.assertTrue(delegated.promoted_ticket)
+        self.assertEqual(self._acknowledgement(delegated.name).recipient, delegate)
+        self.assertEqual(frappe.db.get_value("HD Ticket", delegated.promoted_ticket, "contact"), self.relationship.contact)
+
+    def test_email_authority_wrong_customer_ambiguous_contacts_and_wrong_campus_hold(self):
+        self._start_email_authority()
+        self._authority_rule("Service", area="CCTV")
+        first = self._authority_campus("First")
+        second = self._authority_campus("Second")
+        delegate = f"{self.key}-campus@intake.example.invalid"
+        self._authority_rule("Delegate", address=delegate, campus=first.name)
+        self._authority_rule("Disclosure", address=delegate, campus=first.name)
+        cases = (
+            {"submitted": body(customer="An unrelated organisation")},
+            {"author": delegate, "submitted": body(customer=self.relationship.customer_labels[0],
+                                                   location=second.location_name)},
+        )
+        for options in cases:
+            _, pending, _ = self._authorized_message(**options)
+            self.assertEqual(pending.processing_state, "Private Review")
+            self.assertFalse(frappe.db.exists(INTENT_DOCTYPE, {"pending_intake": pending.name}))
+        _, allowed, _ = self._authorized_message(author=delegate, submitted=body(
+            customer=self.relationship.customer_labels[0], location=first.location_name,
+        ))
+        self.assertEqual(frappe.db.get_value("HD Ticket", allowed.promoted_ticket, "custom_site_group"), first.name)
+        duplicate = frappe.get_doc({
+            "doctype": "Contact", "first_name": f"Ambiguous {self.key}",
+            "links": [{"link_doctype": "Customer", "link_name": self.relationship.erp_customer}],
+            "email_ids": [{"email_id": self.sender, "is_primary": 1}],
+        }).insert()
+        self.fixture_documents.insert(0, (duplicate.doctype, duplicate.name))
+        self.commit()
+        _, ambiguous, _ = self._authorized_message()
+        self.assertEqual(ambiguous.processing_state, "Private Review")
+        self.assertFalse(ambiguous.promoted_ticket)
+        self.assertIn("customer_relationship_ambiguous", ambiguous.validation_payload)
+
+    def test_email_authority_service_denial_conflict_and_campus_precedence(self):
+        self._start_email_authority()
+        _, absent, _ = self._authorized_message()
+        self.assertEqual(absent.processing_state, "Private Review")
+        self.assertIn("service_entitlement_unresolved", absent.validation_payload)
+        self._authority_rule("Service", area="CCTV", decision="Deny")
+        _, denied, _ = self._authorized_message()
+        self.assertIn("service_entitlement_denied", denied.validation_payload)
+        self._authority_rule("Service", area="CCTV")
+        _, conflict, _ = self._authorized_message()
+        self.assertIn("service_entitlement_conflicting", conflict.validation_payload)
+        campus = self._authority_campus("Exception")
+        self._authority_rule("Service", area="CCTV", campus=campus.name)
+        _, allowed, _ = self._authorized_message(submitted=body(
+            customer=self.relationship.customer_labels[0], location=campus.location_name,
+        ))
+        self.assertTrue(allowed.promoted_ticket)
+
+    def test_email_authority_general_support_and_specialized_data_request(self):
+        self._start_email_authority()
+        unknown = body(customer=self.relationship.customer_labels[0], service_area="6 - Not sure")
+        _, no_support, _ = self._authorized_message(submitted=unknown)
+        self.assertFalse(no_support.promoted_ticket)
+        self._authority_rule("General Support")
+        _, ready, _ = self._authorized_message(submitted=unknown)
+        ticket = frappe.get_doc("HD Ticket", ready.promoted_ticket)
+        self.assertEqual((ticket.agent_group, ticket.custom_service_area or "", ticket.custom_contextual_assignment_hold),
+                         ("Helpdesk Team", "", 1))
+        self.assertFalse(frappe.db.exists("ToDo", {"reference_type": "HD Ticket", "reference_name": ticket.name}))
+        _, denied, _ = self._authorized_message()
+        self.assertFalse(denied.promoted_ticket)
+        _, protected, _ = self._authorized_message(submitted=body(
+            customer=self.relationship.customer_labels[0], service_area="5", request_type="Service Request",
+        ))
+        self.assertEqual(protected.processing_state, "Specialized Workflow")
+        self.assertFalse(protected.promoted_ticket)
+        self.assertFalse(frappe.db.exists(INTENT_DOCTYPE, {"pending_intake": protected.name}))
+
+        # Once a technician investigates the uncertainty, classification
+        # still needs the area's actual entitlement and an owned Campus.
+        with patch("telephony.managed_ticket_classification.technician_eligible", return_value=True):
+            self.assertIsNone(eligible_destination(ticket, "CCTV", "fictional@example.invalid"))
+            self._authority_rule("Service", area="CCTV")
+            campus = self._authority_campus("Classification")
+            ticket.custom_site_group = "Pilot Sites"
+            self.assertIsNone(eligible_destination(ticket, "CCTV", "fictional@example.invalid"))
+            ticket.custom_site_group = campus.name
+            self.assertEqual(eligible_destination(ticket, "CCTV", "fictional@example.invalid"), "CCTV")
+
+    def test_email_authority_representation_revoked_between_submission_and_promotion(self):
+        self._start_email_authority()
+        delegate = f"{self.key}-revoked@intake.example.invalid"
+        grant = self._authority_rule("Delegate", address=delegate)
+        self._authority_rule("Disclosure", address=delegate)
+        self._authority_rule("Service", area="CCTV")
+        mid, pending, receipt = self._authorized_message(author=delegate, submitted=body(
+            customer=self.relationship.customer_labels[0], business_impact="",
+        ))
+        self.assertEqual(pending.processing_state, "Awaiting Clarification")
+        old_payload = pending.validation_payload
+        grant.decision = "Deny"
+        grant.save()
+        self.commit()
+        _, rejected, _ = self._authorized_message(author=delegate, reply_to=mid, submitted="Business Impact: Floor closed.")
+        self.assertNotEqual(rejected.name, pending.name)
+        self.assertEqual(rejected.processing_state, "Private Review")
+        self.assertEqual(pending.reload().validation_payload, old_payload)
+        self.assertFalse(pending.promoted_ticket)
+        self.assertFalse(frappe.db.exists(ACK_INTENT, {"pending_intake": pending.name}))
+
+        # Re-delivery of the already committed original keeps its receipt.
+        original_uid = 1
+        raw = self.authority_server.messages[original_uid]
+        replay_uid = self.counter + 1
+        identity = imap_capture.TransportIdentity(self.account.name, self.authority_server.folder, 42, replay_uid)
+        fingerprint = sha256(raw).hexdigest()
+        self.authority_evidence[(identity, fingerprint)] = SenderAuthentication(identity, fingerprint, delegate)
+        self.authority_server.messages[replay_uid] = raw
+        with delivery_containment(), patch.object(frappe.db, "commit", side_effect=self.commit):
+            self.account.receive()
+        self.assertEqual(imap_capture.load(identity.key).receipt, receipt.name)
+        self.assertEqual(pending.reload().validation_payload, old_payload)
+
+    def test_email_authority_reply_rechecks_entitlement_and_disclosure(self):
+        self._start_email_authority()
+        service = self._authority_rule("Service", area="CCTV")
+        disclosure = self._authority_rule("Disclosure", address=self.sender)
+        mid, initial, _ = self._authorized_message(submitted=body(
+            customer=self.relationship.customer_labels[0], business_impact="",
+        ))
+        self.assertEqual(initial.processing_state, "Awaiting Clarification")
+        service.decision = "Deny"
+        service.save()
+        disclosure.decision = "Deny"
+        disclosure.save()
+        self.commit()
+        _, held, _ = self._authorized_message(reply_to=mid, submitted="Business Impact: Floor closed.")
+        self.assertEqual(held.name, initial.name)
+        self.assertEqual(held.processing_state, "Private Review")
+        self.assertFalse(held.promoted_ticket)
+        self.assertFalse(frappe.db.exists(ACK_INTENT, {"pending_intake": held.name}))
+
+        service.decision = "Allow"
+        service.save()
+        self.commit()
+        _, allowed, _ = self._authorized_message(headers={"Reply-To": "unverified@example.invalid"})
+        self.assertTrue(allowed.promoted_ticket)
+        self.assertFalse(frappe.db.exists(ACK_INTENT, {"pending_intake": allowed.name}))
+
+    def test_email_authority_current_locked_read_sees_revocation_through_stale_snapshot(self):
+        self._start_email_authority()
+        delegate = f"{self.key}-snapshot@intake.example.invalid"
+        grant = self._authority_rule("Delegate", address=delegate)
+        site = frappe.local.site
+        self.assertEqual(frappe.db.get_value(RULE, grant.name, "decision"), "Allow")
+
+        def revoke():
+            frappe.init(site=site, sites_path=".")
+            frappe.connect()
+            try:
+                current = frappe.get_doc(RULE, grant.name)
+                current.decision = "Deny"
+                current.save()
+                frappe.db.commit()
+            finally:
+                frappe.destroy()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(revoke).result(timeout=15)
+        self.assertEqual(frappe.db.get_value(RULE, grant.name, "decision"), "Allow")
+        self.assertFalse(current_authority(delegate).relationship)
+        frappe.db.rollback()
+
+    def test_email_authority_authorized_partial_promotes_and_reply_uses_current_grant(self):
+        self._start_email_authority()
+        delegate = f"{self.key}-reply@intake.example.invalid"
+        grant = self._authority_rule("Delegate", address=delegate)
+        self._authority_rule("Disclosure", address=delegate)
+        self._authority_rule("Service", area="CCTV")
+        mid, pending, _ = self._authorized_message(author=delegate, submitted=body(
+            customer=self.relationship.customer_labels[0], business_impact="",
+        ))
+        reply_id, promoted, receipt = self._authorized_message(
+            author=delegate, reply_to=mid, submitted="Business Impact: Warehouse floor closed.",
+        )
+        self.assertEqual(promoted.name, pending.name)
+        self.assertEqual(receipt.disposition, "Authorized Reply")
+        self.assertEqual(promoted.processing_state, "Promoted")
+        self.assertEqual(self._acknowledgement(promoted.name).recipient, delegate)
+        _, _, follow = self._authorized_message(author=delegate, reply_to=reply_id, submitted="Restore camera service.")
+        self.assertEqual(follow.disposition, "Authorized Ticket Reply")
+        self.assertEqual(frappe.db.get_value("Communication", follow.communication, "reference_name"),
+                         str(promoted.promoted_ticket))
+        grant.decision = "Deny"
+        grant.save()
+        self.commit()
+        _, isolated, denied = self._authorized_message(author=delegate, reply_to=reply_id, submitted="Follow up.")
+        self.assertNotEqual(isolated.name, promoted.name)
+        self.assertEqual(denied.disposition, "Private Evidence")
+
+    def test_email_authority_private_permissions(self):
+        self._start_email_authority()
+        rule = self._authority_rule("Service", area="CCTV")
+        # These roles receive no permission entry on the authority DocType.
+        roles = {row.role for row in frappe.get_meta(RULE).permissions}
+        self.assertEqual(roles, {"System Manager"})
+        frappe.set_user("Guest")
+        try:
+            self.assertFalse(frappe.has_permission(RULE, doc=rule, ptype="read"))
+            self.assertFalse(frappe.has_permission(RULE, doc=rule, ptype="write"))
+        finally:
+            frappe.set_user("Administrator")
 
     def test_initial_acknowledgement_exact_frozen_payload_and_replay(self):
         _, raw = self._message(headers={"Reply-To": "unverified@example.invalid", "Cc": "cc@example.invalid"})
@@ -431,7 +760,13 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             "communication": ["in", [row.name for row in communications]],
         }, fields=["name", "pending_intake", "communication"]) if communications else []
         pendings = {row.pending_intake for row in receipts}
-        tickets = frappe.get_all("HD Ticket", filters={"raised_by": self.sender}, pluck="name")
+        tickets = {
+            str(name) for name in frappe.get_all("HD Ticket", filters={"raised_by": self.sender}, pluck="name")
+        }
+        tickets.update(
+            str(ticket) for name in pendings
+            if (ticket := frappe.db.get_value(PENDING_INTAKE, name, "promoted_ticket"))
+        )
         for name in pendings:
             for intent in frappe.get_all(ACK_INTENT, filters={"pending_intake": name}, pluck="name"):
                 frappe.delete_doc(ACK_INTENT, intent, ignore_permissions=True)
@@ -466,7 +801,13 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
                 worker = frappe.db.get_value("Employee", name, "user_id")
                 for permission in frappe.get_all("User Permission", filters={"user": worker}, pluck="name"):
                     frappe.delete_doc("User Permission", permission, ignore_permissions=True)
-            frappe.delete_doc(doctype, name, ignore_permissions=True)
+            if doctype == "Location":
+                # ERPNext updates the ancestor map on delete. Include its
+                # writes in the fixture cleanup transaction.
+                with patch.object(frappe.db, "commit"):
+                    frappe.delete_doc(doctype, name, ignore_permissions=True)
+            else:
+                frappe.delete_doc(doctype, name, ignore_permissions=True)
         self.commit()
         self.fixture_committed = False
         for name in pendings:

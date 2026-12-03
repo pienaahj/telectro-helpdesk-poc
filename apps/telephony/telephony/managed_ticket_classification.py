@@ -3,10 +3,11 @@
 import frappe
 
 from telephony.data_request_intake import DATA_REQUEST
+from telephony.email_authority import current_service_entitlements
 from telephony.email01_validation import _evaluate_entitlement
 from telephony.managed_ticket_access import technician_eligible
 from telephony.managed_ticket_promotion import is_managed_ticket, promoted_pending
-from telephony.pending_email_replies import PENDING_INTAKE
+from telephony.pending_email_replies import PENDING_INTAKE, prior_payload
 from telephony.telectro_ticket_routing import AREA_TO_TEAM
 
 _IDENTITY_FIELDS = (
@@ -29,9 +30,13 @@ def eligible_destination(ticket, area, technician):
         or facts.receiving != (pending.email_account, pending.receiving_folder or None)
     ):
         return None
-    decision, _ = _evaluate_entitlement(
-        facts.entitlements, ticket.custom_customer, area, ticket.custom_site_group or None,
+    authority = prior_payload(pending).get("established_authority") or {}
+    campus = ticket.custom_site_group or None
+    entitlements = (
+        current_service_entitlements(ticket.custom_customer, campus)
+        if authority.get("source") == "receiver" else facts.entitlements
     )
+    decision, _ = _evaluate_entitlement(entitlements, ticket.custom_customer, area, campus)
     if decision.decision != "allowed":
         return None
     destination = frappe._dict(ticket.as_dict())

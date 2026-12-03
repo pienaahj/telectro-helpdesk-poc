@@ -1,0 +1,76 @@
+{
+ "name": "TELECTRO Email Authority",
+ "doctype": "DocType",
+ "module": "FTelephony",
+ "engine": "InnoDB",
+ "autoname": "hash",
+ "allow_rename": 0,
+ "track_changes": 1,
+ "index_web_pages_for_search": 0,
+ "field_order": [
+  "purpose",
+  "decision",
+  "customer",
+  "campus",
+  "address",
+  "contact",
+  "service_area"
+ ],
+ "fields": [
+  {
+   "fieldname": "purpose",
+   "label": "Purpose",
+   "fieldtype": "Select",
+   "reqd": 1,
+   "options": "Shared Sender\nDelegate\nDisclosure\nService\nGeneral Support"
+  },
+  {
+   "fieldname": "decision",
+   "label": "Decision",
+   "fieldtype": "Select",
+   "reqd": 1,
+   "options": "Allow\nDeny"
+  },
+  {
+   "fieldname": "customer",
+   "label": "Customer",
+   "fieldtype": "Link",
+   "options": "Customer",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "campus",
+   "label": "Campus",
+   "fieldtype": "Link",
+   "options": "Location"
+  },
+  {
+   "fieldname": "address",
+   "label": "Authenticated Address",
+   "fieldtype": "Data",
+   "search_index": 1
+  },
+  {
+   "fieldname": "contact",
+   "label": "Represented Contact",
+   "fieldtype": "Link",
+   "options": "Contact"
+  },
+  {
+   "fieldname": "service_area",
+   "label": "Service Area",
+   "fieldtype": "Data"
+  }
+ ],
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1,
+   "create": 1
+  }
+ ],
+ "actions": [],
+ "links": []
+}

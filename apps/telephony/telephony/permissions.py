@@ -157,9 +157,20 @@ def _is_customer_portal_user(user: str) -> bool:
     return bool(roles & CUSTOMER_PORTAL_ROLES)
 
 
-def _get_contact_names_for_user(user: str) -> list[str]:
+def _get_contact_names_for_user(user: str, *, for_update=False) -> list[str]:
     if not user:
         return []
+
+    if for_update:
+        contacts = set()
+        for doctype, identity, filters in (
+            ("Contact", "name", {"email_id": user}),
+            ("Contact Email", "parent", {"email_id": user, "parenttype": "Contact", "parentfield": "email_ids"}),
+        ):
+            for name, address in frappe.db.get_values(doctype, filters, [identity, "email_id"], for_update=True):
+                if address == user:
+                    contacts.add(name)
+        return sorted(contacts)
 
     direct_contacts = frappe.get_all(
         "Contact",

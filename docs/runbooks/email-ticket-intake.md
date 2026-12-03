@@ -419,6 +419,53 @@ for unstructured messages, and external delivery remain activation
 dependencies. The synthetic managed path keeps unstructured messages
 private and creates no ordinary Ticket from them.
 
+## Sender, Customer and service authority
+
+A.12.9B accepts sender authentication from a trusted receiving component
+only when its attestation identifies the selected account, folder,
+UIDVALIDITY and UID, matches the captured MIME fingerprint, and binds one
+address to the message's single From mailbox. The DEV test receiver
+supplies fictional attestations outside MIME. IMAP login establishes
+access to the inbox. From, Reply-To, forwarded content, copied addresses
+and message-supplied authentication results confer no sender authority.
+
+Current Contact identity, Dynamic Links and the unique HD Customer to
+ERP Customer bridge establish direct representation. An explicit Shared
+Sender or Delegate record can select one Contact and Customer relationship,
+optionally limited to one owned Campus. A shared address must also resolve
+to its named Contact in the native directory. An ambiguous or revoked
+current grant holds the message privately. Change the rule's decision to
+Deny to revoke it. Direct Contact representation follows the current
+address and Customer links.
+
+The private `TELECTRO Email Authority` records keep representation,
+disclosure, technical service decisions and general support separate.
+A Campus-specific service decision takes precedence over a Customer-wide
+decision for that Campus. Conflicting decisions at the applicable
+scope hold the request privately. An absent rule grants no service or
+general-support entitlement. An authorized and otherwise actionable
+`Not sure` submission with explicit general-support enrolment enters
+the Helpdesk Team True Pool with blank Service Area. Protected Data
+Requests continue through their authenticated workflow. Technician
+Service Coverage still applies to technician eligibility. Classifying
+one of these Tickets also requires current service entitlement and
+Customer ownership of any selected Campus.
+
+Promotion and managed replies read current rules within the existing
+receipt and pending processing boundaries. A committed receipt preserves
+its original outcome after a grant changes. A new reply must establish
+current authority again. EMAIL-02 and EMAIL-03 intents require a separate,
+current disclosure grant for the authenticated address, Contact, Customer
+and applicable Campus. Dispatch remains disabled and must recheck these
+decisions before any future send.
+
+Live activation requires approval of the receiving provider's authenticated
+evidence source and its trust boundary. The provider integration must
+establish how the attestation is authenticated, protected from
+sender-controlled headers and made available when the captured message is
+reprocessed without another mailbox fetch. Actual grants, entitlements,
+account/folder enrolment and outbound delivery require separate approval.
+
 ## Scope and current boundary
 
 A valid inbound ticket currently aims to preserve enough information to:

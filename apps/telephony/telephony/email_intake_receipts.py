@@ -31,7 +31,7 @@ class Delivery:
     fingerprint: str
 
 
-def delivery_for(mail, receiving, sender, uidvalidity):
+def delivery_for(mail, receiving, sender, uidvalidity, *, receiver_authenticated=False, authenticated_address=None):
     headers = mail.mail.get_all("Message-ID", [])
     mid = message_id(headers[0]) if len(headers) == 1 else None
     account, folder = receiving
@@ -45,6 +45,10 @@ def delivery_for(mail, receiving, sender, uidvalidity):
             for item in sender.relationships if not sender.authorized_contact or item.contact == sender.authorized_contact
         }) if sender else [],
     }
+    if receiver_authenticated:
+        # Attested author and delivery bytes are stable. Contact, delegation
+        # and entitlements can change after the result commits.
+        identity = {"account": account, "folder": folder, "authenticated_address": authenticated_address}
     if mid and mid == mail.message_id:
         # The column uses the same DB collation as native Communication.message_id.
         key = f"M:{mid}"
