@@ -1,7 +1,12 @@
 import frappe
 
 
-def _hd_customers_for(erp_customer):
+def _hd_customers_for(erp_customer, *, for_update=False):
+    if for_update:
+        return frappe.db.get_values(
+            "HD Customer", {"custom_erp_customer": erp_customer}, "name",
+            pluck=True, limit=2, for_update=True,
+        )
     return frappe.get_all(
         "HD Customer",
         filters={"custom_erp_customer": erp_customer},

@@ -29,6 +29,18 @@ _customer_outbound_intent = ContextVar(
     "telectro_customer_outbound_intent",
     default=None,
 )
+_managed_acknowledgement = ContextVar("confirmed_managed_acknowledgement", default=None)
+
+
+@contextmanager
+def managed_acknowledgement_scope(document):
+    """Classify an exact, confirmed system-generated acknowledgement."""
+    token = _managed_acknowledgement.set(document)
+    try:
+        yield
+    finally:
+        _managed_acknowledgement.reset(token)
+
 
 def classify_actor_roles(roles, *, linked_hd_customers=()):
     """Classify an actor without treating System User as internal."""
@@ -158,6 +170,17 @@ def classify_new_customer_communication(doc, method=None):
             "Communication audience cannot be supplied directly.",
             frappe.PermissionError,
         )
+
+    if _managed_acknowledgement.get() is doc:
+        if not (
+            doc.reference_doctype == "HD Ticket" and doc.reference_name
+            and doc.sent_or_received == "Sent" and doc.communication_type == "Communication"
+            and doc.communication_medium == "Email" and doc.message_id and doc.recipients
+            and not doc.cc and not doc.bcc
+        ):
+            frappe.throw("Invalid confirmed Ticket acknowledgement.", frappe.PermissionError)
+        doc.custom_telectro_audience = "Customer"
+        return
 
     # Explicit Customer-directed outbound operations are authorised
     # by a temporary server-side scope, never by client fields.

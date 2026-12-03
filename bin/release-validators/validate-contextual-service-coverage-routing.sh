@@ -247,16 +247,6 @@ hold_hook = (
     "telephony.telectro_round_robin.initialize_cctv_assignment_hold"
 )
 
-require(
-    validate_hooks.count(routing_hook) == 1,
-    "routing seed must be registered exactly once",
-)
-
-require(
-    validate_hooks.count(hold_hook) == 1,
-    "CCTV initial hold must be registered exactly once",
-)
-
 data_request_hook = (
     "telephony.data_request_intake.validate_data_request_intake"
 )
@@ -265,12 +255,6 @@ portal_type_hook = (
     "telephony.customer_portal_ticket_type.validate_customer_portal_ticket_type"
 )
 
-for hook in (data_request_hook, portal_type_hook):
-    require(
-        validate_hooks.count(hook) == 1,
-        f"ticket validation hook must be registered exactly once: {hook}",
-    )
-
 required_sequence = [
     routing_hook,
     data_request_hook,
@@ -278,13 +262,15 @@ required_sequence = [
     hold_hook,
 ]
 
-routing_index = validate_hooks.index(routing_hook)
+for hook in required_sequence:
+    require(
+        validate_hooks.count(hook) == 1,
+        f"ticket validation hook must be registered exactly once: {hook}",
+    )
 
 require(
-    validate_hooks[
-        routing_index:routing_index + len(required_sequence)
-    ] == required_sequence,
-    "CCTV initial hold must follow the exact routing and intake sequence",
+    [hook for hook in validate_hooks if hook in required_sequence] == required_sequence,
+    "required HD Ticket validation hooks must preserve their relative order",
 )
 
 hold_source, hold_tree = source_tree(

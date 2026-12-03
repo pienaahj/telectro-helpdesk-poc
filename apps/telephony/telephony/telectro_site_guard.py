@@ -52,6 +52,11 @@ def _apply_customer_default_campus(doc) -> None:
     if not _is_blank(doc.get("custom_site_group")):
         return
 
+    from telephony.managed_ticket_promotion import is_managed_ticket
+
+    if is_managed_ticket(doc):
+        # Managed intake has already resolved and authorized the Campus.
+        return
     default_campus = _get_default_campus_for_ticket(doc)
     if default_campus:
         doc.custom_site_group = default_campus

@@ -1293,83 +1293,94 @@ function selectedFaultPointFields() {
   };
 }
 
-const ticket = createResource({
-  url: "helpdesk.helpdesk.doctype.hd_ticket.api.new",
-  debounce: 300,
-  makeParams: () => ({
-    doc: {
-      description: description.value,
-      subject: subject.value,
-      template: props.templateId,
-      ...templateFields,
-      ...selectedFaultPointFields(),
+function ticketCreationResource(portal: boolean) {
+  return createResource({
+    url: portal
+      ? "telephony.ticket_intake_method.create_portal_ticket"
+      : "telephony.ticket_intake_method.create_agent_ticket",
+    method: "POST",
+    debounce: 300,
+    makeParams: () => ({
+      doc: {
+        description: description.value,
+        subject: subject.value,
+        template: props.templateId,
+        ...templateFields,
+        ...selectedFaultPointFields(),
 
-      // Customer Portal classification is explicit.
-      // Internal agent creation retains its existing behaviour.
-      ...(isCustomerPortal.value
-        ? {
-            ticket_type: customerTicketType.value,
-            ...(customerTicketType.value === "Service Request"
-              ? {
-                  custom_request_type: "Other",
-                  custom_severity: "",
-                  custom_equipment_ref: "",
-                }
-              : {}),
-          }
-        : {}),
-    },
-    attachments: attachments.value,
-  }),
-  validate: (params) => {
-    if (isCustomerPortal.value && !customerTicketType.value) {
-      return __("Please choose Report a Fault or Request a Service.");
-    }
-
-    if (
-      isCustomerPortal.value &&
-      params.doc.custom_service_area === "Data Request" &&
-      customerTicketType.value !== "Service Request"
-    ) {
-      return __("Data Requests must be submitted as Service Requests.");
-    }
-    if (isCustomerPortal.value && !selectedCampus.value) {
-      return __("Please select the affected Campus.");
-    }
-    const fields = visibleFields.value?.filter((f) => f.required) || [];
-    const toVerify = [...fields, "subject", "description"];
-    for (const field of toVerify) {
-      if (!params.doc[field.fieldname || field]) {
-        return `${field.label || field} is required`;
-      }
-    }
-  },
-  onSuccess: (data) => {
-    router.push({
-      name: isCustomerPortal.value ? "TicketCustomer" : "TicketAgent",
-      params: {
-        ticketId: data.name,
+        // Customer Portal classification is explicit.
+        // Internal agent creation retains its existing behaviour.
+        ...(portal
+          ? {
+              ticket_type: customerTicketType.value,
+              ...(customerTicketType.value === "Service Request"
+                ? {
+                    custom_request_type: "Other",
+                    custom_severity: "",
+                    custom_equipment_ref: "",
+                  }
+                : {}),
+            }
+          : {}),
       },
-    });
-    if (isManager) {
-      updateOnboardingStep("create_first_ticket", true, false, () =>
-        localStorage.setItem("firstTicket", data.name),
-      );
-    }
-    // only capture telemetry for customer portal
-    if (isCustomerPortal.value) {
-      capture("new_ticket_submitted", {
-        data: {
-          user: userID,
-          ticketID: data.name,
-          subject: subject.value,
-          description: description.value,
-          customFields: templateFields,
+      attachments: attachments.value,
+    }),
+    validate: (params) => {
+      if (portal && !customerTicketType.value) {
+        return __("Please choose Report a Fault or Request a Service.");
+      }
+
+      if (
+        portal &&
+        params.doc.custom_service_area === "Data Request" &&
+        customerTicketType.value !== "Service Request"
+      ) {
+        return __("Data Requests must be submitted as Service Requests.");
+      }
+      if (portal && !selectedCampus.value) {
+        return __("Please select the affected Campus.");
+      }
+      const fields = visibleFields.value?.filter((f) => f.required) || [];
+      const toVerify = [...fields, "subject", "description"];
+      for (const field of toVerify) {
+        if (!params.doc[field.fieldname || field]) {
+          return `${field.label || field} is required`;
+        }
+      }
+    },
+    onSuccess: (data) => {
+      router.push({
+        name: portal ? "TicketCustomer" : "TicketAgent",
+        params: {
+          ticketId: data.name,
         },
       });
-    }
-  },
-});
+      if (isManager) {
+        updateOnboardingStep("create_first_ticket", true, false, () =>
+          localStorage.setItem("firstTicket", data.name),
+        );
+      }
+      // only capture telemetry for customer portal
+      if (portal) {
+        capture("new_ticket_submitted", {
+          data: {
+            user: userID,
+            ticketID: data.name,
+            subject: subject.value,
+            description: description.value,
+            customFields: templateFields,
+          },
+        });
+      }
+    },
+  });
+}
+
+const portalCreation = ticketCreationResource(true);
+const agentCreation = ticketCreationResource(false);
+const ticket = computed(() =>
+  isCustomerPortal.value ? portalCreation : agentCreation
+);
 
 function sanitize(html: string) {
   return sanitizeHtml(html, {

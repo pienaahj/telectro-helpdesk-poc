@@ -7,6 +7,7 @@ app_publisher = "Frappe Technologies Pvt. Ltd."
 app_description = "Telephony for Frappe apps"
 app_email = "pratik@frappe.io"
 app_license = "agpl-3.0"
+required_apps = ["frappe/erpnext", "frappe/helpdesk"]
 
 
 fixtures = [
@@ -22,6 +23,7 @@ fixtures = [
                 "TELECTRO-POC Role - Tech",
                 "TELECTRO-POC Role - Coordinator Ops",
                 "TELECTRO-POC Role - Supervisor Governance",
+                "TELECTRO-POC Role - Commercial Reporting",
                 "TELECTRO-POC Role - Tech Workspace",
                 "TELECTRO-POC Role - Coordinator Workspace",
                 "TELECTRO-POC Role - Ops Workspace",
@@ -57,8 +59,11 @@ fixtures = [
                 [
                     "Customer",
                     "Location",
+                    "Activity Type",
                 ],
             ],
+        ],
+        "or_filters": [
             [
                 "role",
                 "in",
@@ -74,6 +79,7 @@ fixtures = [
                     "TELECTRO-POC Role - Tech Workspace",
                 ],
             ],
+            ["parent", "=", "Activity Type"],
         ],
     },
 
@@ -124,6 +130,18 @@ fixtures = [
         "dt": "Custom Field",
         "filters": [
             ["name", "in", [
+                "Timesheet-custom_telectro_booking_origin",
+                "Timesheet Detail-custom_work_context",
+                "Timesheet Detail-custom_hd_customer",
+                "Timesheet Detail-custom_hd_ticket",
+                "Timesheet Detail-custom_telectro_pre_creation_us",
+                "Timesheet Detail-custom_emergency",
+                "Timesheet Detail-custom_unlisted_customer_name",
+                "Timesheet Detail-custom_service_area",
+                "Timesheet Detail-custom_work_location",
+                "Timesheet Detail-custom_work_origin",
+                "Timesheet Detail-custom_external_reference",
+                "Timesheet Detail-custom_other_origin_description",
                 "HD Ticket-custom_customer",
                 "HD Ticket-custom_site_group",
                 "HD Ticket-custom_fault_category",
@@ -140,6 +158,8 @@ fixtures = [
                 "HD Ticket-custom_request_type",
                 "HD Ticket-custom_due_date",
                 "HD Ticket-custom_request_source",
+                "HD Ticket-custom_telectro_manual_origin",
+                "HD Ticket-custom_intake_method",
                 "HD Ticket-custom_request_partner",
                 "HD Ticket-custom_section_break_kxmjz",
                 "HD Ticket-custom_column_break_pxt06",
@@ -275,13 +295,6 @@ fixtures = [
     },
 
     {
-        "dt": "Scheduled Job Type",
-        "filters": [
-            ["method", "=", "telephony.jobs.pull_pilot_inboxes.run"],
-        ],
-    },
-
-    {
         "dt": "HD View",
         "filters": [
             ["name", "in", [
@@ -326,6 +339,18 @@ import os
 
 # Restore and verify controlled Workspace visibility after migrations.
 after_migrate = list(globals().get("after_migrate") or [])
+
+managed_imap_capture_after_migrate = "telephony.managed_imap_capture.install_capture_table"
+if managed_imap_capture_after_migrate not in after_migrate:
+    after_migrate.append(managed_imap_capture_after_migrate)
+
+managed_folder_reservation_after_migrate = "telephony.managed_folder_reservation.install_folder_reservation_table"
+if managed_folder_reservation_after_migrate not in after_migrate:
+    after_migrate.append(managed_folder_reservation_after_migrate)
+
+managed_folder_coverage_after_migrate = "telephony.managed_folder_reservation.require_legacy_folder_reservations"
+if managed_folder_coverage_after_migrate not in after_migrate:
+    after_migrate.append(managed_folder_coverage_after_migrate)
 
 workspace_visibility_after_migrate = (
     "telephony.setup.workspace_visibility.after_migrate"
@@ -387,9 +412,43 @@ if unassigned_notification_durability_after_migrate not in after_migrate:
         unassigned_notification_durability_after_migrate
     )
 
+booking_activity_type_durability_after_migrate = (
+    "telephony.setup.booking_activity_type_durability.after_migrate"
+)
+
+if booking_activity_type_durability_after_migrate not in after_migrate:
+    after_migrate.append(booking_activity_type_durability_after_migrate)
+
 doc_events = dict(globals().get("doc_events") or {})
 doc_events.setdefault("HD Ticket", {})
 doc_events.setdefault("DocShare", {})
+
+# Register the reviewed Timesheet runtime. Managed creation still requires a
+# private one-use intent; no booking endpoint or feature activation is added.
+# Keep these declarations exact: the activation collector rejects extra,
+# missing, or reordered Timesheet handlers.
+override_doctype_class = dict(globals().get("override_doctype_class") or {})
+override_doctype_class["Email Account"] = "telephony.structured_email_intake.TelectroEmailAccount"
+override_doctype_class["Email Queue"] = "telephony.managed_email_queue.TelectroEmailQueue"
+override_doctype_class.setdefault(
+    "Timesheet", "telephony.time_booking_timesheet_controller.TelectroBookingTimesheet"
+)
+_timesheet_provenance_handler = (
+    "telephony.time_booking_provenance_lifecycle._validate_timesheet_provenance"
+)
+doc_events.setdefault("Timesheet", {})
+for _timesheet_event in (
+    "before_insert", "before_validate", "before_save", "before_submit",
+    "before_cancel", "before_update_after_submit", "before_change",
+):
+    doc_events["Timesheet"].setdefault(_timesheet_event, _timesheet_provenance_handler)
+
+from telephony.time_booking_attribution import CHILD_EVENTS as _attribution_child_events
+from telephony.time_booking_attribution import CHILD_HANDLER as _attribution_child_handler
+
+doc_events.setdefault("Timesheet Detail", {})
+for _attribution_child_event in _attribution_child_events:
+    doc_events["Timesheet Detail"].setdefault(_attribution_child_event, _attribution_child_handler)
 
 def _append_hook(target, event, handler):
     cur = target.get(event)
@@ -419,6 +478,12 @@ _append_hook(
 )
 
 _append_hook(
+    doc_events["Communication"],
+    "validate",
+    "telephony.structured_email_intake.keep_pending_communication_private",
+)
+
+_append_hook(
     has_permission,
     "Communication",
     "telephony.customer_communication_permission.communication_has_permission",
@@ -427,10 +492,36 @@ _append_hook(
 # Gate debug-only instrumentation (default OFF)
 TELECTRO_DEBUG = os.getenv("TELECTRO_DEBUG", "").strip().lower() in ("1", "true", "yes", "on")
 
+# Supervisor exports and screen results must reauthorize on every execution.
+_report_override = "telephony.supervisor_report_runtime.TelectroReport"
+if "Report" in override_doctype_class and override_doctype_class["Report"] != _report_override:
+    raise RuntimeError(f"Conflicting Telephony Report override: {override_doctype_class['Report']!r}")
+override_doctype_class["HD Ticket"] = "helpdesk.overrides.managed_hd_ticket.ManagedHDTicket"
+override_doctype_class["Report"] = _report_override
+override_doctype_class["Page"] = "telephony.commercial_reporting.CommercialReportingPage"
+_append_hook(
+    doc_events.setdefault("Prepared Report", {}),
+    "validate",
+    "telephony.supervisor_report_runtime.prevent_supervisor_prepared_report",
+)
+
+_append_hook(
+    has_permission,
+    "HD Ticket",
+    "telephony.managed_ticket_access.managed_ticket_has_permission",
+)
+
 # --- Partner Permissions ---
 permission_query_conditions = {
+    "Page": "telephony.commercial_reporting.page_query_condition",
     "HD Ticket": "telephony.permissions.hd_ticket_query_conditions",
 }
+
+_append_hook(
+    permission_query_conditions,
+    "HD Ticket",
+    "telephony.managed_ticket_access.managed_ticket_query",
+)
 
 _append_hook(
     permission_query_conditions,
@@ -438,8 +529,30 @@ _append_hook(
     "telephony.customer_communication_permission.communication_query_conditions",
 )
 
+_append_hook(
+    permission_query_conditions,
+    "Communication",
+    "telephony.structured_email_intake.pending_communication_query",
+)
+_append_hook(
+    permission_query_conditions,
+    "File",
+    "telephony.structured_email_intake.pending_attachment_query",
+)
+
 # --- HD Ticket hooks ---
+_append_hook(doc_events["HD Ticket"], "before_validate",
+             "telephony.ticket_intake_method.enforce_method")
+_append_hook(doc_events["HD Ticket"], "before_change",
+             "telephony.ticket_intake_method.protect_direct_change")
+_append_hook(doc_events["HD Ticket"], "before_validate",
+             "telephony.hd_ticket_manual_origin.enforce_marker")
+_append_hook(doc_events["HD Ticket"], "before_change",
+             "telephony.hd_ticket_manual_origin.protect_direct_change")
+_append_hook(doc_events["HD Ticket"], "before_change",
+             "telephony.managed_ticket_classification.protect_direct_routing_change")
 _append_hook(doc_events["HD Ticket"], "before_insert", [
+    "telephony.ticket_intake_method.bind_native_ticket",
     "telephony.telectro_intake.populate_from_email",
     "telephony.data_request_intake.prepare_data_request_insert",
 ])
@@ -490,11 +603,22 @@ customer_login_landing_js = (
 if customer_login_landing_js not in web_include_js:
     web_include_js.append(customer_login_landing_js)
 
+boot_session = [*globals().get("boot_session", []),
+                "telephony.hd_ticket_manual_origin.add_desk_capability"]
+
+extend_bootinfo = [*globals().get("extend_bootinfo", []),
+                   "telephony.commercial_reporting.filter_cost_page_discovery"]
+after_request = [*globals().get("after_request", []),
+                 "telephony.commercial_reporting.set_cost_cache_control"]
+
 # Redirect TELECTRO-POC Tech users off Helpdesk landing to War Room
 app_include_js = list(globals().get("app_include_js") or [])
 for p in [
     "/assets/telephony/js/telectro_home_redirect.js?v=2026-05-20-2",
     "/assets/telephony/js/telectro_datetime_guard.js?v=2026-02-25-1",
+    "/assets/telephony/js/telectro_time_booking.js?v=2026-11-27-7",
+    "/assets/telephony/js/telectro_booked_hours_filters.js?v=2026-11-27-4",
+    "/assets/telephony/js/hd_ticket_manual_origin.js",
     "/assets/telephony/js/telectro_ops_workspace.js?v=2026-04-14-1",
     "/assets/telephony/js/partner_acceptance_review.js?v=2026-05-13-3",
     "/assets/telephony/js/partner_route_guard.js?v=2026-08-24-1",
@@ -536,13 +660,17 @@ if TELECTRO_RULE_DEBUG_COMMENTS:
 # ✅ Whitelisted method overrides (must exist at module level)
 override_whitelisted_methods = dict(globals().get("override_whitelisted_methods") or {})
 override_whitelisted_methods.update({
+    "frappe.email.doctype.email_queue.email_queue.bulk_retry": "telephony.managed_email_queue.bulk_retry",
+    "frappe.desk.desktop.get_desktop_page": "telephony.commercial_reporting.get_desktop_page",
+
     "frappe.desk.form.assign_to.add": "telephony.overrides.assign_to.add",
     "frappe.desk.form.assign_to.remove": "telephony.overrides.assign_to.remove",
     "frappe.desk.form.assign_to.remove_multiple": "telephony.overrides.assign_to.remove_multiple",
     "frappe.desk.form.assign_to.close_all_assignments": "telephony.overrides.assign_to.close_all_assignments",
-    
+
     # ✅ Redis search override (stops search on subject type of Customer site)
     "helpdesk.api.article.search": "telephony.api.customer_article_search",
+    "helpdesk.search.search": "telephony.managed_ticket_access.search_legacy_helpdesk",
 
     # Customer ticket API read-containment guards
     "helpdesk.helpdesk.doctype.hd_ticket.api.get_ticket_activities": "telephony.customer_ticket_api_guard.get_ticket_activities",

@@ -1,0 +1,72 @@
+{
+  "actions": [],
+  "allow_rename": 0,
+  "autoname": "hash",
+  "doctype": "DocType",
+  "engine": "InnoDB",
+  "field_order": [
+    "email_account",
+    "receiving_folder",
+    "original_communication",
+    "processing_state",
+    "validation_payload",
+    "promoted_ticket"
+  ],
+  "fields": [
+    {
+      "fieldname": "email_account",
+      "fieldtype": "Link",
+      "label": "Email Account",
+      "options": "Email Account",
+      "read_only": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "receiving_folder",
+      "label": "Receiving Folder",
+      "fieldtype": "Data",
+      "read_only": 1
+    },
+    {
+      "fieldname": "original_communication",
+      "label": "Original Communication",
+      "fieldtype": "Link",
+      "read_only": 1,
+      "options": "Communication"
+    },
+    {
+      "fieldname": "processing_state",
+      "label": "Processing State",
+      "fieldtype": "Select",
+      "read_only": 1,
+      "options": "\nAwaiting Clarification\nPrivate Review\nSpecialized Workflow\nOutside Pilot\nComplete Deferred\nPromoted"
+    },
+    {
+      "fieldname": "validation_payload",
+      "label": "Validation Payload",
+      "fieldtype": "Long Text",
+      "read_only": 1
+    },
+    {
+      "fieldname": "promoted_ticket",
+      "label": "Promoted Ticket",
+      "fieldtype": "Link",
+      "read_only": 1,
+      "options": "HD Ticket",
+      "unique": 1
+    }
+  ],
+  "index_web_pages_for_search": 0,
+  "links": [],
+  "module": "FTelephony",
+  "name": "TELECTRO Pending Email Intake",
+  "permissions": [
+    {
+      "role": "System Manager",
+      "read": 1
+    }
+  ],
+  "sort_field": "creation",
+  "sort_order": "DESC",
+  "states": []
+}

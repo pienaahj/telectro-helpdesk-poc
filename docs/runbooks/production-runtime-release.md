@@ -1736,6 +1736,114 @@ for every initial-assignment or handoff path, nor does it
 establish email or in-app notification delivery. Those require
 separate implementation and acceptance evidence.
 
+#### Structured Email Intake release
+
+Use `bin/release-validators/validate-structured-email-intake.sh` as
+`SEMANTIC_VALIDATOR` for a Phase 5 invocation with its own log. Require
+`STRUCTURED_EMAIL_INTAKE_RELEASE_SEMANTIC_VALIDATION=PASS`,
+`STRUCTURED_EMAIL_INTAKE_OFFLINE_TESTS=65` and
+`CANDIDATE_RUNTIME_VALIDATION_OK=YES` for the immutable image and embedded
+source SHA. This invocation verifies packaged model, storage, hook and
+controller contracts and runs the standalone intake and Data Request regressions.
+
+Run the installed-schema and runtime regressions in the **same candidate
+image** after the separately approved isolated installation and migration.
+Use a disposable MariaDB site named `frontend` because the accepted
+concurrency tests open independent sessions by that name. Keep the scheduler
+paused and queue workers stopped. Isolate the container with access to only
+the test database and Redis, using synthetic accounts and no provider
+credentials. Supply the existing tests' fictional Helpdesk account, Campus
+and Customer bridge, Partner mapping, role representatives, company and
+team fixtures. The cases include commits and concurrency, so use a freshly
+disposable site for each full run.
+
+Mount the validator read-only and run
+`bash /tmp/telectro-semantic-validator.sh --isolated-site` in that container.
+Record the candidate image identity, embedded source SHA and the separate log.
+Require `STRUCTURED_EMAIL_INTAKE_INSTALLED_SCHEMA_AND_CONTROLLERS=PASS`,
+`STRUCTURED_EMAIL_INTAKE_SITE_TESTS=145` and
+`STRUCTURED_EMAIL_INTAKE_SITE_VALIDATION=PASS`. The site suite covers native
+receive and queue delegation, pending evidence privacy, exact transport recovery,
+persistent folder exclusion, current authority, delivery and reply correlation,
+intake classification, app-order and legacy-reservation handling, native Ticket
+permission grouping, capture-enabled Claim and controlled handoff, and
+capture-disabled ordinary handoff.
+
+Retain separate candidate results for the Task Notification, Contextual
+Service Coverage Routing and Phase 2 Time Booking validators in the latest
+packaging register. Reporting Containment and Migration Packaging also require
+their own validators and evidence. Keep the Phase 2 approval and release order.
+Candidate site test results and clean-install and two-pass upgrade evidence are
+required before dormant deployment readiness is accepted.
+
+#### Phase 2 Reporting Containment
+
+Run `bin/release-validators/validate-phase2-reporting-containment.sh` as its
+own Phase 5 `SEMANTIC_VALIDATOR` against the same immutable candidate and
+embedded source SHA as the other applicable validators. Retain a unique log
+with `PHASE2_REPORTING_CONTAINMENT_PACKAGED_CONTRACT=PASS`,
+`PHASE2_REPORTING_CONTAINMENT_ACCESS_PATHS=PASS`,
+`PHASE2_REPORTING_CONTAINMENT_OFFLINE_TESTS=57`,
+`PHASE2_REPORTING_CONTAINMENT_SEMANTIC_VALIDATION=PASS` and
+`CANDIDATE_RUNTIME_VALIDATION_OK=YES`.
+
+After the separately approved isolated installation and migration, run the
+same validator with `--isolated-site` in that candidate image. Use a disposable
+MariaDB site named `frontend`, with workers stopped, scheduler paused, Time
+Booking dormant and commercial activation settings unset or off. The accepted
+native cases require fictional Technician and Supervisor identities, a
+fictional `Boschendal` HD Customer and an unused eligible grant scope. Retain
+`PHASE2_REPORTING_CONTAINMENT_INSTALLED_CONTRACT=PASS`,
+`PHASE2_REPORTING_CONTAINMENT_SITE_TESTS=2` and
+`PHASE2_REPORTING_CONTAINMENT_SITE_VALIDATION=PASS`. These cases exercise the
+native Report and CSV/XLSX paths, saved variants, prepared-report prevention
+and concurrent grant uniqueness. Any skipped case blocks site validation.
+
+Keep the Phase 5 site and image logs with the candidate evidence. The
+production runbook's site-aware and browser gates and the separately governed
+commercial activation checks still apply.
+
+#### Phase 2 Migration Packaging
+
+Prepare the Phase 5 validator from the exact reviewed Phase 3 source artifact.
+Use the compressed archive SHA-256 recorded by the source-artifact helper.
+Set `PACKAGING_VALIDATOR` to a new file in the release evidence directory.
+
+```bash
+bash bin/release-validators/validate-phase2-migration-packaging.sh \
+  --prepare "$SOURCE_ARTIFACT" "$SOURCE_ARTIFACT_SHA256" > "$PACKAGING_VALIDATOR" &&
+  bash -n "$PACKAGING_VALIDATOR"
+```
+
+Retain the prepared file and its checksum in release evidence, then use it as
+`SEMANTIC_VALIDATOR` with a dedicated log. Verify the logged source commit and
+archive hash against the approved release identity. Require
+`PHASE2_MIGRATION_PACKAGING_STATIC_CONTRACT=PASS`,
+`PHASE2_MIGRATION_PACKAGING_REGRESSION_TESTS=25`,
+`PHASE2_MIGRATION_PACKAGING_SEMANTIC_VALIDATION=PASS` and
+`CANDIDATE_RUNTIME_VALIDATION_OK=YES` on the same immutable image and embedded
+source SHA as the other required validators. The prepared validator compares
+every tracked Telephony and Helpdesk overlay from the archive. For the
+generated Helpdesk template it allows the build's bundle names and whitespace
+changes and verifies that the linked JavaScript and CSS exist.
+
+Mount the same prepared validator read-only in the isolated candidate bench.
+Run it with `--site-clean SITE` after the approved clean installation and
+first migration, and `--site-upgrade SITE` after each approved upgrade pass.
+Use the exact approved isolated site name and keep the scheduler and normal
+workers held. Retain `PHASE2_MIGRATION_PACKAGING_SITE_SCHEMA=PASS` with the
+corresponding mode. These read-only checks confirm installed metadata,
+permissions, full indexes, effective controllers, reservation coverage,
+Workspace and report wiring, scheduler ownership and the Activity Type catalogue.
+
+Capture clean-install and both upgrade logs and before/after preservation
+evidence under the accepted G2/G2-A procedure. Verify configuration key
+presence and values, fixture and job disposition, held mail and reservations,
+and protected data. Prove that the prior eleven-item catalogue gains only
+Waiting Time with existing records preserved and that the second pass is
+idempotent. Site schema results accompany those migration results. Keep the
+other Phase 5 validators, Phase 2 human review and production gates in order.
+
 ### Validation-log contract
 
 By default the helper writes:

@@ -170,6 +170,11 @@ def _block_if_needed(d, action: str):
     if doctype != "HD Ticket" or not name:
         return
 
+    from telephony.managed_ticket_promotion import promoted_pending
+
+    if promoted_pending(name):
+        frappe.throw("Use Claim, Release or Controlled Handoff on this managed Ticket.", frappe.PermissionError)
+
     current_user = getattr(getattr(frappe, "session", None), "user", None) or ""
     state = _get_hd_ticket_assignment_state(name)
     effective_users = state["effective_users"]

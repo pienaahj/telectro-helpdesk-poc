@@ -44,6 +44,20 @@ cp_helpdesk_desk_from_container() {
   docker compose cp "${HELPDESK_DESK_SRC_BASE}/${src}" "${HELPDESK_DESK_DST_BASE}/${dst}"
 }
 
+if [ "${1:-}" = "--ticket-activity-only" ]; then
+  if [ "$#" -ne 1 ]; then
+    echo "ERROR: Unexpected additional arguments" >&2
+    exit 2
+  fi
+
+  cp_helpdesk_desk_from_container \
+    "src/components/ticket-agent/TicketActivityPanel.vue" \
+    "src/components/ticket-agent/TicketActivityPanel.vue"
+  cp_helpdesk_py_from_container "www/helpdesk/index.html" "www/helpdesk/index.html"
+  git diff --check
+  exit 0
+fi
+
 # --- Narrowly scoped Customer attachment frontend pull ---
 # Avoid copying unrelated Helpdesk files for this correction.
 if [ "${1:-}" = "--ticket-communication-only" ]; then
@@ -77,6 +91,9 @@ cp_helpdesk_py_from_container "overrides/email_account.py" "overrides/email_acco
 
 # --- Helpdesk generated route template for the compiled desk frontend ---
 cp_helpdesk_py_from_container "www/helpdesk/index.html" "www/helpdesk/index.html"
+cp_helpdesk_desk_from_container \
+  "src/components/ticket-agent/TicketActivityPanel.vue" \
+  "src/components/ticket-agent/TicketActivityPanel.vue"
 
 # --- Helpdesk frontend workspace dependencies ---
 cp_helpdesk_desk_from_container "package.json" "package.json"

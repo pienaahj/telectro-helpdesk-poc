@@ -1,0 +1,15 @@
+Subject: EMAIL-01 | Reception desk loses access to booking system
+
+--- BEGIN EMAIL-01 ---
+Request Type: Fault Report
+Customer: Juniper Quay Logistics
+Site / Location: Riverside Office, reception
+Service Area: 6 — Not sure
+Affected Equipment / Service:
+Description of Fault or Service Required: Twice this morning the shared reception computer stopped loading the visitor booking system for about five minutes. A colleague could still open the same booking page from another desk. The problem cleared without a restart.
+Business Impact: Reception had to record visitors on paper during each interruption.
+Required By (if applicable):
+Contact Person: Jamie Reed
+Contact Number:
+Additional Information: The first interruption was around 09:10 and the second around 10:40.
+--- END EMAIL-01 ---

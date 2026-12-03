@@ -1,9 +1,12 @@
 import frappe
 
-MAX_MAILS_PER_ACCOUNT = 25
+from telephony.managed_imap_intake import MAX_MANAGED_MAILS
+from telephony.structured_email_intake import managed_receive_boundary
+
+MAX_MAILS_PER_ACCOUNT = MAX_MANAGED_MAILS
 
 # Bump this any time you change logic so you can confirm the scheduler is running the new code.
-JOB_FINGERPRINT = "2026-03-09-poller-stable-01"
+JOB_FINGERPRINT = "managed-imap-exception-01"
 
 BASE = "telephony:pull_pilot_inboxes"
 
@@ -116,13 +119,16 @@ def run():
                     per[acct_name] = {"disabled": True, "mails": 0, "processed": 0}
                     continue
 
-                # Pull + process ourselves so we can count + capture last Communication
-                mails = acc.get_inbound_mails() or []
-                mails_total = len(mails)
-                mails = mails[:MAX_MAILS_PER_ACCOUNT]
+                # Managed IMAP owns capture and per-message commit before
+                # ordinary filtering, breadcrumbs or Redis deduplication.
+                managed = acc.poll_managed_imap(MAX_MAILS_PER_ACCOUNT)
+                remaining = MAX_MAILS_PER_ACCOUNT - managed.attempted
+                mails = (acc.get_inbound_mails() or []) if remaining else []
+                mails_total = managed.attempted + len(mails)
+                mails = mails[:remaining]
                 skipped_blocked = 0
                 skipped_dedupe = 0
-                processed = 0
+                processed = managed.completed
                 last_comm = None
                 last_ticket = None
                 mail_errors = 0
@@ -149,18 +155,24 @@ def run():
                         _set("last_skip_meta", {"acct": acct_name, "reason": "blocked", **meta})
                         continue
 
-                    if ident and _dedupe_seen(acct_name, ident):
+                    # Durable receipts own replay for the synthetic managed adapter.
+                    redis_dedupe = ident and not getattr(m, "uses_inbound_receipts", False)
+                    if redis_dedupe and _dedupe_seen(acct_name, ident):
                         skipped_dedupe += 1
                         _set("last_skip_meta", {"acct": acct_name, "reason": "dedupe", **meta})
                         continue
 
                     # --- process the mail (this is your existing behavior) ---
                     try:
-                        comm = m.process()
+                        if getattr(m, "uses_inbound_receipts", False):
+                            with managed_receive_boundary():
+                                comm = m.process()
+                        else:
+                            comm = m.process()
                         processed += 1
                         last_comm = getattr(comm, "name", comm)
 
-                        if ident:
+                        if redis_dedupe:
                             _dedupe_mark(acct_name, ident)
 
                         try:
@@ -190,7 +202,8 @@ def run():
 
                 entry = {
                     "disabled": False,
-                    "mails": len(mails),
+                    "mails": managed.attempted + len(mails),
+                    "managed_fetch_exceptions": managed.exceptional,
                     "mails_total": mails_total,
                     "processed": processed,
                     "skipped_blocked": skipped_blocked,

@@ -1,0 +1,32 @@
+Subject: EMAIL-01 | Brief summary of your request
+
+Replace the summary in the subject. Copy the block below into your email body.
+Keep both marker lines and all field labels. Under Request Type, keep either
+Fault Report or Service Request. Enter the Service Area number or name from
+the selection guide. Use 6 if you're unsure. For Data Request, use your
+existing authenticated Data Request workflow.
+
+Provide your organisation's name and enough detail for the technical team to
+start investigating. For a Fault Report, explain the business impact. For a
+Service Request, include the impact if it helps explain the request.
+
+Give the location, affected equipment or service, and callback details where
+relevant so the team can identify the issue, arrange access or contact you.
+Use a description you recognise if you don't know an equipment label. A
+precise diagnosis is optional. If you have a required date, use YYYY-MM-DD.
+Leave optional fields blank when they don't apply. Attach relevant photos or
+screenshots directly to the email.
+
+--- BEGIN EMAIL-01 ---
+Request Type: Fault Report / Service Request
+Customer:
+Site / Location:
+Service Area:
+Affected Equipment / Service:
+Description of Fault or Service Required:
+Business Impact:
+Required By (if applicable):
+Contact Person:
+Contact Number:
+Additional Information:
+--- END EMAIL-01 ---

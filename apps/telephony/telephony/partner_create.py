@@ -10,6 +10,7 @@ from telephony.partner_identity import (
     resolve_partner_name_for_user,
     user_has_partner_ticket_membership,
 )
+from telephony.ticket_intake_method import ticket_creation
 
 
 PARTNER_ROLE = "TELECTRO-POC Role - Partner"
@@ -935,7 +936,8 @@ def create_partner_ticket(
     _set_if_field_exists(doc, "custom_partner_work_state", "")
     _set_if_field_exists(doc, "custom_partner_work_completed", None)
 
-    doc.insert(ignore_permissions=True)
+    with ticket_creation("Manual", doc):
+        doc.insert(ignore_permissions=True)
     return {"name": doc.name}
 
 

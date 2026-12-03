@@ -59,7 +59,13 @@ def get_ticket_activities(ticket: str):
         access["actor_kind"] == "internal"
         and access["ticket_read_allowed"]
     ):
-        return helpdesk_api.get_ticket_activities(ticket)
+        from telephony.managed_ticket_evidence import submission_evidence
+
+        activities = helpdesk_api.get_ticket_activities(ticket)
+        evidence = submission_evidence(ticket)
+        if evidence is not None:
+            activities["managed_submission"] = evidence
+        return activities
 
     if not (
         access["actor_kind"] == "customer"
@@ -123,10 +129,13 @@ def get_one(name: str, is_customer_portal=False):
         access["actor_kind"] == "internal"
         and access["ticket_read_allowed"]
     ):
-        return helpdesk_api.get_one(
-            name,
-            is_customer_portal=False,
-        )
+        from telephony.managed_ticket_evidence import submission_evidence
+
+        detail = helpdesk_api.get_one(name, is_customer_portal=False)
+        evidence = submission_evidence(name)
+        if evidence is not None:
+            detail["managed_submission"] = evidence
+        return detail
 
     if not (
         access["actor_kind"] == "customer"

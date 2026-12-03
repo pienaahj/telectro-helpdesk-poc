@@ -223,6 +223,11 @@ def populate_from_email(doc, method=None):
       - parse ASSET: -> custom_equipment_ref
     Only fill when empty (never overwrite user input).
     """
+    from telephony.managed_ticket_promotion import inserting_managed_ticket
+
+    if inserting_managed_ticket(doc):
+        return
+
     # Only act on new docs
     if getattr(doc, "is_new", None) and not doc.is_new():
         return
@@ -342,6 +347,11 @@ def populate_ticket_from_communication(comm, method=None):
 
         ticket_id = comm.get("reference_name")
         if not ticket_id:
+            return
+
+        from telephony.managed_ticket_promotion import promoted_pending
+
+        if promoted_pending(ticket_id):
             return
 
         cache = frappe.cache()
