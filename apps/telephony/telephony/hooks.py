@@ -7,6 +7,7 @@ app_publisher = "Frappe Technologies Pvt. Ltd."
 app_description = "Telephony for Frappe apps"
 app_email = "pratik@frappe.io"
 app_license = "agpl-3.0"
+required_apps = ["frappe/erpnext", "frappe/helpdesk"]
 
 
 fixtures = [
@@ -346,6 +347,10 @@ if managed_imap_capture_after_migrate not in after_migrate:
 managed_folder_reservation_after_migrate = "telephony.managed_folder_reservation.install_folder_reservation_table"
 if managed_folder_reservation_after_migrate not in after_migrate:
     after_migrate.append(managed_folder_reservation_after_migrate)
+
+managed_folder_coverage_after_migrate = "telephony.managed_folder_reservation.require_legacy_folder_reservations"
+if managed_folder_coverage_after_migrate not in after_migrate:
+    after_migrate.append(managed_folder_coverage_after_migrate)
 
 workspace_visibility_after_migrate = (
     "telephony.setup.workspace_visibility.after_migrate"

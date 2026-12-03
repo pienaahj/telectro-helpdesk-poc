@@ -6,7 +6,8 @@ app_icon = "octicon octicon-file-directory"
 app_color = "grey"
 app_email = "hello@frappe.io"
 app_license = "AGPLv3"
-required_apps = ["frappe/telephony"]
+# The consolidated runtime installs Telephony after Helpdesk. Telephony's
+# tracked fixtures need Helpdesk DocTypes and its overrides must take precedence.
 
 add_to_apps_screen = [
     {

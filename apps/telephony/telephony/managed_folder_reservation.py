@@ -32,6 +32,28 @@ def install_folder_reservation_table():
         """)
 
 
+def require_legacy_folder_reservations():
+    """Keep an upgrade held when managed evidence has no verified reservation."""
+    scopes = frappe.db.sql("""
+        SELECT account, folder FROM telectro_inbound_mime_capture
+        UNION
+        SELECT account, folder FROM telectro_imap_fetch_exception
+    """)
+    if not scopes:
+        return
+    reservations = set(frappe.db.sql("""
+        SELECT account_key, folder FROM telectro_managed_folder_reservation
+    """))
+    if any(
+        not valid_scope(account, folder) or not folder.isascii()
+        or (_digest(account.casefold()), folder_key(folder).encode("ascii")) not in reservations
+        for account, folder in scopes
+    ):
+        raise ManagedFolderConfigurationError(
+            "Historical managed mailbox evidence requires a verified folder reservation before migration can complete."
+        )
+
+
 def _digest(value):
     return sha256(value.encode("utf-8")).hexdigest() if value else None
 

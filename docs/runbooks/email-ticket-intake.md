@@ -560,6 +560,9 @@ Releasing a folder to native polling requires explicit approval and mailbox
 reconciliation. There is no automatic release or application removal action.
 For an existing-site upgrade, inventory verified prior managed scopes and
 establish their reservations before allowing native polling against them.
+The migration check holds an upgrade if historical capture or exceptional UID
+evidence has no exact account and folder reservation. Establish any missing
+reservation from verified mailbox identity and configuration before retrying.
 New installations start with an empty reservation table. Verify the table and
 its account, mailbox and address indexes through the G2 packaging review and
 the authoritative production release procedure.
@@ -570,6 +573,16 @@ scope and fresh eligibility. Ambiguous and unresolved In Flight attempts
 stay held for reconciliation. Confirmed historical send evidence remains
 valid. The committed In Flight authorization can precede a later disable
 and the already authorized external transmission cannot be recalled.
+
+## Customer Portal and authorized email
+
+Portal access and authorized email intake are independent. The portal is the
+preferred channel for portal-enabled Customers. Authorized email remains
+available during onboarding, cutover and established operation. Managed email
+checks the authenticated sender, current Contact and Customer relationship and
+applicable authority. Folder reservation governs internal mailbox processing.
+Verify cross-channel Ticket visibility and permitted correspondence during
+Customer onboarding and cutover acceptance.
 
 ## Scope and current boundary
 
