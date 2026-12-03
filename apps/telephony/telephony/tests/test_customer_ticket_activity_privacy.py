@@ -136,10 +136,12 @@ class TestCustomerTicketActivityPrivacy(unittest.TestCase):
                 "get_ticket_activities",
                 return_value=self.activities,
             ),
+            patch("telephony.managed_ticket_evidence.submission_evidence", return_value=None) as evidence,
             patch.object(guard.frappe, "get_all") as lookup,
         ):
             result = guard.get_ticket_activities("902")
 
+        evidence.assert_called_once_with("902")
         self.assertIs(result, self.activities)
         lookup.assert_not_called()
 

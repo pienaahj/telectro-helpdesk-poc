@@ -24,7 +24,7 @@ def _actor(user):
     return "denied"
 
 
-def technician_eligible(ticket, user):
+def technician_eligible(ticket, user, *, for_update=False):
     if _actor(user) not in {"technician", "intervention"} or TECHNICIAN not in frappe.get_roles(user):
         return False
     if frappe.db.get_value("User", user, ("enabled", "user_type")) != (1, "System User"):
@@ -33,7 +33,7 @@ def technician_eligible(ticket, user):
         "parent": ticket.agent_group, "parenttype": "HD Team", "user": user,
     }):
         return False
-    coverage = get_matching_coverage_rows_for_ticket(ticket)
+    coverage = get_matching_coverage_rows_for_ticket(ticket, for_update=for_update)
     return not coverage or any(row.user == user for row in coverage)
 
 

@@ -41,7 +41,8 @@ class FakeDatabase:
         self.updates = 0
         self.commits = 0
         self.rowcount = 0
-
+        self.ticket_locks = 0
+        self.current_member = None
 
     def table_exists(self, doctype, cached=True):
         assert doctype == "TELECTRO Task Notification Intent"
@@ -89,8 +90,10 @@ class FakeDatabase:
 
         raise AssertionError("Unexpected Claim SQL: " + str(query)[:200])
 
-    def get_value(self, doctype, name, fieldname, **kwargs):
+    def get_value(self, doctype, name, fieldname="name", **kwargs):
         if doctype == "HD Ticket" and str(name) == TICKET:
+            if kwargs.get("for_update"):
+                self.ticket_locks += 1
             if isinstance(fieldname, (list, tuple)):
                 result = {field: self.ticket.get(field) for field in fieldname}
                 return result if kwargs.get("as_dict") else tuple(result.values())
@@ -100,7 +103,16 @@ class FakeDatabase:
                 result = {field: self.identity.get(field) for field in fieldname}
                 return result if kwargs.get("as_dict") else tuple(result.values())
             return self.identity.get(fieldname)
+        if kwargs.get("for_update") and doctype in {"HD Team", "HD Team Member", "ToDo"}:
+            if doctype == "HD Team Member" and self.current_member is not None:
+                return self.current_member
+            return self.exists(doctype, name)
         raise AssertionError("Unexpected get_value: " + repr((doctype, name, fieldname)))
+
+    def get_values(self, doctype, filters, field, **kwargs):
+        assert doctype == "Has Role" and filters["parent"] == self.identity["user"]
+        assert field == "role" and kwargs == {"pluck": True, "for_update": True}
+        return self.identity["roles"]
 
     def exists(self, doctype, filters):
         if doctype == "ToDo":
@@ -190,7 +202,7 @@ def compile_claim(case):
         session=types.SimpleNamespace(user=case["user"]),
         get_roles=lambda user=None: list(identity["roles"]),
         has_permission=has_permission,
-        get_doc=lambda doctype, name: FakeDocument(case["ticket"]),
+        get_doc=lambda doctype, name, **kwargs: FakeDocument(database.ticket),
         PermissionError=PermissionError,
         throw=frappe_throw,
     )
@@ -214,6 +226,48 @@ def compile_claim(case):
 
 
 class TestTaskNotificationClaimAuthorization(unittest.TestCase):
+    def setUp(self):
+        dependency = mock.patch("telephony.managed_ticket_promotion.promoted_pending", return_value=None)
+        self.promoted_pending = dependency.start()
+        self.addCleanup(dependency.stop)
+
+    def test_managed_claim_denied_before_ticket_lock(self):
+        self.promoted_pending.return_value = "PENDING"
+        claim, database, normalize, capture = compile_claim(build_case(has_permission=False))
+        with mock.patch("telephony.managed_ticket_access.technician_eligible") as eligible:
+            self.assertEqual(claim(TICKET), {"ok": 0, "reason": "not_authorized"})
+        self.assertEqual((database.ticket_locks, database.updates, database.commits), (0, 0, 0))
+        eligible.assert_not_called()
+        normalize.assert_not_called()
+        capture.assert_not_called()
+
+    def test_current_membership_denial_after_preliminary_authorization(self):
+        claim, database, normalize, capture = compile_claim(build_case())
+        database.current_member = False
+        self.assertEqual(claim(TICKET), {"ok": 0, "reason": "not_authorized"})
+        self.assertEqual((database.ticket_locks, database.updates, database.commits), (1, 0, 0))
+        normalize.assert_not_called()
+        capture.assert_not_called()
+
+    def test_managed_coverage_is_rechecked_under_lock(self):
+        self.promoted_pending.return_value = "PENDING"
+        claim, database, normalize, capture = compile_claim(build_case())
+        with mock.patch("telephony.managed_ticket_access.technician_eligible", side_effect=[True, False]) as eligible:
+            self.assertEqual(claim(TICKET), {"ok": 0, "reason": "not_authorized"})
+        self.assertEqual([call.kwargs["for_update"] for call in eligible.call_args_list], [False, True])
+        self.assertEqual((database.ticket_locks, database.updates, database.commits), (1, 0, 0))
+        normalize.assert_not_called()
+        capture.assert_not_called()
+
+    def test_unexpected_current_authority_error_propagates(self):
+        self.promoted_pending.side_effect = [None, RuntimeError("simulated database failure")]
+        claim, database, normalize, capture = compile_claim(build_case())
+        with self.assertRaisesRegex(RuntimeError, "simulated database failure"):
+            claim(TICKET)
+        self.assertEqual((database.ticket_locks, database.updates, database.commits), (1, 0, 0))
+        normalize.assert_not_called()
+        capture.assert_not_called()
+
     def assert_denied(self, case):
         claim, database, normalize, capture = compile_claim(case)
         try:
@@ -223,6 +277,7 @@ class TestTaskNotificationClaimAuthorization(unittest.TestCase):
         else:
             self.assertIsInstance(result, dict)
             self.assertNotEqual(result.get("ok"), 1, "Ineligible Claim succeeded")
+        self.assertEqual(database.ticket_locks, 0, "Preliminary denial acquired a Ticket lock")
         self.assertEqual(database.updates, 0, "Denial attempted an ownership UPDATE")
         self.assertEqual(database.commits, 0, "Denial committed")
         normalize.assert_not_called()

@@ -1821,8 +1821,13 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         return episode
 
     def test_first_claim_wins_across_independent_connections_and_preserves_episode(self):
-        first = self._technician("first", "Helpdesk Team")
-        second = self._technician("second", "Helpdesk Team")
+        for capture_enabled in (0, 1):
+            with self.subTest(capture_enabled=capture_enabled):
+                self._assert_first_claim_wins(capture_enabled)
+
+    def _assert_first_claim_wins(self, capture_enabled):
+        first = self._technician(f"first-{capture_enabled}", "Helpdesk Team")
+        second = self._technician(f"second-{capture_enabled}", "Helpdesk Team")
         employees = {worker: self._employee(worker) for worker in (first, second)}
         ticket = str(self._fallback_message())
         self.commit()
@@ -1835,7 +1840,7 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             frappe.set_user(user)
             try:
                 connection = frappe.db.sql("SELECT CONNECTION_ID()")[0][0]
-                with patch.dict(frappe.conf, {"telectro_assignment_history_capture": 1}):
+                with patch.dict(frappe.conf, {"telectro_assignment_history_capture": capture_enabled}):
                     barrier.wait(timeout=10)
                     return connection, telectro_claim_ticket(ticket)
             finally:
@@ -1854,10 +1859,11 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         self.assertEqual(frappe.get_all("ToDo", filters={
             "reference_type": "HD Ticket", "reference_name": ticket, "status": "Open",
         }, pluck="allocated_to"), [owner])
-        self.assertEqual(frappe.db.count("TELECTRO Ticket Assignment History", {"ticket": ticket}), 1)
-        self.assertEqual(frappe.db.count("TELECTRO Assignment Capture Receipt", {"ticket": ticket}), 1)
+        self.assertEqual(frappe.db.count("TELECTRO Ticket Assignment History", {"ticket": ticket}), capture_enabled)
+        self.assertEqual(frappe.db.count("TELECTRO Assignment Capture Receipt", {"ticket": ticket}), capture_enabled)
         self.assertEqual(frappe.db.count("TELECTRO Task Notification Intent", {"ticket": ticket}), 1)
-        self._assert_temporal_episode(ticket, owner, employees[owner])
+        if capture_enabled:
+            self._assert_temporal_episode(ticket, owner, employees[owner])
 
     def test_ordinary_capture_enabled_claim_uses_same_numeric_ticket_contract(self):
         worker = self._technician("ordinary", "PABX")
@@ -1867,23 +1873,29 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             "customer": self.relationship.erp_customer, "service_area": "PABX",
             "assignment_mode": "True Pool",
         }).insert()
-        ticket = frappe.get_doc({
-            "doctype": "HD Ticket", "subject": "Synthetic ordinary Claim", "raised_by": self.sender,
-            "email_account": "PABX", "custom_customer": self.relationship.erp_customer,
-            "customer": self.relationship.hd_customer, "contact": self.relationship.contact,
-            "custom_fulfilment_party": "Telectro", "ticket_type": "Service Request",
-        }).insert()
-        name = str(ticket.name)
-        self.assertFalse(frappe.db.exists(PENDING_INTAKE, {"promoted_ticket": name}))
-        frappe.set_user(worker)
-        with (
-            patch.dict(frappe.conf, {"telectro_assignment_history_capture": 1}),
-            patch.object(frappe.db, "commit") as completion,
-        ):
-            self.assertEqual(telectro_claim_ticket(name), {"ok": 1, "ticket": name, "assigned_to": worker})
-        completion.assert_called_once()
-        self._assert_temporal_episode(name, worker, employee)
-
+        for capture_enabled in (0, 1):
+            with self.subTest(capture_enabled=capture_enabled):
+                frappe.set_user("Administrator")
+                ticket = frappe.get_doc({
+                    "doctype": "HD Ticket", "subject": f"Synthetic ordinary Claim {capture_enabled}",
+                    "raised_by": self.sender, "email_account": "PABX",
+                    "custom_customer": self.relationship.erp_customer,
+                    "customer": self.relationship.hd_customer, "contact": self.relationship.contact,
+                    "custom_fulfilment_party": "Telectro", "ticket_type": "Service Request",
+                }).insert()
+                name = str(ticket.name)
+                self.assertFalse(frappe.db.exists(PENDING_INTAKE, {"promoted_ticket": name}))
+                frappe.set_user(worker)
+                with (
+                    patch.dict(frappe.conf, {"telectro_assignment_history_capture": capture_enabled}),
+                    patch.object(frappe.db, "commit") as completion,
+                ):
+                    self.assertEqual(telectro_claim_ticket(name), {"ok": 1, "ticket": name, "assigned_to": worker})
+                completion.assert_called_once()
+                if capture_enabled:
+                    self._assert_temporal_episode(name, worker, employee)
+                else:
+                    self.assertFalse(_active(name, worker))
 
     def test_classification_preserves_claim_and_controlled_transfer_changes_owner(self):
         owner = self._technician("classifying", "Helpdesk Team", "CCTV", "PABX")
