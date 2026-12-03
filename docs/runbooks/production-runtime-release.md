@@ -1736,6 +1736,46 @@ for every initial-assignment or handoff path, nor does it
 establish email or in-app notification delivery. Those require
 separate implementation and acceptance evidence.
 
+#### Structured Email Intake release
+
+Use `bin/release-validators/validate-structured-email-intake.sh` as
+`SEMANTIC_VALIDATOR` for a Phase 5 invocation with its own log. Require
+`STRUCTURED_EMAIL_INTAKE_RELEASE_SEMANTIC_VALIDATION=PASS`,
+`STRUCTURED_EMAIL_INTAKE_OFFLINE_TESTS=65` and
+`CANDIDATE_RUNTIME_VALIDATION_OK=YES` for the immutable image and embedded
+source SHA. This invocation verifies packaged model, storage, hook and
+controller contracts and runs the standalone intake and Data Request regressions.
+
+Run the installed-schema and runtime regressions in the **same candidate
+image** after the separately approved isolated installation and migration.
+Use a disposable MariaDB site named `frontend` because the accepted
+concurrency tests open independent sessions by that name. Keep the scheduler
+paused and queue workers stopped. Isolate the container with access to only
+the test database and Redis, using synthetic accounts and no provider
+credentials. Supply the existing tests' fictional Helpdesk account, Campus
+and Customer bridge, Partner mapping, role representatives, company and
+team fixtures. The cases include commits and concurrency, so use a freshly
+disposable site for each full run.
+
+Mount the validator read-only and run
+`bash /tmp/telectro-semantic-validator.sh --isolated-site` in that container.
+Record the candidate image identity, embedded source SHA and the separate log.
+Require `STRUCTURED_EMAIL_INTAKE_INSTALLED_SCHEMA_AND_CONTROLLERS=PASS`,
+`STRUCTURED_EMAIL_INTAKE_SITE_TESTS=145` and
+`STRUCTURED_EMAIL_INTAKE_SITE_VALIDATION=PASS`. The site suite covers native
+receive and queue delegation, pending evidence privacy, exact transport recovery,
+persistent folder exclusion, current authority, delivery and reply correlation,
+intake classification, app-order and legacy-reservation handling, native Ticket
+permission grouping, capture-enabled Claim and controlled handoff, and
+capture-disabled ordinary handoff.
+
+Retain separate candidate results for the Task Notification, Contextual
+Service Coverage Routing and Phase 2 Time Booking validators in the latest
+packaging register. Reporting Containment and Migration Packaging also require
+their own validators and evidence. Keep the Phase 2 approval and release order.
+Candidate site test results and clean-install and two-pass upgrade evidence are
+required before dormant deployment readiness is accepted.
+
 ### Validation-log contract
 
 By default the helper writes:
