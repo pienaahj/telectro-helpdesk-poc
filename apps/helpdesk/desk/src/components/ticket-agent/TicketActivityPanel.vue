@@ -100,13 +100,13 @@ interface ManagedSubmission {
 }
 
 const submission = computed(() =>
-  (activities.data as { managed_submission?: ManagedSubmission } | undefined)
+  (activities.value?.data as { managed_submission?: ManagedSubmission } | undefined)
     ?.managed_submission,
 );
 
 function submissionAttachmentUrl(fileId: string) {
   const query = new URLSearchParams({
-    ticket_name: String(ticket.doc?.name),
+    ticket_name: String(ticket.value?.doc?.name),
     file_id: fileId,
   });
   return `/api/method/telephony.managed_ticket_evidence.download_submission_attachment?${query}`;
