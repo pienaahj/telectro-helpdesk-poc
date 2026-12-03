@@ -586,6 +586,7 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             "reference_doctype": "HD Ticket", "reference_name": pending.promoted_ticket,
         })
         reply_mid, reply = self._mime(reply_to=binding.actual_message_id, body="Unverified native correction.")
+        self.account.append("imap_folder", {"folder_name": "Ordinary Replies", "append_to": "HD Ticket"})
         receiving_token = _synthetic_intake.set(None)
         delivery_token = delivery.synthetic_delivery.set(None)
         try:

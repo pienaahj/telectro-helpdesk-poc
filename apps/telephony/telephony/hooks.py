@@ -343,6 +343,10 @@ managed_imap_capture_after_migrate = "telephony.managed_imap_capture.install_cap
 if managed_imap_capture_after_migrate not in after_migrate:
     after_migrate.append(managed_imap_capture_after_migrate)
 
+managed_folder_reservation_after_migrate = "telephony.managed_folder_reservation.install_folder_reservation_table"
+if managed_folder_reservation_after_migrate not in after_migrate:
+    after_migrate.append(managed_folder_reservation_after_migrate)
+
 workspace_visibility_after_migrate = (
     "telephony.setup.workspace_visibility.after_migrate"
 )

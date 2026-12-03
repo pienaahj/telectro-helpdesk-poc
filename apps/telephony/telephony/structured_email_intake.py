@@ -36,6 +36,9 @@ from telephony.pending_email_replies import (
     PENDING_INTAKE, Thread, accumulate, actionability, can_join, find_thread, parser_findings,
     prior_payload, resolve_submission, stored_submission, unresolved_service_authority,
 )
+from telephony.managed_folder_reservation import (
+    ManagedFolderConfigurationError, folder_key, is_reserved, native_folders, reserved_folders,
+)
 from telephony.managed_imap_capture import ManagedIMAPError, TransportIdentity, mark_processed
 from telephony.managed_imap_intake import MAX_MANAGED_MAILS, ReceiveResult, receive_captured, selected_folder
 from telephony.managed_email_delivery import DELIVERY
@@ -127,13 +130,19 @@ class TelectroEmailAccount(CustomEmailAccount):
             return None
         _require_receiving_scope()
         if not callable(intake.open_imap_fixture):
-            raise ManagedIMAPError("Managed IMAP enrolment requires a configured reader.")
-        return selected_folder(self, intake.receiving, intake.enrollment)
+            raise ManagedFolderConfigurationError("Managed IMAP enrolment requires a configured reader.")
+        try:
+            folder = selected_folder(self, intake.receiving, intake.enrollment)
+        except ManagedIMAPError as exc:
+            raise ManagedFolderConfigurationError(str(exc)) from None
+        if not folder.folder_name.isascii() or not is_reserved(self, folder.folder_name):
+            raise ManagedFolderConfigurationError("Managed receiving requires a matching durable folder reservation.")
+        return folder
 
     def receive_managed_imap(self, limit=MAX_MANAGED_MAILS, *, detailed=False, retry=None):
         intake = _synthetic_intake.get()
-        folder = self._managed_imap_folder(intake)
-        if not self.enable_incoming or folder is None:
+        folder = self._managed_imap_folder(intake) if self.enable_incoming else None
+        if folder is None:
             if retry is not None:
                 raise ManagedIMAPError("Managed IMAP recovery requires an enabled enrolled folder.")
             return ReceiveResult() if detailed else 0
@@ -147,38 +156,47 @@ class TelectroEmailAccount(CustomEmailAccount):
 
         with managed_receive_boundary():
             result = receive_captured(
-                self.name, folder.folder_name, limit=limit, open_client=intake.open_imap_fixture,
+                self, folder.folder_name, limit=limit, open_client=intake.open_imap_fixture,
                 process=process, clean_transaction=_clean_receive_transaction, retry=retry,
             )
         return result if detailed else result.completed
 
+    def poll_managed_imap(self, limit=MAX_MANAGED_MAILS):
+        """Let the pollers continue on safely isolated native folders."""
+        try:
+            return self.receive_managed_imap(limit, detailed=True)
+        except ManagedFolderConfigurationError as exc:
+            frappe.log_error(title="Managed email folder configuration", message=str(exc))
+            return ReceiveResult()
+
     def receive(self):
-        if self._managed_imap_folder(_synthetic_intake.get()) is not None:
-            self.receive_managed_imap()
-            return super().receive()
+        self.poll_managed_imap()
         if _synthetic_intake.get() is None:
             return super().receive()
         with managed_receive_boundary():
             return super().receive()
 
     def get_inbound_mails(self) -> list[InboundMail]:
+        if not self.enable_incoming:
+            return []
         intake = _synthetic_intake.get()
-        folder = self._managed_imap_folder(intake)
-        if folder is None:
-            mails = super().get_inbound_mails()
-        else:
-            # The native fetch may run for other exact folders. Never give
-            # it the managed folder or let a native mail inherit its scope.
+        excluded = reserved_folders(self)
+        if intake and intake.receiving[0] == self.name and intake.receiving[1] is not None:
+            # A proposed exact scope is never eligible for legacy native fallback.
+            excluded.add(folder_key(intake.receiving[1]))
+        if excluded:
             original = self.imap_folder
-            others = [row for row in original if row is not folder]
-            if not others:
+            remaining = native_folders(self, excluded)
+            if not remaining:
                 return []
-            self.imap_folder = others
+            self.imap_folder = remaining
             try:
                 mails = super().get_inbound_mails()
             finally:
                 self.imap_folder = original
             intake = None
+        else:
+            mails = super().get_inbound_mails()
         for index, mail in enumerate(mails):
             append_to = mail.append_to if self.use_imap else self.append_to
             if append_to == "HD Ticket" and intake is not None and self.name == intake.receiving[0]:

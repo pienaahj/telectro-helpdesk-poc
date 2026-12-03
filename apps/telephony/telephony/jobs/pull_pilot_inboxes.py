@@ -121,7 +121,7 @@ def run():
 
                 # Managed IMAP owns capture and per-message commit before
                 # ordinary filtering, breadcrumbs or Redis deduplication.
-                managed = acc.receive_managed_imap(MAX_MAILS_PER_ACCOUNT, detailed=True)
+                managed = acc.poll_managed_imap(MAX_MAILS_PER_ACCOUNT)
                 remaining = MAX_MAILS_PER_ACCOUNT - managed.attempted
                 mails = (acc.get_inbound_mails() or []) if remaining else []
                 mails_total = managed.attempted + len(mails)

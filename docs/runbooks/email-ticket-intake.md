@@ -539,12 +539,30 @@ managed queue or private pending-intake reference to continue a managed
 thread. An active exact-folder scope with a missing reader fails before
 native folder retrieval.
 
-Once the synthetic scope is cleared, the native receiver still sees any
-ordinary Email Account folder rows. The operational treatment of a formerly
-managed folder with unacknowledged messages requires a mailbox-state policy
-decision. In particular, native folder retrieval can change flags before
-business processing, and a durable capture or exceptional UID does not by
-itself reserve that folder against native retrieval.
+A private folder reservation survives worker restart, receiving deactivation
+and removal of the active enrolment. Establish the reservation before managed
+receiving is authorized. The native Email Account receiver and Telephony pilot
+poller exclude reserved folders before connecting or retrieving mail. They
+continue to poll explicitly configured unreserved IMAP folders. A broader
+native fetch that cannot isolate those folders stops with a sanitized
+configuration exception.
+
+The reservation uses the exact IMAP wire folder name and the receiving account
+identity. IMAP `INBOX` is matched case-insensitively. Account name, configured
+email address, and incoming host and login identify reservations across
+configuration replacement. Provider aliases that change all known identities
+require explicit review before enabling polling. A reserved folder protects
+processed, captured, exceptional and new messages regardless of its backlog.
+Re-enabling managed receiving requires an active scoped enrolment, a matching
+reservation and the existing authority checks.
+
+Releasing a folder to native polling requires explicit approval and mailbox
+reconciliation. There is no automatic release or application removal action.
+For an existing-site upgrade, inventory verified prior managed scopes and
+establish their reservations before allowing native polling against them.
+New installations start with an empty reservation table. Verify the table and
+its account, mailbox and address indexes through the G2 packaging review and
+the authoritative production release procedure.
 
 Native scheduled send and administrative retry continue to exclude managed
 bindings. A controlled retry of a definite failure requires active delivery

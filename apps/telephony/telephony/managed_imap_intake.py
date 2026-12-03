@@ -140,19 +140,22 @@ def receive_captured(account, folder, *, limit, open_client, process, clean_tran
 
     scope = _require_receiving_scope()
     if (
-        scope.receiving != (account, folder)
+        scope.receiving != (account.name, folder)
         or (scope.enrollment.account, scope.enrollment.folder) != scope.receiving
         or not callable(open_client) or open_client != scope.open_imap_fixture
     ):
         raise ManagedIMAPError("Managed IMAP requires the exact active receiving scope.")
+    selected = account._managed_imap_folder(scope) if account.enable_incoming else None
+    if selected is None or selected.folder_name != folder:
+        raise ManagedIMAPError("Managed IMAP requires its reserved receiving folder.")
     if type(limit) is not int or not 0 < limit <= MAX_MANAGED_MAILS:
         raise ManagedIMAPError("Managed IMAP processing cap is invalid.")
     if frappe.session.user != "Administrator" or not clean_transaction():
         raise ManagedIMAPError("Managed IMAP requires a clean privileged receiving transaction.")
     try:
         if retry is not None:
-            return _retry_fetch(account, folder, retry, open_client, process)
-        return _receive_batch(account, folder, limit, open_client, process)
+            return _retry_fetch(account.name, folder, retry, open_client, process)
+        return _receive_batch(account.name, folder, limit, open_client, process)
     except ManagedIMAPError as exc:
         message = str(exc)
     except Exception:

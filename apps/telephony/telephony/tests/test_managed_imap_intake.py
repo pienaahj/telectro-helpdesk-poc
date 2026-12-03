@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from io import BytesIO
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import Mock, patch
 
 import frappe
@@ -19,6 +19,7 @@ from rq.queue import Queue
 
 from telephony import managed_imap_capture as store
 from telephony import managed_imap_intake
+from telephony import managed_folder_reservation as reservation
 from telephony.email01_validation import MailboxEnrollment
 from telephony.email_intake_receipts import RECEIPT
 from telephony.jobs import pull_pilot_inboxes
@@ -98,6 +99,7 @@ class ScriptedIMAP(imaplib.IMAP4):
 def configure_fixture(account, folder, transport):
     account.use_imap = 1
     account.set("imap_folder", [{"folder_name": folder, "append_to": "HD Ticket"}])
+    reservation.reserve_folder(account, folder)
     facts = _synthetic_intake.get()
     return _synthetic_intake.set(replace(
         facts, receiving=(account.name, folder),
@@ -111,6 +113,9 @@ def clear_captures(account, folder):
         "DELETE FROM telectro_inbound_mime_capture WHERE account = %s AND folder = %s",
         (account, folder),
     )
+    # Test-only teardown for the unique synthetic folder. No application release path.
+    frappe.db.sql("DELETE FROM telectro_managed_folder_reservation WHERE folder = %s",
+                  (reservation.folder_key(folder).encode("ascii"),))
 
 
 @contextmanager
@@ -127,6 +132,254 @@ def delivery_containment():
         notify.assert_not_called()
 
 
+class TestManagedFolderReservation(StructuredEmailIntakeFixture):
+    def setUp(self):
+        super().setUp()
+        self.accounts = []
+        self.addCleanup(self._remove_accounts)
+        self.address = f"r1-{self.key}@example.invalid"
+        self.folder = f"R1 Reserved {self.key}"
+        self.ordinary = "Ordinary Requests"
+        self.account = self._persist_account("original")
+
+    def _persist_account(self, suffix, *, address=None, folders=None):
+        name = f"R1 {self.key} {suffix}"
+        doc = frappe.get_doc({
+            "doctype": "Email Account", "name": name, "email_account_name": name,
+            "email_id": address or self.address, "email_server": "imap.example.invalid",
+            "enable_incoming": 1, "use_imap": 1, "email_sync_option": "UNSEEN",
+            "append_to": "HD Ticket",
+        })
+        self.accounts.append(name)
+        doc.db_insert()
+        for folder in folders or (self.folder, self.ordinary):
+            self._persist_folder(doc, folder)
+        self.commit()
+        return frappe.get_doc("Email Account", name)
+
+    def _persist_folder(self, account, folder):
+        row = account.append("imap_folder", {"folder_name": folder, "append_to": "HD Ticket"})
+        row.db_insert()
+
+    def _remove_accounts(self):
+        frappe.db.rollback()
+        for name in self.accounts:
+            frappe.db.delete("IMAP Folder", {"parent": name, "parenttype": "Email Account"})
+            frappe.db.delete("Email Account", {"name": name})
+        frappe.db.sql(
+            "DELETE FROM telectro_managed_folder_reservation WHERE folder = %s",
+            (self.folder.encode("ascii"),),
+        )
+        self.commit()
+        for name in self.accounts:
+            self.assertFalse(frappe.db.exists("Email Account", name))
+            self.assertFalse(frappe.db.exists("IMAP Folder", {"parent": name, "parenttype": "Email Account"}))
+        self.assertFalse(frappe.db.sql(
+            "SELECT 1 FROM telectro_managed_folder_reservation WHERE folder = %s", (self.folder.encode("ascii"),),
+        ))
+
+    def _native_fetch(self, account):
+        server = Mock()
+        server.settings = {}
+        server.select_imap_folder.return_value = True
+        _, raw = self._mime()
+        server.get_messages.return_value = {"latest_messages": [raw], "uid_list": ["5"]}
+        with patch.object(type(account), "get_incoming_server", autospec=True, return_value=server) as connect:
+            mails = account.get_inbound_mails()
+        return mails, connect, server
+
+    def test_r1_persisted_reservation_survives_folder_and_account_replacement(self):
+        self.assertIsNone(_synthetic_intake.get())
+        self.assertEqual(reservation.reserved_folders(self.account), set())
+        mails, connect, server = self._native_fetch(self.account)
+        self.assertEqual(len(mails), 2)
+        connect.assert_called_once()
+        self.assertEqual([call.args[0] for call in server.select_imap_folder.call_args_list],
+                         [self.folder, self.ordinary])
+
+        reservation.reserve_folder(self.account, self.folder)
+        reservation.reserve_folder(self.account, self.folder)
+        self.commit()
+        self.assertEqual(reservation.reserved_folders(self.account), {self.folder})
+        self.assertEqual(frappe.db.sql(
+            "SELECT COUNT(*) FROM telectro_managed_folder_reservation WHERE folder = %s",
+            (self.folder.encode("ascii"),),
+        )[0][0], 1)
+        original = self.account.name
+        row = self.account.imap_folder[0]
+        frappe.db.delete("IMAP Folder", {"name": row.name})
+        self.commit()
+        reloaded = frappe.get_doc("Email Account", original)
+        self.assertEqual([row.folder_name for row in reloaded.imap_folder], [self.ordinary])
+        self._persist_folder(reloaded, self.folder)
+        self.commit()
+
+        def fresh_worker():
+            frappe.init(site="frontend", sites_path=".")
+            frappe.connect()
+            try:
+                self.assertIsNone(_synthetic_intake.get())
+                return self._native_fetch(frappe.get_doc("Email Account", original))
+            finally:
+                frappe.destroy()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            mails, connect, server = pool.submit(fresh_worker).result(timeout=15)
+        self.assertEqual(len(mails), 1)
+        connect.assert_called_once()
+        server.select_imap_folder.assert_called_once_with(self.ordinary)
+        server.get_messages.assert_called_once_with(folder=f'"{self.ordinary}"')
+
+        frappe.db.delete("IMAP Folder", {"parent": original, "parenttype": "Email Account"})
+        frappe.db.delete("Email Account", {"name": original})
+        self.commit()
+        recreated = self._persist_account("recreated", folders=(self.folder,))
+        self.assertEqual(reservation.reserved_folders(recreated), {self.folder})
+        self.assertFalse(reservation.is_reserved(recreated, self.folder))
+        mails, connect, server = self._native_fetch(recreated)
+        self.assertEqual(mails, [])
+        connect.assert_not_called()
+        server.select_imap_folder.assert_not_called()
+        server.get_messages.assert_not_called()
+
+        unrelated = self._persist_account("unrelated", address=f"ordinary-{self.key}@example.invalid")
+        mails, connect, server = self._native_fetch(unrelated)
+        self.assertEqual(len(mails), 2)
+        connect.assert_called_once()
+        self.assertEqual(server.get_messages.call_count, 2)
+
+    def test_r1_inbox_alias_and_invalid_scope_keep_native_exclusion(self):
+        inbox_account = self._persist_account(
+            "inbox", address=f"inbox-{self.key}@example.invalid", folders=("INBOX", self.ordinary),
+        )
+        self.addCleanup(self._remove_inbox_reservation, inbox_account)
+        reservation.reserve_folder(inbox_account, "INBOX")
+        self.commit()
+        frappe.db.set_value("IMAP Folder", inbox_account.imap_folder[0].name, "folder_name", "inbox")
+        self.commit()
+        account = frappe.get_doc("Email Account", inbox_account.name)
+        self._enable_fixture(
+            receiving=(account.name, "inbox"),
+            enrollment=MailboxEnrollment(account.name, "inbox", GENERAL.service_areas),
+        )
+        with (
+            patch("frappe.log_error") as exception_log,
+            patch.object(CustomEmailAccount, "get_inbound_mails", return_value=[]) as native,
+        ):
+            account.receive()
+        exception_log.assert_called_once_with(
+            title="Managed email folder configuration",
+            message="Managed IMAP enrolment requires a configured reader.",
+        )
+        native.assert_called_once()
+        self.assertEqual([row.folder_name for row in account.imap_folder], ["inbox", self.ordinary])
+        mails, _, server = self._native_fetch(account)
+        self.assertEqual(len(mails), 1)
+        server.select_imap_folder.assert_called_once_with(self.ordinary)
+
+        transport = ScriptedIMAP("inbox")
+        token = _synthetic_intake.set(replace(_synthetic_intake.get(), open_imap_fixture=transport.connection))
+        try:
+            self.assertEqual(account._managed_imap_folder(_synthetic_intake.get()).folder_name, "inbox")
+            self.assertEqual(transport.commands, [b"CAPABILITY"])
+        finally:
+            _synthetic_intake.reset(token)
+
+    def _remove_inbox_reservation(self, account):
+        frappe.db.rollback()
+        frappe.db.sql(
+            "DELETE FROM telectro_managed_folder_reservation WHERE account_key = %s AND folder = %s",
+            (reservation._keys(account)[0], b"INBOX"),
+        )
+        self.commit()
+        self.assertFalse(reservation.reserved_folders(account))
+
+    def test_r1_reservation_cannot_overtake_an_existing_native_fetch(self):
+        fetching = Event()
+        allow_native_finish = Event()
+        inserting = Event()
+        reserved = Event()
+        name = self.account.name
+        server = Mock()
+        server.settings = {}
+        server.select_imap_folder.return_value = True
+        server.get_messages.return_value = {}
+
+        def native_connect(*args, **kwargs):
+            fetching.set()
+            if not allow_native_finish.wait(10):
+                raise TimeoutError("Native fixture was not released")
+            return server
+
+        def native_worker():
+            frappe.init(site="frontend", sites_path=".")
+            frappe.connect()
+            try:
+                frappe.get_doc("Email Account", name).get_inbound_mails()
+                frappe.db.commit()
+            finally:
+                frappe.destroy()
+
+        def reservation_worker():
+            frappe.init(site="frontend", sites_path=".")
+            frappe.connect()
+            try:
+                account = frappe.get_doc("Email Account", name)
+                inserting.set()
+                reservation.reserve_folder(account, self.folder)
+                frappe.db.commit()
+                reserved.set()
+            finally:
+                frappe.destroy()
+
+        with (
+            patch.object(type(self.account), "get_incoming_server", side_effect=native_connect),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            native = pool.submit(native_worker)
+            try:
+                self.assertTrue(fetching.wait(5))
+                writer = pool.submit(reservation_worker)
+                self.assertTrue(inserting.wait(5))
+                self.assertFalse(reserved.wait(0.25), "Reservation committed during an existing native fetch")
+            finally:
+                allow_native_finish.set()
+            native.result(timeout=10)
+            writer.result(timeout=10)
+        self.assertTrue(reserved.is_set())
+        mails, _, server = self._native_fetch(frappe.get_doc("Email Account", name))
+        self.assertEqual(len(mails), 1)
+        server.select_imap_folder.assert_called_once_with(self.ordinary)
+
+    def test_r1_broader_native_operations_stop_before_connection(self):
+        reservation.reserve_folder(self.account, self.folder)
+        self.commit()
+        for settings in (
+            {"use_imap": 0, "service": None},
+            {"use_imap": 1, "service": "Frappe Mail"},
+            {"use_imap": 1, "service": None},
+        ):
+            with self.subTest(settings=settings):
+                frappe.db.set_value("Email Account", self.account.name, dict(settings))
+                if settings["use_imap"] and not settings["service"]:
+                    frappe.db.set_value("IMAP Folder", self.account.imap_folder[1].name,
+                                        "folder_name", 'Unsafe "wire" name')
+                self.commit()
+                account = frappe.get_doc("Email Account", self.account.name)
+                with (
+                    patch.object(type(account), "get_incoming_server", autospec=True) as native,
+                    patch.object(type(account), "get_frappe_mail_client", create=True) as broad,
+                    self.assertRaises(reservation.ManagedFolderConfigurationError) as failure,
+                ):
+                    account.receive()
+                error = str(failure.exception)
+                self.assertIn("reserved", error)
+                self.assertNotIn(self.folder, error)
+                self.assertNotIn(self.address, error)
+                native.assert_not_called()
+                broad.assert_not_called()
+
+
 class TestManagedIMAP(StructuredEmailIntakeFixture):
     def setUp(self):
         super().setUp()
@@ -134,6 +387,7 @@ class TestManagedIMAP(StructuredEmailIntakeFixture):
         self.folder = f"Synthetic Requests {self.key}"
         self.transport = ScriptedIMAP(self.folder)
         token = configure_fixture(self.account, self.folder, self.transport)
+        self.commit()
         self.addCleanup(_synthetic_intake.reset, token)
 
     def tearDown(self):
@@ -155,6 +409,7 @@ class TestManagedIMAP(StructuredEmailIntakeFixture):
             (self.account.name, self.folder),
         ))
         self.assertFalse(store.fetch_exceptions(self.account.name, self.folder))
+        self.assertNotIn(self.folder, reservation.reserved_folders(self.account))
         super().tearDown()
 
     def _identity(self, uid=10, epoch=42):
@@ -193,18 +448,18 @@ class TestManagedIMAP(StructuredEmailIntakeFixture):
                 self.account.receive()
             finally:
                 _synthetic_intake.reset(token)
-            self.assertEqual(native_folders[-1], [self.folder, other])
+            self.assertEqual(native_folders[-1], [other])
 
             token = _synthetic_intake.set(replace(facts, receiving=(self.account.name, self.folder.lower())))
             try:
                 with self.assertRaisesRegex(store.ManagedIMAPError, "exact account and folder"):
-                    self.account.receive()
+                    self.account.receive_managed_imap()
             finally:
                 _synthetic_intake.reset(token)
             token = _synthetic_intake.set(replace(facts, open_imap_fixture=None))
             try:
                 with self.assertRaisesRegex(store.ManagedIMAPError, "configured reader"):
-                    self.account.receive()
+                    self.account.receive_managed_imap()
             finally:
                 _synthetic_intake.reset(token)
             self.assertEqual(len(native_folders), 2)
@@ -228,7 +483,7 @@ class TestManagedIMAP(StructuredEmailIntakeFixture):
                     self.account.receive_managed_imap(retry=self._identity(uid=11))
                 with self.assertRaisesRegex(frappe.PermissionError, "Structured email intake is disabled"):
                     managed_imap_intake.receive_captured(
-                        self.account.name, self.folder, limit=1, open_client=self.transport.connection,
+                        self.account, self.folder, limit=1, open_client=self.transport.connection,
                         process=mail.process, clean_transaction=lambda: True,
                     )
                 with self.assertRaisesRegex(frappe.PermissionError, "Structured email intake is disabled"):
@@ -253,7 +508,7 @@ class TestManagedIMAP(StructuredEmailIntakeFixture):
                 ):
                     pull_from_email_account(account.name)
                     pull_pilot_inboxes.run()
-                self.assertEqual(native.call_count, 2)
+                native.assert_not_called()
                 breadcrumb.assert_any_call("processed_total", 0)
                 self.assertEqual(self._received(mid), [])
                 self.assertIsNone(store.load(identity.key).receipt)
@@ -261,6 +516,39 @@ class TestManagedIMAP(StructuredEmailIntakeFixture):
                 self.assertEqual(self.transport.commands, commands)
             finally:
                 _synthetic_intake.reset(token)
+
+    def test_r1_mixed_reserved_mailbox_stays_untouched_after_scope_removed(self):
+        _, processed_raw = self._mime()
+        _, captured_raw = self._mime()
+        _, exceptional_raw = self._mime()
+        uncaptured_mid, uncaptured_raw = self._mime()
+        self.transport.messages = {10: processed_raw}
+        self.assertEqual(self._receive(1), 1)
+        processed = store.load(self._identity().key)
+        capture = self._stage(captured_raw, uid=11)
+        exception = self._identity(uid=12)
+        store.record_fetch_exception(exception, "incomplete_mime")
+        self.commit()
+        self.transport.messages.update({11: captured_raw, 12: exceptional_raw, 13: uncaptured_raw})
+        self.transport.seen.add(10)
+        before = (self.transport.commands[:], dict(self.transport.messages), set(self.transport.seen))
+        before_exceptions = self._exceptions()
+        token = _synthetic_intake.set(None)
+        try:
+            with patch.object(type(self.account), "get_incoming_server", autospec=True) as native:
+                self.assertEqual(self.account.get_inbound_mails(), [])
+                self.account.receive()
+                native.assert_not_called()
+            self.assertEqual(self.account.receive_managed_imap(), 0)
+            with self.assertRaisesRegex(store.ManagedIMAPError, "enabled enrolled folder"):
+                self.account.receive_managed_imap(retry=exception)
+            self.assertEqual(before, (self.transport.commands, self.transport.messages, self.transport.seen))
+            self.assertEqual(store.load(self._identity().key), processed)
+            self.assertIsNone(store.load(capture.key).receipt)
+            self.assertEqual(self._exceptions(), before_exceptions)
+            self.assertFalse(self._received(uncaptured_mid))
+        finally:
+            _synthetic_intake.reset(token)
 
     def test_fetch_cap_exact_mime_seen_and_durable_progress(self):
         first_mid, first = self._mime()
