@@ -420,6 +420,7 @@ doc_events.setdefault("DocShare", {})
 # missing, or reordered Timesheet handlers.
 override_doctype_class = dict(globals().get("override_doctype_class") or {})
 override_doctype_class["Email Account"] = "telephony.structured_email_intake.TelectroEmailAccount"
+override_doctype_class["Email Queue"] = "telephony.managed_email_queue.TelectroEmailQueue"
 override_doctype_class.setdefault(
     "Timesheet", "telephony.time_booking_timesheet_controller.TelectroBookingTimesheet"
 )
@@ -650,6 +651,7 @@ if TELECTRO_RULE_DEBUG_COMMENTS:
 # ✅ Whitelisted method overrides (must exist at module level)
 override_whitelisted_methods = dict(globals().get("override_whitelisted_methods") or {})
 override_whitelisted_methods.update({
+    "frappe.email.doctype.email_queue.email_queue.bulk_retry": "telephony.managed_email_queue.bulk_retry",
     "frappe.desk.desktop.get_desktop_page": "telephony.commercial_reporting.get_desktop_page",
 
     "frappe.desk.form.assign_to.add": "telephony.overrides.assign_to.add",

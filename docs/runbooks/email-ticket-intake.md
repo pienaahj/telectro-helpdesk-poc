@@ -466,6 +466,47 @@ sender-controlled headers and made available when the captured message is
 reprocessed without another mailbox fetch. Actual grants, entitlements,
 account/folder enrolment and outbound delivery require separate approval.
 
+## Controlled delivery and confirmed reply anchors
+
+A.12.9D/E uses one native Email Queue record per eligible held intent.
+The queue holds one frozen MIME payload with one recipient. Native
+workers and administrative send, retry and cleanup paths preserve the
+managed binding. Pending managed queues are parked in native `Error`
+status so native workers skip them. The private Managed Email Delivery
+record carries the actual lifecycle state. Older clarification drafts
+without a triggering receipt and revision remain held.
+
+Before binding and again before initiating a send, the controlled path
+checks current representation, delegation, Campus, entitlement,
+disclosure and intent eligibility. A clarification must still match the
+pending revision and remain necessary. The final authorization point is
+the commit that records `In Flight` under the pending, authority and
+intent locks. A revocation or supersession committed first can stop
+the send. A later change cannot recall an authorized attempt. No
+business transaction holds these locks during transmission.
+
+The durable attempt state distinguishes queued, definite pre-acceptance
+failure, accepted and ambiguous outcomes. An unresolved `In Flight`
+attempt is also held for reconciliation, including after worker loss.
+Definite failure requires an explicit controlled retry with fresh
+authorization. Ambiguous and interrupted attempts cannot be retried by
+either the controlled worker or native resend. Provider acceptance is
+transport evidence and the recipient's final delivery remains unknown.
+
+Only confirmed acceptance of the matching wire Message-ID and MIME hash
+creates a native sent Communication and a trusted reply anchor.
+EMAIL-02 anchors refer to the private pending intake and frozen revision.
+EMAIL-03 anchors refer to the actual Ticket and its Customer
+Communication audience. A reply must still pass exact receiving scope,
+message-bound sender authentication and current authority checks.
+Unknown, unconfirmed and conflicting thread references stay private.
+
+The DEV path uses a fictional sender, reply route and scripted transport.
+Live dispatch remains off. A.12.9F requires separate approval for an
+isolated mailbox and SMTP sink. Activation also requires approved
+sending identity, reply route, provider trust, retry policy,
+reconciliation procedure and owner, and evidence retention policy.
+
 ## Scope and current boundary
 
 A valid inbound ticket currently aims to preserve enough information to:

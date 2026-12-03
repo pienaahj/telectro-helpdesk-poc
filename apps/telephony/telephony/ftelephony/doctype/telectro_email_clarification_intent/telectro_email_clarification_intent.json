@@ -11,7 +11,9 @@
     "template_version",
     "rendered_subject",
     "rendered_body",
-    "status"
+    "status",
+    "inbound_receipt",
+    "thread_revision"
   ],
   "fields": [
     {
@@ -67,6 +69,19 @@
       "options": "Held\nSuperseded",
       "default": "Held",
       "reqd": 1
+    },
+    {
+      "fieldname": "inbound_receipt",
+      "label": "Inbound Receipt",
+      "fieldtype": "Link",
+      "read_only": 1,
+      "options": "TELECTRO Inbound Email Receipt"
+    },
+    {
+      "fieldname": "thread_revision",
+      "label": "Thread Revision",
+      "fieldtype": "Int",
+      "read_only": 1
     }
   ],
   "index_web_pages_for_search": 0,

@@ -14,6 +14,8 @@ from unittest.mock import patch
 
 import frappe
 from frappe.email.receive import InboundMail
+from frappe.email.doctype.email_queue.email_queue import EmailQueue, send_now
+from frappe.email import queue as native_queue
 from frappe.model.base_document import get_controller
 from frappe.search.sqlite_search import SQLiteSearch
 from frappe.utils.response import build_response, download_private_file
@@ -29,9 +31,10 @@ from telephony.email01_validation import ServiceEntitlement, VerifiedSender
 from telephony.email02_clarification import INTENT_DOCTYPE
 from telephony.email03_acknowledgement import INTENT_DOCTYPE as ACK_INTENT
 from telephony.email03_acknowledgement import capture_acknowledgement
-from telephony.email_intake_receipts import RECEIPT, reserve_receipt
+from telephony.email_intake_receipts import RECEIPT, message_id, reserve_receipt
 from telephony import customer_ticket_api_guard, structured_email_intake
-from telephony import managed_imap_capture as imap_capture
+from telephony import managed_email_delivery as delivery, managed_imap_capture as imap_capture
+from telephony.managed_email_queue import bulk_retry
 from telephony.jobs import pull_pilot_inboxes
 from telephony.managed_ticket_classification import eligible_destination
 from telephony.managed_ticket_evidence import download_submission_attachment
@@ -502,6 +505,377 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         finally:
             frappe.set_user("Administrator")
 
+    def _start_delivery(self):
+        self._start_email_authority()
+        self._authority_rule("Service", area="CCTV")
+        self.disclosure = self._authority_rule("Disclosure", address=self.sender)
+        self.transmissions = []
+        self.wire_outcome = "Accepted"
+
+        def transmit(sender, recipient, wire):
+            msg = BytesParser(policy=policy.default).parsebytes(wire)
+            self.transmissions.append((sender, recipient, wire))
+            if self.wire_outcome == "Exception":
+                raise ConnectionError("Synthetic connection loss")
+            return delivery.TransportResult(self.wire_outcome, message_id(str(msg["Message-ID"])), sha256(wire).hexdigest())
+
+        self.dispatch = delivery.SyntheticDelivery(
+            (self.account.name, self.authority_server.folder), "support@example.invalid", "replies@example.invalid", transmit,
+        )
+        token = delivery.synthetic_delivery.set(self.dispatch)
+        self.addCleanup(delivery.synthetic_delivery.reset, token)
+
+    def _make_outbound_intent(self, *, complete=False):
+        mid, pending, _ = self._authorized_message(submitted=body(
+            customer=self.relationship.customer_labels[0], business_impact="Camera outage." if complete else "",
+        ))
+        doctype = ACK_INTENT if complete else INTENT_DOCTYPE
+        return mid, pending, frappe.get_doc(doctype, {"pending_intake": pending.name})
+
+    def _bind_delivery(self, intent):
+        name = delivery.bind_queue(intent.doctype, intent.name)
+        self.commit()
+        return frappe.get_doc(delivery.DELIVERY, {"queue_name": name})
+
+    def _send_delivery(self, binding, **options):
+        with patch.object(frappe.db, "commit", side_effect=self.commit):
+            return delivery.deliver(binding.queue_name, **options)
+
+    def test_controlled_delivery_frozen_native_queue_and_default_off(self):
+        self._start_delivery()
+        _, pending, intent = self._make_outbound_intent()
+        binding = self._bind_delivery(intent)
+        self.assertEqual(self._bind_delivery(intent).queue_name, binding.queue_name)
+        queue = frappe.get_doc("Email Queue", binding.queue_name)
+        self.assertEqual(queue.status, "Error")
+        self.assertFalse(queue.communication)
+        mime = BytesParser(policy=policy.default).parsebytes(queue.message.encode())
+        self.assertEqual(str(mime["Subject"]), intent.rendered_subject)
+        self.assertEqual(mime.get_content().replace("\r\n", "\n").rstrip("\n"), intent.rendered_body)
+        self.assertEqual(str(mime["To"]), self.sender)
+        self.assertFalse(mime["Cc"])
+        self.assertFalse(mime["Bcc"])
+        self.assertFalse(list(mime.iter_attachments()))
+        self.assertEqual(binding.thread_revision, intent.thread_revision)
+        self.assertEqual(binding.pending_intake, pending.name)
+
+        token = delivery.synthetic_delivery.set(None)
+        try:
+            with self.assertRaises(frappe.PermissionError):
+                delivery.deliver(queue.name)
+            with self.assertRaises(frappe.PermissionError):
+                delivery.bind_queue(intent.doctype, intent.name)
+            queue.send(force_send=True)
+        finally:
+            delivery.synthetic_delivery.reset(token)
+        self.assertFalse(self.transmissions)
+
+    def test_controlled_delivery_native_manual_and_worker_paths_cannot_send(self):
+        self._start_delivery()
+        _, _, intent = self._make_outbound_intent()
+        binding = self._bind_delivery(intent)
+        queue = frappe.get_doc("Email Queue", binding.queue_name)
+        with (
+            patch.object(EmailQueue, "send", autospec=True) as ordinary_send,
+            patch.object(native_queue, "get_queue", return_value=[frappe._dict(name=queue.name)]),
+        ):
+            send_now(queue.name, force_send=True)
+            queue.send(force_send=True)
+            bulk_retry([queue.name])
+            native_queue.flush()
+            ordinary_send.assert_not_called()
+        self.assertEqual(queue.reload().status, "Error")
+        for invalid in (
+            queue.retry_sending,
+            lambda: queue.get_duplicate([self.sender]),
+            lambda: queue.db_set("status", "Not Sent"),
+            lambda: frappe.delete_doc("Email Queue", queue.name),
+        ):
+            with self.assertRaises(frappe.PermissionError):
+                invalid()
+        frappe.db.rollback()
+        self.assertFalse(self.transmissions)
+
+        ordinary = frappe.new_doc("Email Queue")
+        with patch.object(EmailQueue, "send", autospec=True) as native:
+            ordinary.send(force_send=True)
+            native.assert_called_once_with(ordinary, smtp_server_instance=None, force_send=True)
+
+    def test_controlled_delivery_concurrent_binding_and_workers(self):
+        self._start_delivery()
+        _, _, intent = self._make_outbound_intent()
+        site = frappe.local.site
+        scope = self.dispatch
+
+        def independent(start, function):
+            frappe.init(site=site, sites_path=".")
+            frappe.connect()
+            token = delivery.synthetic_delivery.set(scope)
+            try:
+                start.wait(timeout=10)
+                value = function()
+                frappe.db.commit()
+                return value
+            finally:
+                delivery.synthetic_delivery.reset(token)
+                frappe.destroy()
+
+        def race(function):
+            start = Barrier(2)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                return [future.result(timeout=20) for future in
+                        [pool.submit(independent, start, function) for _ in range(2)]]
+
+        queues = race(lambda: delivery.bind_queue(intent.doctype, intent.name))
+        self.assertEqual(queues[0], queues[1])
+        frappe.db.rollback()
+        self.assertEqual(frappe.db.count(delivery.DELIVERY, {"intent_name": intent.name}), 1)
+        result = race(lambda: delivery.deliver(queues[0]))
+        self.assertTrue(all(state in {"Accepted", "In Flight"} for state in result))
+        self.assertEqual(len(self.transmissions), 1)
+        frappe.db.rollback()
+        self.assertEqual(frappe.db.get_value(delivery.DELIVERY, {"queue_name": queues[0]}, "attempt_count"), 1)
+
+    def test_controlled_delivery_definite_failure_and_ambiguity(self):
+        self._start_delivery()
+        _, _, intent = self._make_outbound_intent()
+        binding = self._bind_delivery(intent)
+        self.wire_outcome = "Failed"
+        self.assertEqual(self._send_delivery(binding), "Failed")
+        self.assertEqual(self._send_delivery(binding), "Failed")
+        self.assertEqual(len(self.transmissions), 1)
+        self.wire_outcome = "Exception"
+        self.assertEqual(self._send_delivery(binding, retry_definite=True), "Ambiguous")
+        self.assertEqual(self._send_delivery(binding, retry_definite=True), "Ambiguous")
+        self.assertEqual(len(self.transmissions), 2)
+        binding.reload()
+        self.assertFalse(binding.actual_message_id)
+        self.assertFalse(binding.communication)
+        self.assertEqual(binding.attempt_count, 2)
+
+    def test_controlled_delivery_after_acceptance_recording_crash_is_held(self):
+        self._start_delivery()
+        _, _, intent = self._make_outbound_intent()
+        binding = self._bind_delivery(intent)
+        with patch.object(delivery, "_record_outcome", side_effect=RuntimeError("Synthetic worker interruption")):
+            with self.assertRaisesRegex(RuntimeError, "interruption"):
+                self._send_delivery(binding)
+        self.assertEqual(binding.reload().state, "In Flight")
+        self.assertFalse(binding.communication)
+        self.assertEqual(self._send_delivery(binding, retry_definite=True), "In Flight")
+        self.assertEqual(len(self.transmissions), 1)
+        _, reply, _ = self._authorized_message(reply_to=binding.message_id, submitted="Business Impact: Camera outage.")
+        self.assertEqual(reply.processing_state, "Private Review")
+
+    def test_controlled_delivery_linearizes_before_transport_and_later_revocation(self):
+        self._start_delivery()
+        _, _, intent = self._make_outbound_intent()
+        binding = self._bind_delivery(intent)
+        site = frappe.local.site
+        transmit = self.dispatch.transmit
+
+        def revoke():
+            frappe.init(site=site, sites_path=".")
+            frappe.connect()
+            try:
+                durable = frappe.db.get_value(delivery.DELIVERY, binding.name, ["state", "attempt_token"], as_dict=True)
+                self.assertEqual(durable.state, "In Flight")
+                self.assertTrue(durable.attempt_token)
+                rule = frappe.get_doc(RULE, self.disclosure.name)
+                rule.decision = "Deny"
+                rule.save()
+                frappe.db.commit()
+            finally:
+                frappe.destroy()
+
+        def after_authorization(*args):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(revoke).result(timeout=10)
+            return transmit(*args)
+
+        token = delivery.synthetic_delivery.set(replace(self.dispatch, transmit=after_authorization))
+        try:
+            self.assertEqual(self._send_delivery(binding), "Accepted")
+        finally:
+            delivery.synthetic_delivery.reset(token)
+        self.assertEqual(self._send_delivery(binding, retry_definite=True), "Accepted")
+        self.assertEqual(len(self.transmissions), 1)
+
+    def test_controlled_delivery_queue_and_attempt_evidence_are_private(self):
+        self._start_delivery()
+        _, _, intent = self._make_outbound_intent()
+        binding = self._bind_delivery(intent)
+        queue = frappe.get_doc("Email Queue", binding.queue_name)
+        frappe.set_user("Guest")
+        try:
+            self.assertFalse(frappe.has_permission(delivery.DELIVERY, doc=binding, ptype="read"))
+            self.assertFalse(frappe.has_permission("Email Queue", doc=queue, ptype="read"))
+        finally:
+            frappe.set_user("Administrator")
+        with self.assertRaises(frappe.PermissionError):
+            binding.db_set("state", "Accepted")
+        frappe.db.rollback()
+
+        # Exercise housekeeping on aged fixture records and roll it back.
+        ordinary = EmailQueue.new({"recipients": [self.sender], "status": "Error"}, ignore_permissions=True)
+        for name in (queue.name, ordinary.name):
+            frappe.db.set_value("Email Queue", name, "modified", "1970-01-01", update_modified=False)
+            frappe.db.set_value("Email Queue Recipient", {"parent": name}, "modified", "1970-01-01",
+                                update_modified=False)
+        try:
+            queue.clear_old_logs(days=20000)
+            self.assertTrue(frappe.db.exists("Email Queue", queue.name))
+            self.assertTrue(frappe.db.exists("Email Queue Recipient", {"parent": queue.name}))
+            self.assertFalse(frappe.db.exists("Email Queue", ordinary.name))
+            self.assertFalse(frappe.db.exists("Email Queue Recipient", {"parent": ordinary.name}))
+        finally:
+            frappe.db.rollback()
+
+    def test_controlled_delivery_revocation_and_supersession_block_after_binding(self):
+        self._start_delivery()
+        mid, original, intent = self._make_outbound_intent()
+        binding = self._bind_delivery(intent)
+        self.disclosure.decision = "Deny"
+        self.disclosure.save()
+        self.commit()
+        with self.assertRaises(frappe.PermissionError):
+            self._send_delivery(binding)
+        self.disclosure.decision = "Allow"
+        self.disclosure.save()
+        self.commit()
+        _, promoted, _ = self._authorized_message(reply_to=mid, submitted="Business Impact: Camera outage.")
+        self.assertEqual(promoted.name, original.name)
+        self.assertTrue(promoted.promoted_ticket)
+        self.assertEqual(intent.reload().status, "Superseded")
+        with self.assertRaises(frappe.PermissionError):
+            self._send_delivery(binding)
+        self.assertFalse(self.transmissions)
+
+    def test_controlled_delivery_holds_conflicting_transport_identity(self):
+        self._start_delivery()
+        _, pending, intent = self._make_outbound_intent()
+        binding = self._bind_delivery(intent)
+        transmit = self.dispatch.transmit
+
+        def wrong_identity(*args):
+            actual = transmit(*args)
+            return replace(actual, message_id="another@example.invalid")
+
+        token = delivery.synthetic_delivery.set(replace(self.dispatch, transmit=wrong_identity))
+        try:
+            self.assertEqual(self._send_delivery(binding), "Ambiguous")
+        finally:
+            delivery.synthetic_delivery.reset(token)
+        self.assertFalse(binding.reload().actual_message_id)
+        self.assertFalse(binding.communication)
+        _, isolated, receipt = self._authorized_message(reply_to=binding.message_id, submitted="Business Impact: Outage.")
+        self.assertNotEqual(isolated.name, pending.name)
+        self.assertEqual(receipt.disposition, "Private Evidence")
+
+    def test_confirmed_anchor_contains_wrong_campus_and_unauthorized_delegate(self):
+        self._start_delivery()
+        first = self._authority_campus("First")
+        second = self._authority_campus("Second")
+        address = f"{self.key}-scope@intake.example.invalid"
+        self._authority_rule("Delegate", address=address, campus=first.name)
+        self._authority_rule("Disclosure", address=address, campus=first.name)
+        _, pending, _ = self._authorized_message(author=address, submitted=body(
+            customer=self.relationship.customer_labels[0], location=first.location_name,
+        ))
+        self.assertEqual(pending.processing_state, "Promoted")
+        self.assertEqual(json.loads(pending.validation_payload)["established_authority"]["campus"], first.name)
+        binding = self._bind_delivery(self._acknowledgement(pending.name))
+        self.assertEqual(self._send_delivery(binding), "Accepted")
+
+        _, _, denied = self._authorized_message(
+            author=self.sender, reply_to=binding.message_id, submitted="I can see the original request.",
+        )
+        self.assertEqual(denied.disposition, "Private Evidence")
+
+        # The same recipient remains authenticated but lacks authority for
+        # a Ticket whose Campus moved after acknowledgement.
+        frappe.db.set_value("HD Ticket", pending.promoted_ticket, "custom_site_group", second.name)
+        self.commit()
+        _, isolated, denied = self._authorized_message(
+            author=address, reply_to=binding.message_id, submitted="I can see the original request.",
+        )
+        self.assertNotEqual(isolated.name, pending.name)
+        self.assertEqual(denied.disposition, "Private Evidence")
+
+    def test_confirmed_reply_clarifies_once_then_joins_acknowledged_ticket(self):
+        self._start_delivery()
+        _, original, intent = self._make_outbound_intent()
+        clarification = self._bind_delivery(intent)
+        self.assertEqual(self._send_delivery(clarification), "Accepted")
+        self.assertEqual(self._send_delivery(clarification), "Accepted")
+        self.assertEqual(len(self.transmissions), 1)
+        clarification.reload()
+        wire = self.transmissions[0][2]
+        actual = message_id(str(BytesParser(policy=policy.default).parsebytes(wire)["Message-ID"]))
+        self.assertEqual((clarification.actual_message_id, clarification.actual_fingerprint), (actual, sha256(wire).hexdigest()))
+        self.assertEqual(frappe.db.get_value("Communication", clarification.communication, "reference_name"), original.name)
+
+        _, promoted, receipt = self._authorized_message(reply_to=actual, submitted="Business Impact: Camera outage.")
+        self.assertEqual(promoted.name, original.name)
+        ticket = str(promoted.promoted_ticket)
+        self.assertEqual(self._ticket_names(), [ticket])
+        self.assertEqual(intent.reload().status, "Superseded")
+        self.assertEqual(receipt.disposition, "Authorized Reply")
+        acknowledgement = self._bind_delivery(self._acknowledgement(promoted.name))
+        self.assertEqual(self._send_delivery(acknowledgement), "Accepted")
+        acknowledgement.reload()
+        sent = frappe.get_doc("Communication", acknowledgement.communication)
+        self.assertEqual((sent.reference_doctype, sent.reference_name, sent.custom_telectro_audience),
+                         ("HD Ticket", ticket, "Customer"))
+        _, joined, response = self._authorized_message(
+            reply_to=acknowledgement.actual_message_id, submitted="Thank you.", subject=f"Re: {sent.subject}",
+        )
+        self.assertEqual(joined.name, original.name)
+        self.assertEqual(response.disposition, "Authorized Ticket Reply")
+        self.assertEqual(frappe.db.get_value("Communication", response.communication, "reference_name"), ticket)
+        self.assertEqual(self._ticket_names(), [ticket])
+
+        old_uid = self.counter
+        uid = old_uid + 1
+        raw = self.authority_server.messages[old_uid]
+        identity = imap_capture.TransportIdentity(self.account.name, self.authority_server.folder, 42, uid)
+        digest = sha256(raw).hexdigest()
+        self.authority_evidence[(identity, digest)] = SenderAuthentication(identity, digest, self.sender)
+        self.authority_server.messages[uid] = raw
+        with delivery_containment(), patch.object(frappe.db, "commit", side_effect=self.commit):
+            self.account.receive()
+        self.assertEqual(imap_capture.load(identity.key).receipt, response.name)
+        self.assertEqual(self._ticket_names(), [ticket])
+
+    def test_unconfirmed_outbound_anchor_and_unauthorized_reply_are_private(self):
+        self._start_delivery()
+        _, pending, intent = self._make_outbound_intent()
+        binding = self._bind_delivery(intent)
+        for state in ("Queued", "Failed", "Ambiguous"):
+            if state != "Queued":
+                self.wire_outcome = state
+                self.assertEqual(self._send_delivery(binding, retry_definite=True), state)
+            _, isolated, receipt = self._authorized_message(reply_to=binding.message_id, submitted="Business Impact: Outage.")
+            self.assertNotEqual(isolated.name, pending.name)
+            self.assertEqual(receipt.disposition, "Private Evidence")
+
+        _, promoted, _ = self._make_outbound_intent(complete=True)
+        ack = self._bind_delivery(self._acknowledgement(promoted.name))
+        self.wire_outcome = "Accepted"
+        self.assertEqual(self._send_delivery(ack), "Accepted")
+        _, _, denied = self._authorized_message(reply_to=ack.message_id, authenticated=False, submitted="Hello.")
+        self.assertEqual(denied.disposition, "Private Evidence")
+        _, _, conflict = self._authorized_message(reply_to=ack.message_id, submitted="Hello.",
+                                                   headers={"References": f"<{binding.message_id}>"})
+        self.assertEqual(conflict.disposition, "Private Evidence")
+        _, _, wrong = self._authorized_message(reply_to=ack.message_id, author="unrelated@example.invalid", submitted="Hello.")
+        self.assertEqual(wrong.disposition, "Private Evidence")
+        self.disclosure.decision = "Deny"
+        self.disclosure.save()
+        self.commit()
+        _, _, revoked = self._authorized_message(reply_to=ack.message_id, submitted="Hello.")
+        self.assertEqual(revoked.disposition, "Private Evidence")
+
     def test_initial_acknowledgement_exact_frozen_payload_and_replay(self):
         _, raw = self._message(headers={"Reply-To": "unverified@example.invalid", "Cc": "cc@example.invalid"})
         before = self._managed_counts()
@@ -755,11 +1129,21 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         frappe.db.rollback()
         communications = frappe.get_all("Communication", filters={
             "message_id": ["like", f"{self.key}-%"],
-        }, fields=["name", "reference_name"])
+        }, fields=["name", "reference_name", "reference_doctype"])
         receipts = frappe.get_all(RECEIPT, filters={
             "communication": ["in", [row.name for row in communications]],
         }, fields=["name", "pending_intake", "communication"]) if communications else []
-        pendings = {row.pending_intake for row in receipts}
+        pendings = {row.pending_intake for row in receipts} | {
+            row.reference_name for row in communications if row.reference_doctype == PENDING_INTAKE
+        }
+        for binding in frappe.get_all(delivery.DELIVERY, filters={"pending_intake": ["in", list(pendings)]},
+                                      fields=["name", "queue_name", "communication"]) if pendings and frappe.db.exists("DocType", delivery.DELIVERY) else ():
+            frappe.db.delete(delivery.DELIVERY, {"name": binding.name})
+            frappe.db.delete("Email Queue Recipient", {"parent": binding.queue_name})
+            frappe.db.delete("Email Queue", {"name": binding.queue_name})
+            if binding.communication:
+                comm = frappe.get_doc("Communication", binding.communication)
+                communications.append(frappe._dict(name=comm.name, reference_name=comm.reference_name))
         tickets = {
             str(name) for name in frappe.get_all("HD Ticket", filters={"raised_by": self.sender}, pluck="name")
         }
@@ -767,14 +1151,22 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             str(ticket) for name in pendings
             if (ticket := frappe.db.get_value(PENDING_INTAKE, name, "promoted_ticket"))
         )
+        evidence_names = {row.name for row in communications}
+        for kind, names in ((PENDING_INTAKE, pendings), ("HD Ticket", tickets)):
+            if names:
+                for row in frappe.get_all("Communication", filters={
+                    "sender": "support@example.invalid", "sent_or_received": "Sent",
+                    "reference_doctype": kind, "reference_name": ["in", list(names)],
+                }, fields=["name", "reference_name"]):
+                    if row.name not in evidence_names:
+                        communications.append(row)
         for name in pendings:
-            for intent in frappe.get_all(ACK_INTENT, filters={"pending_intake": name}, pluck="name"):
-                frappe.delete_doc(ACK_INTENT, intent, ignore_permissions=True)
+            for kind in (ACK_INTENT, INTENT_DOCTYPE):
+                for intent in frappe.get_all(kind, filters={"pending_intake": name}, pluck="name"):
+                    frappe.delete_doc(kind, intent, ignore_permissions=True)
         for row in receipts:
             frappe.delete_doc(RECEIPT, row.name, ignore_permissions=True)
         for name in pendings:
-            for intent in frappe.get_all(INTENT_DOCTYPE, filters={"pending_intake": name}, pluck="name"):
-                frappe.delete_doc(INTENT_DOCTYPE, intent, ignore_permissions=True)
             frappe.db.set_value(PENDING_INTAKE, name, {"original_communication": None, "promoted_ticket": None})
         for row in communications:
             frappe.db.set_value("Communication", row.name, "in_reply_to", None)

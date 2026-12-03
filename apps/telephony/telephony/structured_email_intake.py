@@ -527,6 +527,12 @@ class PendingIntakeMail(TicketInboundMail):
         facts, sender, authority = self._load_authority(facts, sender, address)
         if not can_join(pending, previous, facts, sender) or is_automated(self, include_echo=False):
             return self._hold(receipt, "thread_authority_unresolved")
+        if thread.outbound_recipient and (
+            not authority or sender.address != thread.outbound_recipient
+            or not authority.allows_disclosure((previous.get("established_authority") or {}).get("campus"))
+            or (thread.outbound_ticket and not _matches_ticket_identity(pending.promoted_ticket, thread.outbound_ticket))
+        ):
+            return self._hold(receipt, "outbound_anchor_authority_unresolved")
         original_scope = None
         if authority is not None:
             original = self._current_thread_authority(previous, authority)
@@ -702,10 +708,13 @@ class PendingIntakeMail(TicketInboundMail):
             record_promotion(pending, ticket)
         else:
             pending.save(ignore_permissions=True)
+        clarification_evidence = {"receipt": receipt.name, "revision": revision} if authority is not None else {}
         if previous:
-            finish_clarification(pending.name, actionable=bool(ready), recipient=facts.recipient, body=body)
+            finish_clarification(
+                pending.name, actionable=bool(ready), recipient=facts.recipient, body=body, **clarification_evidence,
+            )
         elif body:
-            capture_clarification(pending.name, facts.recipient, body)
+            capture_clarification(pending.name, facts.recipient, body, **clarification_evidence)
         if (
             ticket and sender and relationship
             and facts.acknowledgement_authority == (

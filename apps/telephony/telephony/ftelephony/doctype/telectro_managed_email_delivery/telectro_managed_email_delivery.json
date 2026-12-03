@@ -1,0 +1,174 @@
+{
+ "name": "TELECTRO Managed Email Delivery",
+ "doctype": "DocType",
+ "module": "FTelephony",
+ "engine": "InnoDB",
+ "autoname": "field:event_key",
+ "allow_rename": 0,
+ "index_web_pages_for_search": 0,
+ "field_order": [
+  "event_key",
+  "intent_doctype",
+  "intent_name",
+  "pending_intake",
+  "ticket",
+  "queue_name",
+  "recipient",
+  "message_id",
+  "mime_fingerprint",
+  "thread_revision",
+  "state",
+  "attempt_count",
+  "attempt_token",
+  "attempted_at",
+  "resolved_at",
+  "communication",
+  "actual_message_id",
+  "actual_fingerprint"
+ ],
+ "fields": [
+  {
+   "fieldname": "event_key",
+   "label": "Event Key",
+   "fieldtype": "Data",
+   "read_only": 1,
+   "length": 64,
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "intent_doctype",
+   "label": "Intent Doctype",
+   "fieldtype": "Link",
+   "read_only": 1,
+   "options": "DocType",
+   "reqd": 1
+  },
+  {
+   "fieldname": "intent_name",
+   "label": "Intent Name",
+   "fieldtype": "Dynamic Link",
+   "read_only": 1,
+   "options": "intent_doctype",
+   "reqd": 1
+  },
+  {
+   "fieldname": "pending_intake",
+   "label": "Pending Intake",
+   "fieldtype": "Link",
+   "read_only": 1,
+   "options": "TELECTRO Pending Email Intake",
+   "reqd": 1
+  },
+  {
+   "fieldname": "ticket",
+   "label": "Ticket",
+   "fieldtype": "Link",
+   "read_only": 1,
+   "options": "HD Ticket"
+  },
+  {
+   "fieldname": "queue_name",
+   "label": "Queue Name",
+   "fieldtype": "Link",
+   "read_only": 1,
+   "options": "Email Queue",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "recipient",
+   "label": "Recipient",
+   "fieldtype": "Data",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "message_id",
+   "label": "Message Id",
+   "fieldtype": "Data",
+   "read_only": 1,
+   "length": 140,
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "mime_fingerprint",
+   "label": "Mime Fingerprint",
+   "fieldtype": "Data",
+   "read_only": 1,
+   "length": 64,
+   "reqd": 1
+  },
+  {
+   "fieldname": "thread_revision",
+   "label": "Thread Revision",
+   "fieldtype": "Int",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "state",
+   "label": "State",
+   "fieldtype": "Select",
+   "read_only": 1,
+   "options": "Queued\nIn Flight\nFailed\nAmbiguous\nAccepted",
+   "reqd": 1
+  },
+  {
+   "fieldname": "attempt_count",
+   "label": "Attempt Count",
+   "fieldtype": "Int",
+   "read_only": 1
+  },
+  {
+   "fieldname": "attempt_token",
+   "label": "Attempt Token",
+   "fieldtype": "Data",
+   "read_only": 1,
+   "length": 32
+  },
+  {
+   "fieldname": "attempted_at",
+   "label": "Attempted At",
+   "fieldtype": "Datetime",
+   "read_only": 1
+  },
+  {
+   "fieldname": "resolved_at",
+   "label": "Resolved At",
+   "fieldtype": "Datetime",
+   "read_only": 1
+  },
+  {
+   "fieldname": "communication",
+   "label": "Communication",
+   "fieldtype": "Link",
+   "read_only": 1,
+   "options": "Communication",
+   "unique": 1
+  },
+  {
+   "fieldname": "actual_message_id",
+   "label": "Actual Message ID",
+   "fieldtype": "Data",
+   "read_only": 1,
+   "length": 140
+  },
+  {
+   "fieldname": "actual_fingerprint",
+   "label": "Actual MIME Fingerprint",
+   "fieldtype": "Data",
+   "read_only": 1,
+   "length": 64
+  }
+ ],
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1
+  }
+ ],
+ "actions": [],
+ "links": []
+}

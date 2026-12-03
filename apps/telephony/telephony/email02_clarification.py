@@ -84,7 +84,7 @@ def _event_key(pending_name):
     return hashlib.sha256(f"EMAIL-02:initial:{pending_name}".encode()).hexdigest()
 
 
-def finish_clarification(pending_name, *, actionable, recipient, body):
+def finish_clarification(pending_name, *, actionable, recipient, body, receipt=None, revision=None):
     """Preserve the first draft and supersede it under the caller's pending lock."""
     event = _event_key(pending_name)
     row = frappe.db.get_value(INTENT_DOCTYPE, event, ["pending_intake", "status"], as_dict=True, for_update=True)
@@ -94,10 +94,10 @@ def finish_clarification(pending_name, *, actionable, recipient, body):
         if actionable and row.status == "Held":
             frappe.db.set_value(INTENT_DOCTYPE, event, "status", "Superseded")
     elif body and not actionable:
-        capture_clarification(pending_name, recipient, body)
+        capture_clarification(pending_name, recipient, body, receipt=receipt, revision=revision)
 
 
-def capture_clarification(pending_name, recipient, body):
+def capture_clarification(pending_name, recipient, body, *, receipt=None, revision=None):
     event_key = _event_key(pending_name)
     identity = {
         "event_key": event_key,
@@ -107,6 +107,8 @@ def capture_clarification(pending_name, recipient, body):
         "rendered_subject": SUBJECT,
         "rendered_body": body,
     }
+    if receipt:
+        identity.update(inbound_receipt=receipt, thread_revision=revision)
 
     def verify(existing):
         if not existing or any(existing.get(key) != value for key, value in identity.items()):

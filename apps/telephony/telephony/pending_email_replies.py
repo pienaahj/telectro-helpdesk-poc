@@ -24,6 +24,8 @@ class Thread:
     parent: str | None = None
     revision: int = 0
     rejected: bool = False
+    outbound_recipient: str | None = None
+    outbound_ticket: str | None = None
 
 
 def find_thread(headers):
@@ -40,7 +42,10 @@ def find_thread(headers):
         "Communication", filters={"message_id": ["in", ids], "sent_or_received": "Received"},
         fields=["name", "message_id", "reference_doctype", "reference_name"],
     )
-    if not communications:
+    outbound = _outbound_bindings(ids)
+    if outbound is None:
+        return Thread(rejected=True)
+    if not communications and not outbound:
         return Thread(rejected=bool(invalid_chain))
     receipts = {
         row.communication: row for row in frappe.get_all(
@@ -48,7 +53,9 @@ def find_thread(headers):
             fields=["communication", "pending_intake", "disposition", "thread_revision"],
         )
     }
-    anchors = {}
+    anchors = {
+        row.message_id: (row.pending_intake, row.communication, row.thread_revision) for row in outbound
+    }
     unrelated = False
     for comm in communications:
         receipt = receipts.get(comm.name)
@@ -68,13 +75,51 @@ def find_thread(headers):
         anchors[comm.message_id] = anchor
     if not anchors:
         return Thread(rejected=bool(invalid_chain))
-    if invalid_chain or unrelated or len({anchor[0] for anchor in anchors.values()}) != 1:
+    recipients = {row.recipient for row in outbound}
+    tickets = {row.ticket for row in outbound if row.ticket}
+    if (
+        invalid_chain or unrelated or len({anchor[0] for anchor in anchors.values()}) != 1
+        or len(recipients) > 1 or len(tickets) > 1
+        or (outbound and set(ids) != anchors.keys())
+    ):
         return Thread(rejected=True)
     parent_id = message_id(parents[0]) if parents else None
     if parent_id and parent_id not in anchors:
         return Thread(rejected=True)
     pending, communication, revision = anchors[parent_id or next(mid for mid in reversed(ids) if mid in anchors)]
-    return Thread(pending, communication, revision)
+    return Thread(
+        pending, communication, revision, outbound_recipient=next(iter(recipients), None),
+        outbound_ticket=next(iter(tickets), None),
+    )
+
+
+def _outbound_bindings(ids):
+    from telephony.managed_email_delivery import ACKNOWLEDGEMENT, CLARIFICATION, DELIVERY
+
+    rows = frappe.db.get_values(DELIVERY, {"message_id": ["in", ids]}, [
+        "message_id", "actual_message_id", "mime_fingerprint", "actual_fingerprint",
+        "pending_intake", "ticket", "communication", "state", "thread_revision", "recipient", "intent_doctype",
+    ], as_dict=True, ignore=True)
+    for row in rows:
+        if (
+            row.state != "Accepted" or row.message_id not in ids or row.actual_message_id != row.message_id
+            or not row.actual_fingerprint or row.actual_fingerprint != row.mime_fingerprint
+            or not row.pending_intake or not row.communication or not row.recipient or not row.thread_revision
+            or row.intent_doctype not in (CLARIFICATION, ACKNOWLEDGEMENT)
+            or bool(row.ticket) != (row.intent_doctype == ACKNOWLEDGEMENT)
+        ):
+            return None
+        comm = frappe.db.get_value("Communication", row.communication, [
+            "message_id", "sent_or_received", "reference_doctype", "reference_name", "recipients",
+        ], as_dict=True)
+        if not comm or (
+            comm.message_id, comm.sent_or_received, comm.reference_doctype, comm.reference_name, comm.recipients
+        ) != (
+            row.message_id, "Sent", "HD Ticket" if row.ticket else PENDING_INTAKE,
+            str(row.ticket or row.pending_intake), row.recipient,
+        ):
+            return None
+    return rows
 
 
 def prior_payload(pending):

@@ -535,4 +535,6 @@ def validate_email01(
         ticket_fields=_candidate_fields(accepted, ticket_type, customer, location, equipment_name),
         relationship=customer,
         entitlement=entitlement,
+        location=location,
+        equipment_name=equipment_name,
     )
