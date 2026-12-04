@@ -1761,7 +1761,7 @@ Mount the validator read-only and run
 `bash /tmp/telectro-semantic-validator.sh --isolated-site` in that container.
 Record the candidate image identity, embedded source SHA and the separate log.
 Require `STRUCTURED_EMAIL_INTAKE_INSTALLED_SCHEMA_AND_CONTROLLERS=PASS`,
-`STRUCTURED_EMAIL_INTAKE_SITE_TESTS=145` and
+`STRUCTURED_EMAIL_INTAKE_SITE_TESTS=150` and
 `STRUCTURED_EMAIL_INTAKE_SITE_VALIDATION=PASS`. The site suite covers native
 receive and queue delegation, pending evidence privacy, exact transport recovery,
 persistent folder exclusion, current authority, delivery and reply correlation,

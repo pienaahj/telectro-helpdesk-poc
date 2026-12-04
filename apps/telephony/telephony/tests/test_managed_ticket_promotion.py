@@ -45,10 +45,9 @@ from telephony.time_booking_coverage import covers_booking_interval
 from telephony.pending_email_replies import PENDING_INTAKE
 from telephony.structured_email_intake import PendingIntakeMail, TelectroEmailAccount, _synthetic_intake
 from telephony.tests.test_email01 import CUSTOMER, body
-from telephony.tests.test_managed_imap_intake import (
-    ScriptedIMAP, clear_captures, configure_fixture, delivery_containment,
+from telephony.tests.test_structured_email_intake import (
+    ScriptedIMAP, StructuredEmailIntakeFixture, clear_captures, configure_fixture, delivery_containment,
 )
-from telephony.tests.test_structured_email_intake import StructuredEmailIntakeFixture
 
 
 _index_documents = SQLiteSearch._index_documents
@@ -1357,6 +1356,7 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             frappe.init(site="frontend", force=True)
             frappe.connect()
             frappe.set_user("Administrator")
+            token = _synthetic_intake.set(facts)
             try:
                 connection = frappe.db.sql("SELECT CONNECTION_ID()")[0][0]
                 mail = PendingIntakeMail.from_parsed_mail(InboundMail(raw, self.account, append_to="HD Ticket"))
@@ -1368,6 +1368,7 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
                 frappe.db.rollback()
                 raise
             finally:
+                _synthetic_intake.reset(token)
                 frappe.destroy()
 
         with (

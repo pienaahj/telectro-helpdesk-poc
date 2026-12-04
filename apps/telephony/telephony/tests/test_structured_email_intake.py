@@ -1,8 +1,11 @@
-"""Focused synthetic MIME tests for the native inbound reference adapter."""
+"""Synthetic MIME regressions and shared scripted Intake fixtures."""
 
+import imaplib
 import json
 from base64 import b64decode
+from contextlib import contextmanager
 from dataclasses import replace
+from io import BytesIO
 from email.message import EmailMessage
 from pathlib import Path
 from unittest import TestCase
@@ -10,13 +13,18 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import frappe
+from frappe.core.doctype.communication.communication import Communication
+from frappe.email.doctype.email_queue.email_queue import EmailQueue
 from frappe.email.receive import InboundMail
 from frappe.handler import download_file
 from frappe.utils.response import download_private_file
 from helpdesk.overrides.email_account import CustomEmailAccount
 from helpdesk.search_sqlite import HelpdeskSearch
+from rq.queue import Queue
 from werkzeug.exceptions import Forbidden
 
+from telephony import managed_folder_reservation as reservation
+from telephony import managed_imap_capture as store
 from telephony.email01_parser import parse_email01
 from telephony.email01_validation import LocationFact, MailboxEnrollment, ServiceEntitlement, VerifiedSender
 from telephony.email02_clarification import INTENT_DOCTYPE, SUBJECT, capture_clarification, render_clarification
@@ -32,6 +40,110 @@ from telephony.structured_email_intake import (
 )
 
 from telephony.tests.test_email01 import CUSTOMER, GENERAL, as_html, body as submission
+
+
+class ScriptedIMAP(imaplib.IMAP4):
+    """Exercise the installed client parser and command encoder in memory."""
+
+    def __init__(self, folder, *, epoch=42):
+        self.folder = folder
+        self.epoch = epoch
+        self.messages = {}
+        self.seen = set()
+        self.disappear = set()
+        self.bad_uid = set()
+        self.incomplete = set()
+        self.changed_epoch = None
+        self.fail_open = False
+        self.commands = []
+        super().__init__()
+
+    def open(self, host, port, timeout=None):
+        self.wire = BytesIO(b"* PREAUTH fixture\r\n")
+
+    def readline(self):
+        return self.wire.readline()
+
+    def read(self, size):
+        return self.wire.read(size)
+
+    def send(self, line):
+        tag, command = line.rstrip(b"\r\n").split(b" ", 1)
+        self.commands.append(command)
+        if command == b"CAPABILITY":
+            data = b"* CAPABILITY IMAP4rev1\r\n"
+        elif command == b'EXAMINE "' + self.folder.encode("ascii") + b'"':
+            data = b"* %d EXISTS\r\n" % len(self.messages)
+            if self.epoch is not None:
+                data += b"* OK [UIDVALIDITY %d] fixture epoch\r\n" % self.epoch
+        elif command == b"UID SEARCH ALL":
+            data = b"* SEARCH " + b" ".join(str(uid).encode() for uid in self.messages) + b"\r\n"
+        elif command.startswith(b"UID FETCH ") and b"BODY.PEEK[]<0." in command:
+            uid = int(command.split()[2])
+            data = b""
+            if uid in self.messages and uid not in self.disappear:
+                maximum = int(command.split(b"<0.")[1].split(b">")[0])
+                mime = self.messages[uid][:maximum]
+                if uid in self.incomplete:
+                    mime = mime[:-1]
+                response_uid = uid + 1 if uid in self.bad_uid else uid
+                data = (
+                    b"* 1 FETCH (UID %d RFC822.SIZE %d BODY[]<0> {%d}\r\n"
+                    % (response_uid, len(self.messages[uid]), len(mime))
+                ) + mime + b")\r\n"
+                if self.changed_epoch:
+                    data += b"* OK [UIDVALIDITY %d] changed epoch\r\n" % self.changed_epoch
+        else:
+            raise AssertionError("Unexpected fixture command")
+        self.wire = BytesIO(data + tag + b" OK fixture\r\n")
+
+    @contextmanager
+    def connection(self):
+        if self.fail_open:
+            raise ConnectionError("Synthetic connection unavailable")
+        yield self
+
+    @property
+    def fetched(self):
+        return [int(command.split()[2]) for command in self.commands if command.startswith(b"UID FETCH ")]
+
+
+def configure_fixture(account, folder, transport):
+    account.use_imap = 1
+    account.set("imap_folder", [{"folder_name": folder, "append_to": "HD Ticket"}])
+    reservation.reserve_folder(account, folder)
+    facts = _synthetic_intake.get()
+    return _synthetic_intake.set(replace(
+        facts, receiving=(account.name, folder),
+        enrollment=MailboxEnrollment(account.name, folder, GENERAL.service_areas),
+        open_imap_fixture=transport.connection,
+    ))
+
+
+def clear_captures(account, folder):
+    frappe.db.sql(
+        "DELETE FROM telectro_inbound_mime_capture WHERE account = %s AND folder = %s",
+        (account, folder),
+    )
+    keys = reservation._keys(frappe.get_doc("Email Account", account))
+    frappe.db.sql("""
+        DELETE FROM telectro_managed_folder_reservation
+        WHERE account_key = %s AND mailbox_key = %s AND address_key = %s AND folder = %s
+    """, (*keys, reservation.folder_key(folder).encode("ascii")))
+
+
+@contextmanager
+def delivery_containment():
+    # Stop both worker handoff mechanisms and observe notification calls.
+    with (
+        patch.object(EmailQueue, "db_insert", side_effect=AssertionError("Unexpected email queue insert")) as queue,
+        patch.object(Queue, "enqueue_call", side_effect=AssertionError("Unexpected worker enqueue")) as enqueue,
+        patch.object(Communication, "send_email", autospec=True) as notify,
+    ):
+        yield
+        queue.assert_not_called()
+        enqueue.assert_not_called()
+        notify.assert_not_called()
 
 
 class StructuredEmailIntakeFixture(TestCase):
@@ -266,6 +378,45 @@ class StructuredEmailIntakeFixture(TestCase):
             "HD Ticket", "ToDo", "Email Queue", "Notification Log",
         )) + (frappe.db.count("Communication", {"sent_or_received": "Sent"}),)
 
+
+class ManagedIMAPFixture(StructuredEmailIntakeFixture):
+    def setUp(self):
+        super().setUp()
+        self._enable_fixture()
+        self.folder = f"Synthetic Requests {self.key}"
+        self.transport = ScriptedIMAP(self.folder)
+        token = configure_fixture(self.account, self.folder, self.transport)
+        self.commit()
+        self.addCleanup(_synthetic_intake.reset, token)
+
+    def tearDown(self):
+        frappe.db.rollback()
+        self.committed.extend(frappe.db.sql("""
+            SELECT DISTINCT r.pending_intake, r.communication
+            FROM telectro_inbound_mime_capture capture
+            JOIN `tabTELECTRO Inbound Email Receipt` r ON r.name = capture.receipt
+            WHERE capture.account = %s AND capture.folder = %s
+        """, (self.account.name, self.folder)))
+        clear_captures(self.account.name, self.folder)
+        frappe.db.sql(
+            "DELETE FROM telectro_imap_fetch_exception WHERE account = %s AND folder = %s",
+            (self.account.name, self.folder),
+        )
+        self.commit()
+        self.assertFalse(frappe.db.sql(
+            "SELECT 1 FROM telectro_inbound_mime_capture WHERE account = %s AND folder = %s",
+            (self.account.name, self.folder),
+        ))
+        self.assertFalse(store.fetch_exceptions(self.account.name, self.folder))
+        self.assertNotIn(self.folder, reservation.reserved_folders(self.account))
+        super().tearDown()
+
+    def _identity(self, uid=10, epoch=42):
+        return store.TransportIdentity(self.account.name, self.folder, epoch, uid)
+
+    def _receive(self, cap=25, **options):
+        with patch.object(frappe.db, "commit", side_effect=self.commit), delivery_containment():
+            return self.account.receive_managed_imap(cap, **options)
 
 class TestStructuredEmailIntake(StructuredEmailIntakeFixture):
     def test_default_off_adapts_only_ticket_mail_and_preserves_native_parsing_and_filtering(self):
@@ -681,17 +832,6 @@ class TestStructuredEmailIntake(StructuredEmailIntakeFixture):
         attachment, = communication.get_attachments()
         self.assertTrue(frappe.db.get_value("File", attachment.name, "is_private"))
 
-    def test_synthetic_imap_folder_is_persisted_exactly(self):
-        self.account.use_imap = 1
-        self.account.set("imap_folder", [{"folder_name": "Synthetic Requests", "append_to": "HD Ticket"}])
-        self._enable_fixture(
-            receiving=(self.account.name, "Synthetic Requests"),
-            enrollment=MailboxEnrollment(self.account.name, "Synthetic Requests", GENERAL.service_areas),
-        )
-        pending, _, intent = self._pending_result()
-        self.assertEqual(pending.receiving_folder, "Synthetic Requests")
-        self.assertTrue(intent)
-
     def test_native_receive_suppresses_auto_reply_and_thread_notification(self):
         self._enable_fixture()
         self.account.enable_auto_reply = 1
@@ -801,3 +941,38 @@ class TestStructuredEmailIntake(StructuredEmailIntakeFixture):
         else:
             self.assertFalse(seen["path"].exists())
         self.assertEqual(before, self._managed_counts())
+
+
+class TestStructuredEmailIntakeManagedFolder(ManagedIMAPFixture):
+    def test_synthetic_imap_folder_is_persisted_exactly(self):
+        message_id, raw = self._mime(attachment=True)
+        identity = self._identity()
+        self.transport.messages[identity.uid] = raw
+        before = self._managed_counts()
+
+        with patch.object(CustomEmailAccount, "get_inbound_mails", autospec=True) as native:
+            self.assertEqual(self.account.get_inbound_mails(), [])
+        native.assert_not_called()
+        self.assertEqual(self.transport.fetched, [])
+        with self.assertRaisesRegex(store.ManagedIMAPError, "capture is missing"):
+            store.load(identity.key)
+
+        self.assertEqual(self._receive(1), 1)
+        self.assertEqual(self.transport.fetched, [identity.uid])
+        saved = store.load(identity.key)
+        self.assertEqual((saved.identity, saved.mime), (identity, raw))
+        receipt = frappe.get_doc(RECEIPT, saved.receipt)
+        pending = frappe.get_doc(PENDING_INTAKE, receipt.pending_intake)
+        self.assertEqual((pending.email_account, pending.receiving_folder), (self.account.name, self.folder))
+        self.assertEqual(pending.processing_state, "Awaiting Clarification")
+        self.assertEqual(self._received(message_id), [receipt.communication])
+        communication = frappe.get_doc("Communication", receipt.communication)
+        self.assertEqual((communication.reference_doctype, communication.reference_name),
+                         (PENDING_INTAKE, pending.name))
+        self.assertFalse(communication.timeline_links)
+        attachment, = communication.get_attachments()
+        self.assertTrue(frappe.db.get_value("File", attachment.name, "is_private"))
+        intent, = frappe.get_all(INTENT_DOCTYPE, filters={"pending_intake": pending.name},
+                                 fields=["status", "recipient"])
+        self.assertEqual((intent.status, intent.recipient), ("Held", self.sender))
+        self.assertEqual(self._managed_counts(), before)
