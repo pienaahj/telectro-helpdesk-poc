@@ -1356,6 +1356,7 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             frappe.init(site="frontend", force=True)
             frappe.connect()
             frappe.set_user("Administrator")
+            token = _synthetic_intake.set(facts)
             try:
                 connection = frappe.db.sql("SELECT CONNECTION_ID()")[0][0]
                 mail = PendingIntakeMail.from_parsed_mail(InboundMail(raw, self.account, append_to="HD Ticket"))
@@ -1367,6 +1368,7 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
                 frappe.db.rollback()
                 raise
             finally:
+                _synthetic_intake.reset(token)
                 frappe.destroy()
 
         with (
