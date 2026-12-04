@@ -71,6 +71,7 @@ class TestPendingEmailReplies(fixtures.StructuredEmailIntakeFixture):
             frappe.init(site="frontend", force=True)
             frappe.connect()
             frappe.set_user("Administrator")
+            token = _synthetic_intake.set(facts)
             try:
                 connection = frappe.db.sql("SELECT CONNECTION_ID()")[0][0]
                 account = frappe.get_doc("Email Account", facts.receiving[0])
@@ -84,6 +85,7 @@ class TestPendingEmailReplies(fixtures.StructuredEmailIntakeFixture):
                 frappe.db.rollback()
                 raise
             finally:
+                _synthetic_intake.reset(token)
                 frappe.destroy()
 
         try:
