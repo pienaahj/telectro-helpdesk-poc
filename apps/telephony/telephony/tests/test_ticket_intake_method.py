@@ -94,6 +94,12 @@ class TestTicketIntakeMethod(TestCase):
                     return user
         self.fail(f"DEV needs an enabled representative with {role}")
 
+    def use_partner_creator(self):
+        return self.use_user(
+            partner_create.PARTNER_CREATOR_ROLE,
+            lambda user: bool(get_enabled_partner_names_for_user(user)),
+        )
+
     def use_customer(self):
         def has_campus(user):
             customers = get_customer(user)
@@ -155,6 +161,12 @@ class TestTicketIntakeMethod(TestCase):
             ticket_intake_method.create_agent_ticket(self.payload("partner choosing agent"))
         with self.assertRaises(frappe.PermissionError):
             ticket_intake_method.create_portal_ticket(self.payload("partner choosing portal"))
+        for operation in ("create_agent_ticket", "create_portal_ticket"):
+            with self.assertRaises(frappe.PermissionError):
+                self.dispatch(
+                    operation,
+                    self.payload(f"partner dispatch {operation}"),
+                )
         created = partner_create.create_partner_ticket(
             subject=f"{self.key} partner", custom_site_group=self.campus,
             custom_request_type="Other", custom_request_partner=partner,
@@ -168,6 +180,167 @@ class TestTicketIntakeMethod(TestCase):
         self.assertFalse(frappe.get_doc("HD Ticket", persisted.name).has_permission("read"))
         with self.assertRaises(frappe.PermissionError):
             partner_create.create_partner_ticket(subject=f"{self.key} customer choosing partner")
+
+    def test_partner_creator_cannot_bypass_dedicated_creation(self):
+        partner_user = self.use_partner_creator()
+        partner = get_enabled_partner_names_for_user(partner_user)[0]
+        forged = {
+            **self.payload("partner forged"),
+            "doctype": "HD Ticket",
+            "custom_intake_method": "Manual",
+            "custom_request_source": "Partner",
+            "custom_request_partner": partner,
+            "custom_fulfilment_party": "Telectro",
+        }
+        attempts = {
+            "agent": lambda: ticket_intake_method.create_agent_ticket(
+                self.payload("partner agent")
+            ),
+            "portal": lambda: ticket_intake_method.create_portal_ticket(
+                self.payload("partner portal")
+            ),
+            "native": lambda: legacy_create(
+                self.payload("partner native")
+            ),
+            "client": lambda: client.insert({
+                **self.payload("partner client"),
+                "doctype": "HD Ticket",
+            }),
+            "document": lambda: frappe.get_doc({
+                **self.payload("partner document"),
+                "doctype": "HD Ticket",
+            }).insert(ignore_permissions=True),
+            "forged": lambda: frappe.get_doc(
+                forged
+            ).insert(ignore_permissions=True),
+        }
+
+        for label, attempt in attempts.items():
+            with self.subTest(label=label):
+                with self.assertRaises(frappe.PermissionError):
+                    attempt()
+
+        self.assertEqual(self.ticket_names(), [])
+
+    def test_partner_creation_authorization_is_consumed_once(self):
+        partner_user = self.use_partner_creator()
+        partner = get_enabled_partner_names_for_user(partner_user)[0]
+        created = partner_create.create_partner_ticket(
+            subject=f"{self.key} partner authorized",
+            custom_site_group=self.campus,
+            custom_request_type="Other",
+            custom_request_partner=partner,
+        )
+        self.assertEqual(self.ticket_names(), [created["name"]])
+
+        with self.assertRaises(frappe.PermissionError):
+            frappe.get_doc({
+                **self.payload("partner after authorization"),
+                "doctype": "HD Ticket",
+            }).insert(ignore_permissions=True)
+        self.assertEqual(self.ticket_names(), [created["name"]])
+
+        with self.assertRaises(frappe.PermissionError):
+            partner_create.create_partner_ticket(
+                subject=f"{self.key} partner forged request",
+                custom_request_type="Other",
+                custom_request_partner="Forged Partner",
+            )
+
+        retained_ticket = frappe.get_doc({
+            **self.payload("partner copied context"),
+            "doctype": "HD Ticket",
+        })
+        with partner_create._authorize_partner_ticket_creation(
+            retained_ticket
+        ):
+            retained = copy_context()
+        with self.assertRaises(frappe.PermissionError):
+            retained.run(
+                retained_ticket.insert,
+                ignore_permissions=True,
+            )
+        self.assertEqual(self.ticket_names(), [created["name"]])
+
+    def test_partner_creator_without_membership_is_denied(self):
+        partner_user = self.use_partner_creator()
+        frappe.db.delete("TELECTRO Partner Member", {"user": partner_user})
+        self.assertFalse(get_enabled_partner_names_for_user(partner_user))
+
+        with self.assertRaises(frappe.PermissionError):
+            partner_create.create_partner_ticket(
+                subject=f"{self.key} partner without membership"
+            )
+        with self.assertRaises(frappe.PermissionError):
+            frappe.get_doc({
+                **self.payload("partner without membership insert"),
+                "doctype": "HD Ticket",
+            }).insert(ignore_permissions=True)
+        self.assertEqual(self.ticket_names(), [])
+
+    def test_mixed_role_partner_creator_is_denied_alternative_paths(self):
+        partner_user = self.use_partner_creator()
+        partner = get_enabled_partner_names_for_user(partner_user)[0]
+
+        frappe.set_user("Administrator")
+        frappe.get_doc("User", partner_user).add_roles("Agent")
+        frappe.set_user(partner_user)
+        frappe.clear_cache(user=partner_user)
+        self.assertIn("Agent", frappe.get_roles(partner_user))
+
+        with self.assertRaises(frappe.PermissionError):
+            ticket_intake_method.create_agent_ticket(
+                self.payload("mixed role agent")
+            )
+        with self.assertRaises(frappe.PermissionError):
+            ticket_intake_method.create_portal_ticket(
+                self.payload("mixed role portal")
+            )
+        with self.assertRaises(frappe.PermissionError):
+            frappe.get_doc({
+                **self.payload("mixed role document"),
+                "doctype": "HD Ticket",
+            }).insert(ignore_permissions=True)
+
+        created = partner_create.create_partner_ticket(
+            subject=f"{self.key} mixed role partner",
+            custom_site_group=self.campus,
+            custom_request_type="Other",
+            custom_request_partner=partner,
+        )
+        self.assertEqual(self.ticket_names(), [created["name"]])
+
+    def test_partner_nested_insertion_is_denied_and_authorization_revoked(self):
+        partner_user = self.use_partner_creator()
+        partner = get_enabled_partner_names_for_user(partner_user)[0]
+        controller = get_controller("HD Ticket")
+        original = controller.before_validate
+
+        def before_validate(ticket):
+            if ticket.subject.endswith("outer"):
+                frappe.get_doc({
+                    **self.payload("partner nested"),
+                    "doctype": "HD Ticket",
+                }).insert(ignore_permissions=True)
+            original(ticket)
+
+        with patch.object(controller, "before_validate", before_validate):
+            with self.assertRaises(frappe.PermissionError):
+                partner_create.create_partner_ticket(
+                    subject=f"{self.key} partner nested outer",
+                    custom_site_group=self.campus,
+                    custom_request_type="Other",
+                    custom_request_partner=partner,
+                )
+
+        self.assertEqual(self.ticket_names(), [])
+        created = partner_create.create_partner_ticket(
+            subject=f"{self.key} partner after nested failure",
+            custom_site_group=self.campus,
+            custom_request_type="Other",
+            custom_request_partner=partner,
+        )
+        self.assertEqual(self.ticket_names(), [created["name"]])
 
     def test_guest_is_denied_both_authenticated_endpoints(self):
         frappe.set_user("Guest")

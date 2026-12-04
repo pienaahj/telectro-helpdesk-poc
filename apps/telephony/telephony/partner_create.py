@@ -1,5 +1,8 @@
 import frappe
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from html import unescape
 import base64
 import mimetypes
@@ -728,6 +731,64 @@ def _format_partner_acceptance_review_comment(outcome_label: str, note: str | No
 
     return " | ".join(parts)
 
+
+@dataclass
+class _PartnerCreationAuthorization:
+    user: str
+    ticket: object
+    active: bool = True
+    consumed: bool = False
+
+
+_partner_creation_authorization = ContextVar(
+    "telectro_partner_ticket_creation",
+    default=None,
+)
+
+
+@contextmanager
+def _authorize_partner_ticket_creation(ticket):
+    """Authorize exactly one dedicated Partner Ticket insert."""
+    authorization = _PartnerCreationAuthorization(
+        user=str(frappe.session.user or "").strip(),
+        ticket=ticket,
+    )
+    token = _partner_creation_authorization.set(authorization)
+    try:
+        yield authorization
+    finally:
+        authorization.active = False
+        authorization.ticket = None
+        _partner_creation_authorization.reset(token)
+
+
+def enforce_partner_creation_authorization(doc, method=None):
+    """Deny Partner users every Ticket insertion path except the dedicated one."""
+    user = str(frappe.session.user or "").strip()
+
+    if user == "Administrator":
+        return
+
+    if not _is_partner_user(user):
+        return
+
+    authorization = _partner_creation_authorization.get()
+
+    if (
+        authorization is None
+        or not authorization.active
+        or authorization.consumed
+        or authorization.user != user
+        or authorization.ticket is not doc
+    ):
+        frappe.throw(
+            "Partner users must create Tickets through the dedicated Partner workflow.",
+            frappe.PermissionError,
+        )
+
+    authorization.consumed = True
+
+
 def enforce_partner_create_v1(doc, method=None):
     user = frappe.session.user
 
@@ -936,7 +997,7 @@ def create_partner_ticket(
     _set_if_field_exists(doc, "custom_partner_work_state", "")
     _set_if_field_exists(doc, "custom_partner_work_completed", None)
 
-    with ticket_creation("Manual", doc):
+    with ticket_creation("Manual", doc), _authorize_partner_ticket_creation(doc):
         doc.insert(ignore_permissions=True)
     return {"name": doc.name}
 

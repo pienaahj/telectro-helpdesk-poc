@@ -552,6 +552,7 @@ _append_hook(doc_events["HD Ticket"], "before_change",
 _append_hook(doc_events["HD Ticket"], "before_change",
              "telephony.managed_ticket_classification.protect_direct_routing_change")
 _append_hook(doc_events["HD Ticket"], "before_insert", [
+    "telephony.partner_create.enforce_partner_creation_authorization",
     "telephony.ticket_intake_method.bind_native_ticket",
     "telephony.telectro_intake.populate_from_email",
     "telephony.data_request_intake.prepare_data_request_insert",
