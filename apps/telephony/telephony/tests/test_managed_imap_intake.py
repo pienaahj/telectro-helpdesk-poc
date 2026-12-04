@@ -1,21 +1,15 @@
 """Focused scripted IMAP and MariaDB acceptance. Opens no mail socket."""
 
-import imaplib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import replace
-from io import BytesIO
 from threading import Barrier, Event
 from unittest.mock import Mock, patch
 
 import frappe
 import frappe.client
-from frappe.core.doctype.communication.communication import Communication
 from frappe.email.doctype.email_account.email_account import pull_from_email_account
-from frappe.email.doctype.email_queue.email_queue import EmailQueue
 from helpdesk.overrides.email_account import CustomEmailAccount
 from pymysql.err import IntegrityError
-from rq.queue import Queue
 
 from telephony import managed_imap_capture as store
 from telephony import managed_imap_intake
@@ -27,109 +21,9 @@ from telephony.structured_email_intake import (
     PENDING_INTAKE, PendingIntakeMail, _PromotedTicketOutsideSnapshot, _synthetic_intake,
 )
 from telephony.tests.test_email01 import GENERAL
-from telephony.tests.test_structured_email_intake import StructuredEmailIntakeFixture
-
-
-class ScriptedIMAP(imaplib.IMAP4):
-    """Exercise the installed client parser and command encoder in memory."""
-
-    def __init__(self, folder, *, epoch=42):
-        self.folder = folder
-        self.epoch = epoch
-        self.messages = {}
-        self.seen = set()
-        self.disappear = set()
-        self.bad_uid = set()
-        self.incomplete = set()
-        self.changed_epoch = None
-        self.fail_open = False
-        self.commands = []
-        super().__init__()
-
-    def open(self, host, port, timeout=None):
-        self.wire = BytesIO(b"* PREAUTH fixture\r\n")
-
-    def readline(self):
-        return self.wire.readline()
-
-    def read(self, size):
-        return self.wire.read(size)
-
-    def send(self, line):
-        tag, command = line.rstrip(b"\r\n").split(b" ", 1)
-        self.commands.append(command)
-        if command == b"CAPABILITY":
-            data = b"* CAPABILITY IMAP4rev1\r\n"
-        elif command == b'EXAMINE "' + self.folder.encode("ascii") + b'"':
-            data = b"* %d EXISTS\r\n" % len(self.messages)
-            if self.epoch is not None:
-                data += b"* OK [UIDVALIDITY %d] fixture epoch\r\n" % self.epoch
-        elif command == b"UID SEARCH ALL":
-            data = b"* SEARCH " + b" ".join(str(uid).encode() for uid in self.messages) + b"\r\n"
-        elif command.startswith(b"UID FETCH ") and b"BODY.PEEK[]<0." in command:
-            uid = int(command.split()[2])
-            data = b""
-            if uid in self.messages and uid not in self.disappear:
-                maximum = int(command.split(b"<0.")[1].split(b">")[0])
-                mime = self.messages[uid][:maximum]
-                if uid in self.incomplete:
-                    mime = mime[:-1]
-                response_uid = uid + 1 if uid in self.bad_uid else uid
-                data = (
-                    b"* 1 FETCH (UID %d RFC822.SIZE %d BODY[]<0> {%d}\r\n"
-                    % (response_uid, len(self.messages[uid]), len(mime))
-                ) + mime + b")\r\n"
-                if self.changed_epoch:
-                    data += b"* OK [UIDVALIDITY %d] changed epoch\r\n" % self.changed_epoch
-        else:
-            raise AssertionError("Unexpected fixture command")
-        self.wire = BytesIO(data + tag + b" OK fixture\r\n")
-
-    @contextmanager
-    def connection(self):
-        if self.fail_open:
-            raise ConnectionError("Synthetic connection unavailable")
-        yield self
-
-    @property
-    def fetched(self):
-        return [int(command.split()[2]) for command in self.commands if command.startswith(b"UID FETCH ")]
-
-
-def configure_fixture(account, folder, transport):
-    account.use_imap = 1
-    account.set("imap_folder", [{"folder_name": folder, "append_to": "HD Ticket"}])
-    reservation.reserve_folder(account, folder)
-    facts = _synthetic_intake.get()
-    return _synthetic_intake.set(replace(
-        facts, receiving=(account.name, folder),
-        enrollment=MailboxEnrollment(account.name, folder, GENERAL.service_areas),
-        open_imap_fixture=transport.connection,
-    ))
-
-
-def clear_captures(account, folder):
-    frappe.db.sql(
-        "DELETE FROM telectro_inbound_mime_capture WHERE account = %s AND folder = %s",
-        (account, folder),
-    )
-    # Test-only teardown for the unique synthetic folder. No application release path.
-    frappe.db.sql("DELETE FROM telectro_managed_folder_reservation WHERE folder = %s",
-                  (reservation.folder_key(folder).encode("ascii"),))
-
-
-@contextmanager
-def delivery_containment():
-    # Stop both worker handoff mechanisms and observe notification calls.
-    with (
-        patch.object(EmailQueue, "db_insert", side_effect=AssertionError("Unexpected email queue insert")) as queue,
-        patch.object(Queue, "enqueue_call", side_effect=AssertionError("Unexpected worker enqueue")) as enqueue,
-        patch.object(Communication, "send_email", autospec=True) as notify,
-    ):
-        yield
-        queue.assert_not_called()
-        enqueue.assert_not_called()
-        notify.assert_not_called()
+from telephony.tests.test_structured_email_intake import (
+    ManagedIMAPFixture, ScriptedIMAP, StructuredEmailIntakeFixture, delivery_containment,
+)
 
 
 class TestManagedFolderReservation(StructuredEmailIntakeFixture):
@@ -380,45 +274,7 @@ class TestManagedFolderReservation(StructuredEmailIntakeFixture):
                 broad.assert_not_called()
 
 
-class TestManagedIMAP(StructuredEmailIntakeFixture):
-    def setUp(self):
-        super().setUp()
-        self._enable_fixture()
-        self.folder = f"Synthetic Requests {self.key}"
-        self.transport = ScriptedIMAP(self.folder)
-        token = configure_fixture(self.account, self.folder, self.transport)
-        self.commit()
-        self.addCleanup(_synthetic_intake.reset, token)
-
-    def tearDown(self):
-        frappe.db.rollback()
-        self.committed.extend(frappe.db.sql("""
-            SELECT DISTINCT r.pending_intake, r.communication
-            FROM telectro_inbound_mime_capture capture
-            JOIN `tabTELECTRO Inbound Email Receipt` r ON r.name = capture.receipt
-            WHERE capture.account = %s AND capture.folder = %s
-        """, (self.account.name, self.folder)))
-        clear_captures(self.account.name, self.folder)
-        frappe.db.sql(
-            "DELETE FROM telectro_imap_fetch_exception WHERE account = %s AND folder = %s",
-            (self.account.name, self.folder),
-        )
-        self.commit()
-        self.assertFalse(frappe.db.sql(
-            "SELECT 1 FROM telectro_inbound_mime_capture WHERE account = %s AND folder = %s",
-            (self.account.name, self.folder),
-        ))
-        self.assertFalse(store.fetch_exceptions(self.account.name, self.folder))
-        self.assertNotIn(self.folder, reservation.reserved_folders(self.account))
-        super().tearDown()
-
-    def _identity(self, uid=10, epoch=42):
-        return store.TransportIdentity(self.account.name, self.folder, epoch, uid)
-
-    def _receive(self, cap=25, **options):
-        with patch.object(frappe.db, "commit", side_effect=self.commit), delivery_containment():
-            return self.account.receive_managed_imap(cap, **options)
-
+class TestManagedIMAP(ManagedIMAPFixture):
     def _exceptions(self):
         return store.fetch_exceptions(self.account.name, self.folder)
 
