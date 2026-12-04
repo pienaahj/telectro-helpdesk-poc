@@ -116,12 +116,20 @@ class TestTicketIntakeMethod(TestCase):
 
     def test_staff_desk_first_save_stamps_manual_and_keeps_authorization_marker(self):
         self.use_user("Agent", lambda user: hd_ticket_manual_origin._is_internal_staff())
-        hd_ticket_manual_origin.create({
-            **self.payload("staff", custom_intake_method="Portal", custom_telectro_manual_origin=0),
-            "doctype": "HD Ticket", "name": "new-hd-ticket-origin", "__islocal": 1,
-        })
+        with patch.object(frappe.local, "response", frappe._dict({"docs": []})) as response:
+            hd_ticket_manual_origin.create({
+                **self.payload("staff", custom_intake_method="Portal", custom_telectro_manual_origin=0),
+                "doctype": "HD Ticket", "name": "new-hd-ticket-origin", "__islocal": 1,
+            })
         name, = self.ticket_names()
         self.reload_ticket(name, "Manual", manual_origin=1)
+        saved, = response.docs
+        self.assertEqual(saved["doctype"], "HD Ticket")
+        self.assertEqual(saved["name"], name)
+        self.assertEqual(saved["localname"], "new-hd-ticket-origin")
+        self.assertEqual(saved["subject"], f"{self.key} staff")
+        self.assertEqual(saved["custom_intake_method"], "Manual")
+        self.assertEqual(saved["custom_telectro_manual_origin"], 1)
 
     def test_agent_and_portal_use_invoked_operation_for_same_authorized_user(self):
         self.use_user("Agent", lambda user: is_agent() and frappe.has_permission("HD Ticket", "create"))
