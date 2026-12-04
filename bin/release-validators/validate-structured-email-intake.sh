@@ -82,7 +82,7 @@ SITE_MODULES = {
     "test_pending_email_replies": 21,
     # Includes ordinary Claim numeric identity and managed/ordinary handoffs.
     "test_managed_ticket_promotion": 57,
-    "test_ticket_intake_method": 9,
+    "test_ticket_intake_method": 14,
     "test_ticket_permission_composition": 5,
     "test_phase2_migration_packaging": 5,
 }

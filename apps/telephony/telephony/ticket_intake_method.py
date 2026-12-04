@@ -75,9 +75,25 @@ def _require_authenticated_user():
         frappe.throw("Ticket creation requires an authenticated user.", frappe.PermissionError)
 
 
+def _deny_partner_ticket_creation():
+    user = str(frappe.session.user or "").strip()
+
+    if user == "Administrator":
+        return
+
+    from telephony.partner_create import _is_partner_user
+
+    if _is_partner_user(user):
+        frappe.throw(
+            "Partner users must create Tickets through the dedicated Partner workflow.",
+            frappe.PermissionError,
+        )
+
+
 @frappe.whitelist(methods=["POST"])
 def create_agent_ticket(doc, attachments=None):
     _require_authenticated_user()
+    _deny_partner_ticket_creation()
     if not (is_agent() or "System Manager" in frappe.get_roles()):
         frappe.throw("Agent Ticket creation requires Helpdesk Agent access.", frappe.PermissionError)
 
@@ -90,5 +106,6 @@ def create_portal_ticket(doc, attachments=None):
     # The public Helpdesk route requires login. Native insert then enforces
     # Ticket create permission and applies the existing Portal validation.
     _require_authenticated_user()
+    _deny_partner_ticket_creation()
     with ticket_creation("Portal"):
         return native_create(doc, [] if attachments is None else attachments)

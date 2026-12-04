@@ -85,7 +85,6 @@ portal_markers = (
     'value="Service Request"',
     'ticket_type: customerTicketType.value',
     'custom_request_type: "Other"',
-    'if (isCustomerPortal.value && !customerTicketType.value)',
     'params.doc.custom_service_area === "Data Request"',
     'customerTicketType.value !== "Faults"',
     'custom_site_group: selectedCampus.value',
@@ -96,6 +95,58 @@ for marker in portal_markers:
         marker in portal,
         f"Customer Portal contract missing: {marker}",
     )
+
+resource = re.search(
+    r"^function ticketCreationResource\(portal: boolean\) \{\n"
+    r"  return createResource\(\{\n(?P<options>.*?)^  \}\);\n^\}",
+    portal,
+    re.MULTILINE | re.DOTALL,
+)
+require(resource is not None, "Missing portal/agent ticket creation resource factory")
+options = resource.group("options")
+
+require(
+    re.search(
+        r'^\s*url:\s*portal\s*'
+        r'\?\s*"telephony\.ticket_intake_method\.create_portal_ticket"\s*'
+        r':\s*"telephony\.ticket_intake_method\.create_agent_ticket",\s*'
+        r'method:\s*"POST",',
+        options,
+        re.MULTILINE,
+    ),
+    "Ticket creation must POST to the matching portal or agent endpoint",
+)
+
+require(
+    re.search(
+        r"\nconst portalCreation = ticketCreationResource\(true\);\s*"
+        r"const agentCreation = ticketCreationResource\(false\);\s*"
+        r"const ticket = computed\(\(\)\s*=>\s*"
+        r"isCustomerPortal\.value\s*\?\s*portalCreation\s*:\s*agentCreation\s*\);",
+        portal[resource.end():],
+    ),
+    "Ticket creation must select the separate portal and agent resources by isCustomerPortal",
+)
+
+classification_guard = re.search(
+    r'^\s*validate: \(params\) => \{\s*'
+    r'if \(portal && !customerTicketType\.value\) \{\s*'
+    r'return __\("Please choose Report a Fault or Request a Service\."\);\s*\}',
+    options,
+    re.MULTILINE,
+)
+require(classification_guard is not None, "Portal ticket creation must reject missing ticket classification")
+
+require(
+    re.match(
+        r'\s*if \(\s*portal\s*&&\s*'
+        r'params\.doc\.custom_service_area === "Data Request"\s*&&\s*'
+        r'customerTicketType\.value !== "Service Request"\s*\) \{\s*'
+        r'return __\("Data Requests must be submitted as Service Requests\."\);\s*\}',
+        options[classification_guard.end():],
+    ),
+    "Portal Data Requests must reject classifications other than Service Request",
+)
 
 print("DATA_REQUEST_SOURCE_CONTRACT=PASS")
 
