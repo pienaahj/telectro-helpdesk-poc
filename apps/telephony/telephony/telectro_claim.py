@@ -214,7 +214,7 @@ def _normalize_assignment(ticket: str, owner_email: str, note: str | None = None
         return comment.name
 
 
-def _normalize_to_pool(ticket: str, note: str | None = None):
+def _normalize_to_pool(ticket: str, note: str | None = None, *, retire_for_release: bool = False):
     """
     True pool invariant:
       - HD Ticket._assign = []
@@ -225,23 +225,45 @@ def _normalize_to_pool(ticket: str, note: str | None = None):
     if not ticket:
         return
 
-    todos = frappe.get_all(
-        "ToDo",
-        filters={
-            "reference_type": "HD Ticket",
-            "reference_name": ticket,
-            "status": "Open",
-        },
-        fields=["name"],
-        order_by="creation asc",
-        ignore_permissions=True,
-        limit_page_length=200,
-    )
+    if retire_for_release:
+        # Native Assignment Rules can reopen any Closed ToDo on this ticket,
+        # including rows from earlier assignments, even when the hold is set.
+        frappe.db.set_value(
+            "ToDo",
+            {
+                "reference_type": "HD Ticket",
+                "reference_name": ticket,
+                "status": ("!=", "Cancelled"),
+            },
+            "status",
+            "Cancelled",
+            update_modified=False,
+        )
+        # Advance the ticket version so a pre-Release document cannot save
+        # its stale hold or ownership after waiting for the Release lock.
+        frappe.db.set_value(
+            "HD Ticket",
+            ticket,
+            {"_assign": json.dumps([]), "custom_contextual_assignment_hold": 1},
+        )
+    else:
+        todos = frappe.get_all(
+            "ToDo",
+            filters={
+                "reference_type": "HD Ticket",
+                "reference_name": ticket,
+                "status": "Open",
+            },
+            fields=["name"],
+            order_by="creation asc",
+            ignore_permissions=True,
+            limit_page_length=200,
+        )
 
-    for t in todos:
-        frappe.db.set_value("ToDo", t["name"], "status", "Closed", update_modified=False)
+        for t in todos:
+            frappe.db.set_value("ToDo", t["name"], "status", "Closed", update_modified=False)
 
-    frappe.db.set_value("HD Ticket", ticket, "_assign", json.dumps([]), update_modified=False)
+        frappe.db.set_value("HD Ticket", ticket, "_assign", json.dumps([]), update_modified=False)
 
     if note:
         comment = frappe.get_doc(
@@ -559,7 +581,7 @@ def telectro_release_ticket(ticket: str, reason: str = ""):
     if history_enabled:
         from telephony.time_booking_assignment_history import _lock_ticket
         _lock_ticket(ticket)
-    current = frappe.db.get_value("HD Ticket", ticket, "_assign") or ""
+    current = frappe.db.get_value("HD Ticket", ticket, "_assign", for_update=True) or ""
     from_user = _first_assignee(current)
 
     user = frappe.session.user
@@ -570,20 +592,18 @@ def telectro_release_ticket(ticket: str, reason: str = ""):
         return {"ok": 0, "reason": "not_owner", "from": from_user, "user": user}
 
     msg = f"Release: {from_user} -> Pool | Reason: {reason}"
-    if history_enabled:
-        try:
-            from frappe.utils import now_datetime
+    try:
+        if history_enabled:
             episode = _history_active_episode(ticket, from_user)
             at = now_datetime()
-            event_id = _normalize_to_pool(ticket, note=msg)
+        event_id = _normalize_to_pool(ticket, note=msg, retire_for_release=True)
+        if history_enabled:
             _record_assignment_end(ticket, from_user, episode, user, "Release",
                                    reason, event_id, at)
-        except BaseException:
-            frappe.db.rollback()
-            raise
-    else:
-        _normalize_to_pool(ticket, note=msg)
-    frappe.db.commit()
+        frappe.db.commit()
+    except BaseException:
+        frappe.db.rollback()
+        raise
 
     return {"ok": 1, "ticket": ticket, "from": from_user, "to": "Pool"}
 

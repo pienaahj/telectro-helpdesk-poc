@@ -1,11 +1,12 @@
 """Isolated claim/release/handoff capture and rollback tests."""
 
 import ast
+import json
 from pathlib import Path
 import sys
 import types
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 class TestClaimHistoryIntegration(unittest.TestCase):
@@ -13,14 +14,14 @@ class TestClaimHistoryIntegration(unittest.TestCase):
         source = Path(__file__).resolve().parents[1] / "telectro_claim.py"
         tree = ast.parse(source.read_text())
         wanted = {"_assignment_history_capture_enabled", "_atomic_claim", "telectro_claim_ticket",
-                  "telectro_release_ticket", "telectro_handoff_ticket"}
+                  "_normalize_to_pool", "telectro_release_ticket", "telectro_handoff_ticket"}
         functions = []
         for node in tree.body:
             if isinstance(node, ast.FunctionDef) and node.name in wanted:
                 node.decorator_list = []
                 functions.append(node)
         module = ast.fix_missing_locations(ast.Module(body=functions, type_ignores=[]))
-        self.ns = {"json": __import__("json")}
+        self.ns = {"json": json, "now_datetime": lambda: "2026-11-17 12:00:00"}
         exec(compile(module, str(source), "exec"), self.ns)
         self.f = types.ModuleType("frappe")
         self.f.conf = {"telectro_assignment_history_capture": 1}
@@ -28,13 +29,14 @@ class TestClaimHistoryIntegration(unittest.TestCase):
         self.f.db = types.SimpleNamespace(
             table_exists=Mock(return_value=True), sql=Mock(side_effect=self.sql),
             get_value=Mock(side_effect=self.get_value), exists=Mock(return_value=True),
-            commit=Mock(), rollback=Mock(),
+            commit=Mock(), rollback=Mock(), set_value=Mock(),
         )
         self.f.get_doc = Mock(return_value=types.SimpleNamespace(status="Open", get=lambda k: "Telectro" if k == "custom_fulfilment_party" else "subject"))
         self.f.utils = types.SimpleNamespace(now_datetime=lambda: "2026-11-17 12:00:00")
         p = patch.dict(sys.modules, {"frappe": self.f, "frappe.utils": self.f.utils})
         p.start(); self.addCleanup(p.stop)
         self.ns["frappe"] = self.f
+        self.normalize_to_pool = self.ns["_normalize_to_pool"]
         self.ns.update(
             _claim_with_assignment_capture=Mock(return_value={"ok": 1, "ticket": "T", "assigned_to": "tech"}),
             _require_claim_authorization=Mock(return_value={"agent_group": "team", "privileged": False}),
@@ -100,6 +102,9 @@ class TestClaimHistoryIntegration(unittest.TestCase):
     def test_release_ends_exact_episode(self):
         self.ns["telectro_release_ticket"]("T", "done")
         self.lock.assert_called_once_with("T")
+        self.f.db.get_value.assert_called_once_with("HD Ticket", "T", "_assign", for_update=True)
+        self.ns["_normalize_to_pool"].assert_called_once_with(
+            "T", note="Release: tech -> Pool | Reason: done", retire_for_release=True)
         self.ns["_record_assignment_end"].assert_called_once_with(
             "T", "tech", "EP-1", "tech", "Release", "done", "COMMENT-2", "2026-11-17 12:00:00")
         self.f.db.commit.assert_called_once()
@@ -108,6 +113,96 @@ class TestClaimHistoryIntegration(unittest.TestCase):
         self.ns["_record_assignment_end"].side_effect = RuntimeError("history")
         with self.assertRaises(RuntimeError): self.ns["telectro_release_ticket"]("T", "done")
         self.f.db.rollback.assert_called_once(); self.f.db.commit.assert_not_called()
+
+    def test_release_retires_open_and_historical_closed_todos_for_one_ticket(self):
+        self.normalize_to_pool("T", retire_for_release=True)
+
+        self.assertEqual(self.f.db.set_value.call_args_list, [
+            call("ToDo", {
+                "reference_type": "HD Ticket",
+                "reference_name": "T",
+                "status": ("!=", "Cancelled"),
+            }, "status", "Cancelled", update_modified=False),
+            call("HD Ticket", "T", {"_assign": "[]", "custom_contextual_assignment_hold": 1}),
+        ])
+
+    def test_shared_pool_normalization_keeps_closed_status_and_preserves_hold(self):
+        self.f.get_all = Mock(return_value=[{"name": "OPEN-TODO"}])
+
+        self.normalize_to_pool("T")
+
+        self.assertEqual(self.f.get_all.call_args.kwargs["filters"]["status"], "Open")
+        self.assertEqual(self.f.db.set_value.call_args_list, [
+            call("ToDo", "OPEN-TODO", "status", "Closed", update_modified=False),
+            call("HD Ticket", "T", "_assign", "[]", update_modified=False),
+        ])
+
+    def test_waiting_release_authorizes_against_current_owner_in_both_modes(self):
+        for history_enabled in (0, 1):
+            with self.subTest(history_enabled=history_enabled):
+                self.f.conf["telectro_assignment_history_capture"] = history_enabled
+                # The regular snapshot still belongs to tech. The current read
+                # after a competing allocation belongs to someone else.
+                self.f.db.get_value.side_effect = (
+                    lambda *args, for_update=False: '["other"]' if for_update else '["tech"]'
+                )
+                self.ns["_first_assignee"] = lambda raw: json.loads(raw)[0]
+
+                result = self.ns["telectro_release_ticket"]("T", "done")
+
+                self.assertEqual(result["reason"], "not_owner")
+                self.assertEqual(result["from"], "other")
+                self.ns["_normalize_to_pool"].assert_not_called()
+                self.f.db.commit.assert_not_called()
+
+    def test_release_audit_failure_rolls_back_without_history_capture(self):
+        self.f.conf.clear()
+        self.ns["_normalize_to_pool"].side_effect = RuntimeError("audit")
+
+        with self.assertRaisesRegex(RuntimeError, "audit"):
+            self.ns["telectro_release_ticket"]("T", "done")
+
+        self.f.db.get_value.assert_called_once_with("HD Ticket", "T", "_assign", for_update=True)
+        self.f.db.rollback.assert_called_once()
+        self.f.db.commit.assert_not_called()
+
+    def test_held_release_pool_accepts_claim_and_controlled_handoff(self):
+        self.f.conf.clear()
+        self.ns["_normalize_to_pool"] = self.normalize_to_pool
+        comment = Mock(name="release_comment")
+        comment.name = "RELEASE"
+        self.f.get_doc.side_effect = [
+            comment, types.SimpleNamespace(status="Open", get=lambda key: "Telectro"),
+        ]
+        saved_ticket = {}
+
+        def set_value(doctype, name, fields, *args, **kwargs):
+            if doctype == "HD Ticket":
+                saved_ticket.update(fields)
+                self.assign = fields["_assign"]
+
+        def claim_sql(query, args=None, **kwargs):
+            if query.lstrip().startswith("UPDATE"):
+                self.assertEqual(saved_ticket, {
+                    "_assign": "[]", "custom_contextual_assignment_hold": 1,
+                })
+                self.assign = args[0]
+            return self.sql(query, args, **kwargs)
+
+        self.f.db.set_value.side_effect = set_value
+        self.f.db.sql.side_effect = claim_sql
+
+        self.assertEqual(self.ns["telectro_release_ticket"]("T", "done")["ok"], 1)
+        self.assertEqual(self.ns["telectro_claim_ticket"]("T")["ok"], 1)
+        self.ns["_normalize_assignment"].assert_called_once_with("T", "tech", note="Claim")
+
+        # Exercise the other authorized allocation from the same held Pool state.
+        self.assign = saved_ticket["_assign"]
+        self.ns["_normalize_assignment"].reset_mock()
+        self.assertEqual(self.ns["telectro_handoff_ticket"]("T", "other", "allocate")["ok"], 1)
+        self.assertEqual(self.ns["_normalize_assignment"].call_args.args, ("T", "other"))
+        self.assertEqual(saved_ticket["custom_contextual_assignment_hold"], 1)
+        self.assertEqual(self.f.db.set_value.call_count, 2)
 
     def test_handoff_ends_and_starts_at_same_timestamp(self):
         self.ns["telectro_handoff_ticket"]("T", "other", "transfer")
