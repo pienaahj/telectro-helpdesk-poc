@@ -17,6 +17,16 @@ POLICY_DOCTYPE = "TELECTRO Assignment Policy"
 ROUND_ROBIN = "Round Robin"
 TRUE_POOL = "True Pool"
 
+MISSING_COVERAGE_POOL_AREAS = frozenset({
+    "Routing",
+    "PABX",
+    "SIM",
+    "Internet Connection",
+    "Faults",
+    "Quotes & Site Surveys",
+    "Other",
+})
+
 
 def _clean(value) -> str:
     return str(value or "").strip()

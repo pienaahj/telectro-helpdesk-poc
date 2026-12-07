@@ -65,56 +65,29 @@ class TestPartnerFulfilmentAfterInsert(unittest.TestCase):
         mirror_assign.assert_called_once_with(doc)
 
 class TestNativeTeamAfterInsert(unittest.TestCase):
-    def test_normal_internal_ticket_falls_through_to_native_team_assignment(self):
+    def test_data_request_without_coverage_preserves_native_fallback(self):
         doc = _TicketDoc(
-            name="TEST-NATIVE-PABX-INSERT",
-            subject="Boschendal PABX native routing proof",
+            name="TEST-DATA-REQUEST-INSERT",
             custom_fulfilment_party="Telectro",
-            custom_request_source="Telectro",
-            custom_site_group="Boschendal",
-            custom_service_area="PABX",
-            agent_group="PABX",
+            custom_service_area="Data Request",
+            agent_group="Data Provisioning",
+            custom_contextual_assignment_hold=1,
         )
-
         with (
-            mock.patch.object(
-                round_robin,
-                "resolve_ticket_routing_policy",
-                return_value=None,
-            ) as resolve_policy,
-            mock.patch.object(
-                round_robin,
-                "_ensure_open_todo",
-            ) as ensure_open_todo,
-            mock.patch.object(
-                round_robin,
-                "_mirror_assign_from_todo",
-            ) as mirror_assign,
-            mock.patch.object(
-                round_robin.frappe.db,
-                "set_value",
-            ) as set_value,
+            mock.patch.object(round_robin, "resolve_ticket_routing_policy", return_value=None),
+            mock.patch.object(round_robin, "get_ticket_assignment_policy", return_value=None),
+            mock.patch.object(round_robin, "_native_team_assignment_state", return_value={}),
+            mock.patch.object(round_robin, "resolve_contextual_team_assignment", return_value={}),
+            mock.patch.object(round_robin.frappe.db, "set_value") as set_value,
+            mock.patch.object(round_robin, "_ensure_open_todo") as ensure_todo,
         ):
-            result = round_robin.assign_after_insert(doc)
+            round_robin.assign_after_insert(doc)
 
-        self.assertIsNone(result)
-
-        resolve_policy.assert_called_once_with(doc)
-        ensure_open_todo.assert_not_called()
-        mirror_assign.assert_not_called()
+        self.assertEqual(doc.custom_contextual_assignment_hold, 0)
         set_value.assert_called_once_with(
-            "HD Ticket",
-            "TEST-NATIVE-PABX-INSERT",
-            "custom_contextual_assignment_hold",
-            0,
-            update_modified=False,
+            "HD Ticket", doc.name, "custom_contextual_assignment_hold", 0, update_modified=False,
         )
-
-        self.assertEqual(
-            doc.get("custom_contextual_assignment_hold"),
-            0,
-        )
-
+        ensure_todo.assert_not_called()
 
 class TestContextualCoverageAfterInsert(unittest.TestCase):
     def test_matching_contextual_coverage_assigns_selected_team_member(self):
@@ -400,103 +373,43 @@ class TestContextualCoverageAfterInsert(unittest.TestCase):
             1,
         )
 
-    def test_non_cctv_without_contextual_coverage_preserves_native_fallback(self):
-        ticket = "TEST-PABX-NATIVE-FALLBACK"
-        native_user = "tech.charlie@local.test"
+    def test_scoped_ticket_without_coverage_stays_in_pool(self):
+        # Round Robin is not an unrestricted fallback when coverage is missing.
+        for policy in (None, {"assignment_mode": "Round Robin"}):
+            with (
+                self.subTest(policy=policy),
+                mock.patch.object(round_robin, "resolve_ticket_routing_policy", return_value=None),
+                mock.patch.object(round_robin, "get_ticket_assignment_policy", return_value=policy),
+                mock.patch.object(
+                    round_robin, "_native_team_assignment_state",
+                    return_value={"rule": "PABX rule", "users": ["tech@example.test"]},
+                ) as native_state,
+                mock.patch.object(
+                    round_robin, "resolve_contextual_team_assignment",
+                    return_value={"coverage_applies": False},
+                ) as coverage,
+                mock.patch.object(round_robin.frappe.db, "set_value") as set_value,
+                mock.patch.object(round_robin, "_ensure_open_todo") as ensure_todo,
+                mock.patch.object(round_robin, "_advance_native_team_cursor") as advance_cursor,
+                mock.patch(
+                    "telephony.telectro_reassign_on_update._release_for_native_team_assignment"
+                ) as retire,
+            ):
+                doc = _TicketDoc(
+                    name="TEST-PABX-MISSING-COVERAGE", custom_fulfilment_party="Telectro",
+                    custom_service_area="PABX", agent_group="PABX",
+                )
+                round_robin.assign_after_insert(doc)
 
-        doc = _TicketDoc(
-            name=ticket,
-            subject="PABX native team fallback proof",
-            custom_fulfilment_party="Telectro",
-            custom_request_source="Customer",
-            custom_customer="Emerald Life",
-            custom_site_group="Emerald Life - Head Office",
-            custom_service_area="PABX",
-            agent_group="PABX",
-            custom_contextual_assignment_hold=1,
-        )
-
-        with (
-            mock.patch.object(
-                round_robin,
-                "resolve_ticket_routing_policy",
-                return_value=None,
-            ),
-            mock.patch.object(
-                round_robin,
-                "get_ticket_assignment_policy",
-                return_value=None,
-            ),
-            mock.patch.object(
-                round_robin,
-                "_native_team_assignment_state",
-                return_value={
-                    "rule": "PABX - Support Rotation",
-                    "users": [native_user],
-                    "last_user": "",
-                },
-            ) as native_state,
-            mock.patch.object(
-                round_robin,
-                "resolve_contextual_team_assignment",
-                return_value={
-                    "coverage_applies": False,
-                    "coverage_rows": [],
-                    "eligible_users": [],
-                    "selected_user": "",
-                },
-            ) as resolve_coverage,
-            mock.patch.object(
-                round_robin.frappe.db,
-                "set_value",
-            ) as set_value,
-            mock.patch.object(
-                round_robin,
-                "_ensure_open_todo",
-            ) as ensure_todo,
-            mock.patch.object(
-                round_robin,
-                "_mirror_assign_from_todo",
-            ) as mirror_assign,
-            mock.patch.object(
-                round_robin,
-                "_advance_native_team_cursor",
-            ) as advance_cursor,
-        ):
-            result = round_robin.assign_after_insert(doc)
-
-        self.assertIsNone(result)
-
-        # Ordinary non-CCTV routing must still reach native team
-        # assignment evaluation.
-        native_state.assert_called_once_with("PABX")
-
-        resolve_coverage.assert_called_once_with(
-            doc,
-            [native_user],
-            last_user="",
-        )
-
-        # No contextual assignment is created by this handler.
-        # The later native Assignment Rule owns fallback selection.
-        ensure_todo.assert_not_called()
-        mirror_assign.assert_not_called()
-        advance_cursor.assert_not_called()
-
-        # The contextual hold must be cleared so native assignment
-        # remains permitted for ordinary Service Areas.
-        set_value.assert_called_once_with(
-            "HD Ticket",
-            ticket,
-            "custom_contextual_assignment_hold",
-            0,
-            update_modified=False,
-        )
-
-        self.assertEqual(
-            doc.get("custom_contextual_assignment_hold"),
-            0,
-        )
+                native_state.assert_called_once_with("PABX")
+                coverage.assert_called_once_with(doc, ["tech@example.test"], last_user="")
+                set_value.assert_called_once_with(
+                    "HD Ticket", doc.name, "custom_contextual_assignment_hold", 1, update_modified=False,
+                )
+                self.assertEqual(doc.custom_contextual_assignment_hold, 1)
+                retire.assert_called_once_with(doc, doc.name)
+                ensure_todo.assert_not_called()
+                advance_cursor.assert_not_called()
 
     def test_matching_coverage_with_no_capable_team_member_stays_true_pool(self):
         doc = _TicketDoc(
@@ -957,8 +870,8 @@ class TestCCTVIncompleteContextAfterInsert(unittest.TestCase):
                 resolve_coverage.assert_not_called()
 
 
-class TestCCTVPreInsertAssignmentHold(unittest.TestCase):
-    """Protect CCTV from native assignment before after_insert."""
+class TestContextualPreInsertAssignmentHold(unittest.TestCase):
+    """Protect new contextual routes from native assignment before after_insert."""
 
     @staticmethod
     def _ticket(area, *, is_new=True, hold=0):
@@ -978,7 +891,7 @@ class TestCCTVPreInsertAssignmentHold(unittest.TestCase):
             round_robin.frappe.db,
             "set_value",
         ) as db_set:
-            round_robin.initialize_cctv_assignment_hold(doc)
+            round_robin.initialize_contextual_assignment_hold(doc)
 
         self.assertEqual(
             doc.get("custom_contextual_assignment_hold"),
@@ -989,21 +902,27 @@ class TestCCTVPreInsertAssignmentHold(unittest.TestCase):
         # The validation hook must not write separately.
         db_set.assert_not_called()
 
-    def test_new_non_cctv_ticket_preserves_native_fallback(self):
-        doc = self._ticket("PABX", hold=0)
+    def test_new_scoped_routes_are_held_before_insert(self):
+        areas = ("Routing", "PABX", "SIM", "Internet Connection", "Faults", "Quotes & Site Surveys", "Other")
+        for area in areas:
+            with self.subTest(area=area):
+                doc = self._ticket(area)
+                round_robin.initialize_contextual_assignment_hold(doc)
+                self.assertEqual(doc.custom_contextual_assignment_hold, 1)
 
-        with mock.patch.object(
-            round_robin.frappe.db,
-            "set_value",
-        ) as db_set:
-            round_robin.initialize_cctv_assignment_hold(doc)
-
-        self.assertEqual(
-            doc.get("custom_contextual_assignment_hold"),
-            0,
+    def test_pre_insert_hold_leaves_data_request_partner_and_creator_paths_alone(self):
+        cases = (
+            ("Data Request", "Telectro", None),
+            ("PABX", "Partner", None),
+            ("PABX", "Telectro", {"target_user": "creator@example.test"}),
         )
-
-        db_set.assert_not_called()
+        for area, party, direct_policy in cases:
+            with self.subTest(area=area, party=party, direct_policy=direct_policy):
+                doc = self._ticket(area)
+                doc.custom_fulfilment_party = party
+                with mock.patch.object(round_robin, "resolve_ticket_routing_policy", return_value=direct_policy):
+                    round_robin.initialize_contextual_assignment_hold(doc)
+                self.assertEqual(doc.custom_contextual_assignment_hold, 0)
 
     def test_existing_cctv_ticket_preserves_hold_state(self):
         for initial_hold in (0, 1):
@@ -1018,7 +937,7 @@ class TestCCTVPreInsertAssignmentHold(unittest.TestCase):
                     round_robin.frappe.db,
                     "set_value",
                 ) as db_set:
-                    round_robin.initialize_cctv_assignment_hold(doc)
+                    round_robin.initialize_contextual_assignment_hold(doc)
 
                 self.assertEqual(
                     doc.get("custom_contextual_assignment_hold"),
@@ -1037,7 +956,7 @@ class TestCCTVPreInsertAssignmentHold(unittest.TestCase):
         seed = "telephony.telectro_ticket_routing.seed_ticket_routing"
         intake = "telephony.data_request_intake.validate_data_request_intake"
         portal = "telephony.customer_portal_ticket_type.validate_customer_portal_ticket_type"
-        hold = "telephony.telectro_round_robin.initialize_cctv_assignment_hold"
+        hold = "telephony.telectro_round_robin.initialize_contextual_assignment_hold"
         site = "telephony.telectro_site_guard.validate_site_fields"
         assign = "telephony.telectro_round_robin.assign_after_insert"
         reassign = "telephony.telectro_reassign_on_update.reassign_if_routing_changed"

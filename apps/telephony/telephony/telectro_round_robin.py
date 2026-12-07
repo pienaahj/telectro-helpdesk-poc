@@ -12,28 +12,30 @@ from telephony.native_team_assignment import (
     native_team_assignment_state as _native_team_assignment_state,
 )
 from telephony.assignment_policy import (
+    MISSING_COVERAGE_POOL_AREAS,
     get_ticket_assignment_policy,
     requires_cctv_context_triage,
 )
 
-def initialize_cctv_assignment_hold(doc, method=None) -> None:
-    """
-    Suppress native CCTV assignment from the first database insert.
+def initialize_contextual_assignment_hold(doc, method=None) -> None:
+    """Hold new tickets until contextual assignment can evaluate their route.
 
-    Helpdesk may create a Communication during HD Ticket.after_insert.
-    Its callback can save the ticket before TELECTRO's after_insert
-    assignment handler executes.
-
-    The final assignment decision remains with assign_after_insert.
+    Helpdesk may save the ticket through a Communication callback before
+    assign_after_insert runs. Persist the hold in the first insert so that
+    this save cannot assign outside the contextual decision.
     """
     if not doc.is_new():
         return
 
-    if get_ticket_context(doc)["service_area"] != "CCTV":
-        return
+    area = get_ticket_context(doc)["service_area"]
+    if area != "CCTV":
+        if area not in MISSING_COVERAGE_POOL_AREAS:
+            return
+        if (doc.get("custom_fulfilment_party") or "").strip() == "Partner":
+            return
+        if resolve_ticket_routing_policy(doc):
+            return
 
-    # This runs before db_insert, so update the document directly.
-    # Frappe will persist the hold during the initial insert.
     doc.custom_contextual_assignment_hold = 1
 
 def _set_contextual_assignment_hold(
@@ -200,8 +202,8 @@ def assign_after_insert(doc, method=None):
     # Round Robin permits contextual assignment subject to
     # technician eligibility and the applicable safety gates.
     #
-    # Missing Assignment Policy preserves native fallback only
-    # for non-CCTV Service Areas.
+    # Without matching coverage the scoped Service Areas stay in the Pool,
+    # regardless of whether a Round Robin Assignment Policy exists.
     #
     # CCTV requires complete Customer/Campus context, an approved
     # non-Default contextual Round Robin policy, and matching
@@ -240,7 +242,6 @@ def assign_after_insert(doc, method=None):
     # Neither a missing Assignment Policy nor a generic Default
     # policy authorizes unrestricted CCTV assignment.
     #
-    # Other Service Areas retain their existing native fallback.
     if (
         get_ticket_context(doc)["service_area"] == "CCTV"
         and (
@@ -332,7 +333,14 @@ def assign_after_insert(doc, method=None):
         )
         return
 
-    # Preserve ordinary native fallback for non-CCTV Service Areas.
+    if get_ticket_context(doc)["service_area"] in MISSING_COVERAGE_POOL_AREAS:
+        from telephony.telectro_reassign_on_update import _release_for_native_team_assignment
+
+        _set_contextual_assignment_hold(doc, ticket, True)
+        _release_for_native_team_assignment(doc, ticket)
+        return
+
+    # Data Request and other out-of-scope routes retain their existing fallback.
     _set_contextual_assignment_hold(
         doc,
         ticket,

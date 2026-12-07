@@ -11,6 +11,7 @@ import json
 import textwrap
 from pathlib import Path
 
+from telephony import assignment_policy
 from telephony import native_team_assignment
 from telephony import service_coverage
 from telephony import telectro_reassign_on_update
@@ -244,7 +245,7 @@ routing_hook = (
 )
 
 hold_hook = (
-    "telephony.telectro_round_robin.initialize_cctv_assignment_hold"
+    "telephony.telectro_round_robin.initialize_contextual_assignment_hold"
 )
 
 data_request_hook = (
@@ -274,18 +275,25 @@ require(
 )
 
 hold_source, hold_tree = source_tree(
-    telectro_round_robin.initialize_cctv_assignment_hold
+    telectro_round_robin.initialize_contextual_assignment_hold
 )
 
 require(
     "if not doc.is_new():" in hold_source,
-    "initial CCTV hold must be restricted to new tickets",
+    "initial contextual hold must be restricted to new tickets",
 )
 
 require(
-    'get_ticket_context(doc)["service_area"] != "CCTV"'
-    in hold_source,
-    "initial hold must not affect non-CCTV tickets",
+    'if area != "CCTV":' in hold_source
+    and "if area not in MISSING_COVERAGE_POOL_AREAS:" in hold_source,
+    "initial hold must cover CCTV and the scoped missing-coverage routes",
+)
+
+require(
+    assignment_policy.MISSING_COVERAGE_POOL_AREAS == {
+        "Routing", "PABX", "SIM", "Internet Connection", "Faults", "Quotes & Site Surveys", "Other",
+    },
+    "missing-coverage Pool scope changed",
 )
 
 hold_assignments = [
@@ -307,7 +315,7 @@ hold_assignments = [
 
 require(
     len(hold_assignments) == 1,
-    "initial CCTV hold must set the document field before insert",
+    "initial contextual hold must set the document field before insert",
 )
 
 print("CCTV_PRE_INSERT_HOOK_ORDER=PASS")
@@ -800,7 +808,7 @@ require(
 require(
     hold_values.count(False) >= 2,
     (
-        "after-insert selected/no-coverage paths "
+        "after-insert selected and out-of-scope fallback paths "
         "must clear contextual hold"
     ),
 )
@@ -818,6 +826,15 @@ require(
         "advance the native cursor"
     ),
 )
+
+for routing_source in (after_insert_source, inspect.getsource(
+    telectro_reassign_on_update.reassign_if_routing_changed
+)):
+    require(
+        'get_ticket_context(doc)["service_area"] in MISSING_COVERAGE_POOL_AREAS' in routing_source
+        and "_release_for_native_team_assignment(" in routing_source,
+        "missing-coverage routing must hold scoped tickets and retire ownership",
+    )
 
 print(
     "AFTER_INSERT_ROUTING_PRECEDENCE="
@@ -1029,14 +1046,18 @@ expected_tests = {
         "test_matching_contextual_coverage_assigns_selected_team_member",
         "test_matching_coverage_with_no_capable_team_member_stays_true_pool",
         "test_new_cctv_ticket_is_held_before_insert",
-        "test_new_non_cctv_ticket_preserves_native_fallback",
-        "test_non_cctv_without_contextual_coverage_preserves_native_fallback",
-        "test_normal_internal_ticket_falls_through_to_native_team_assignment",
+        "test_new_scoped_routes_are_held_before_insert",
+        "test_pre_insert_hold_leaves_data_request_partner_and_creator_paths_alone",
+        "test_scoped_ticket_without_coverage_stays_in_pool",
+        "test_data_request_without_coverage_preserves_native_fallback",
         "test_partner_fulfilment_resolves_default_dispatch_user",
         "test_pre_insert_hold_follows_routing_seed",
     },
     "telectro_reassign_on_update": {
-        "test_boschendal_routing_change_falls_through_to_native_team",
+        "test_routing_change_without_coverage_retires_even_a_valid_team_owner",
+        "test_pool_retirement_cancels_all_linked_assignments_and_clears_mirror",
+        "test_missing_coverage_retirement_ends_prior_assignment_episode",
+        "test_ordinary_save_preserves_manual_pool_ownership",
         "test_contextual_coverage_preserves_current_owner_when_still_eligible",
         "test_contextual_coverage_replaces_native_owner_outside_eligible_population",
         "test_direct_owner_clears_contextual_hold_when_owner_is_already_correct",
@@ -1049,7 +1070,7 @@ expected_tests = {
         "test_fulfilment_partner_is_routing_relevant",
         "test_leaving_true_pool_enters_contextual_round_robin",
         "test_matching_coverage_without_capable_team_member_sets_hold_and_releases_owner",
-        "test_no_contextual_coverage_clears_stale_hold_and_preserves_valid_native_owner",
+        "test_data_request_preserves_valid_native_owner_without_coverage",
         "test_partner_fulfilment_clears_contextual_hold_and_resolves_dispatch_user",
         "test_same_true_pool_preserves_manually_claimed_owner",
         "test_unchanged_complete_cctv_without_policy_preserves_manual_owner",
@@ -1086,20 +1107,26 @@ for contract_name, path in TEST_PATHS.items():
         sorted(observed),
     )
 
+    # PR #433 may be installed independently of this correction.
+    optional = (
+        {"test_severity_only_save_keeps_released_ticket_held"}
+        if contract_name == "telectro_reassign_on_update"
+        else set()
+    )
     require(
-        observed == expected,
+        expected <= observed <= expected | optional,
         (
             "regression-test contract changed for "
             f"{contract_name}"
         ),
     )
 
-    total_tests += len(observed)
+    total_tests += len(expected)
 
 require(
-    total_tests == 57,
+    total_tests == 61,
     (
-        "expected 57 focused contextual-routing "
+        "expected 61 focused contextual-routing "
         f"regression tests, observed {total_tests}"
     ),
 )

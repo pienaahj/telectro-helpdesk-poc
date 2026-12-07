@@ -1,8 +1,14 @@
 import json
 
 import frappe
+from frappe.utils import now_datetime
 
-from telephony.telectro_claim import _normalize_assignment, _normalize_to_pool
+from telephony.telectro_claim import (
+    _assignment_history_capture_enabled,
+    _normalize_assignment,
+    _normalize_to_pool,
+    _record_assignment_end,
+)
 from telephony.partner_identity import resolve_partner_dispatch_user
 from telephony.telectro_ticket_routing import seed_ticket_routing
 from telephony.telectro_routing_policy import resolve_ticket_routing_policy
@@ -14,6 +20,7 @@ from telephony.native_team_assignment import (
     native_team_assignment_state as _native_team_assignment_state,
 )
 from telephony.assignment_policy import (
+    MISSING_COVERAGE_POOL_AREAS,
     get_ticket_assignment_policy,
     requires_cctv_context_triage,
 )
@@ -105,37 +112,28 @@ def _release_for_native_team_assignment(
     doc,
     ticket: str,
     note: str | None = None,
-) -> None:
+) -> str | None:
     ticket = _clean(ticket)
     if not ticket:
         return
 
     # Preserve the existing TELECTRO pool-release behaviour and audit comment.
-    _normalize_to_pool(ticket, note=note)
+    event_id = _normalize_to_pool(ticket, note=note)
 
     # Native Assignment Rule processing treats any non-Cancelled ToDo as an
     # existing assignment. Closed ToDos can also be reopened, so routing
     # replacement must permanently retire every previous assignment first.
-    todos = frappe.get_all(
+    frappe.db.set_value(
         "ToDo",
-        filters={
+        {
             "reference_type": "HD Ticket",
             "reference_name": ticket,
             "status": ("!=", "Cancelled"),
         },
-        pluck="name",
-        ignore_permissions=True,
-        limit_page_length=200,
+        "status",
+        "Cancelled",
+        update_modified=False,
     )
-
-    for todo_name in todos:
-        frappe.db.set_value(
-            "ToDo",
-            todo_name,
-            "status",
-            "Cancelled",
-            update_modified=False,
-        )
 
     # sync_ticket_assignments() runs immediately after this hook. Clear both
     # representations so it cannot repair ownership from stale in-memory state.
@@ -149,6 +147,8 @@ def _release_for_native_team_assignment(
         assign_json,
         update_modified=False,
     )
+    return event_id
+
 
 def _hold_restricted_cctv_assignment(
     doc,
@@ -244,9 +244,9 @@ def reassign_if_routing_changed(doc, method=None):
     - Partner overrides all and assigns to the selected Partner organisation's
       Default Dispatch User
     - Explicit internal direct-owner policy may assign a specific user directly
-    - Ordinary team routing uses the current HD Team Assignment Rule
-    - Keep the current assignee when still valid for that team
-    - Otherwise release ownership so native Assignment Rule processing can reassign
+    - Contextual coverage can narrow the current HD Team Assignment Rule
+    - Scoped routes without matching coverage retire ownership and stay held
+    - Other routes retain their existing native team fallback
     """
     from telephony.managed_ticket_promotion import is_managed_ticket
 
@@ -548,8 +548,40 @@ def reassign_if_routing_changed(doc, method=None):
         )
         return
 
-    # No contextual coverage:
-    # remove any stale suppression before native routing continues.
+    if get_ticket_context(doc)["service_area"] in MISSING_COVERAGE_POOL_AREAS:
+        # Native Helpdesk may already have cleared the old owner on a team
+        # change. Use the locked pre-save mirror to find that owner's episode.
+        previous_users = _parse_assign_users(old_doc.get("_assign"))
+        previous_user = previous_users[0] if previous_users else current_assignee
+        episode = None
+        if previous_user and _assignment_history_capture_enabled():
+            from telephony.time_booking_assignment_history import _active
+
+            episode = _active(ticket, previous_user)
+            if episode:
+                at = now_datetime()
+
+        frappe.db.set_value(
+            "HD Ticket",
+            ticket,
+            "custom_contextual_assignment_hold",
+            1,
+            update_modified=False,
+        )
+        doc.custom_contextual_assignment_hold = 1
+        note = (
+            "Routing change: released to Pool without matching "
+            f"Service Coverage (group={group or 'blank'}) | {subject}"
+        )
+        event_id = _release_for_native_team_assignment(doc, ticket, note=note)
+        if episode:
+            _record_assignment_end(
+                ticket, previous_user, episode["name"], frappe.session.user,
+                "Routing Change", note, event_id, at,
+            )
+        return
+
+    # Outside this scope, remove stale suppression before native routing.
     frappe.db.set_value(
         "HD Ticket",
         ticket,
