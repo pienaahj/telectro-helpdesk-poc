@@ -14,6 +14,8 @@ PILOT_WORKSPACES = (
     "TELECTRO-POC Partner",
 )
 
+PARTNER_ACTIVE_TICKETS = "Partner Active Tickets"
+
 OBSOLETE_REPORTS = (
     "My HD Tickets",
     "TELECTRO-POC My Tickets",
@@ -21,6 +23,7 @@ OBSOLETE_REPORTS = (
     "Unclaimed Missing Group Over 60m",
     "Unclaimed Missing Group Over 4H",
     "Partner Acceptance Review",
+    PARTNER_ACTIVE_TICKETS,
 )
 
 CANONICAL_REPORTS = {
@@ -173,7 +176,14 @@ def _obsolete_report_references() -> list[dict[str, Any]]:
         ),
     )
 
-    for doctype, fieldname, fields in specs:
+    # Check dependent reports and scheduled delivery before retiring the
+    # standard Partner report.
+    partner_report_specs = (
+        ("Report", "reference_report", ("name", "reference_report")),
+        ("Auto Email Report", "report", ("name", "report")),
+    )
+
+    for doctype, fieldname, fields in (*specs, *partner_report_specs):
         if not frappe.db.exists("DocType", doctype):
             continue
 
@@ -189,14 +199,14 @@ def _obsolete_report_references() -> list[dict[str, Any]]:
             or meta.get_field(field)
         ]
 
+        report_names = (
+            (PARTNER_ACTIVE_TICKETS,)
+            if doctype in ("Report", "Auto Email Report")
+            else OBSOLETE_REPORTS
+        )
         rows = frappe.get_all(
             doctype,
-            filters={
-                fieldname: [
-                    "in",
-                    list(OBSOLETE_REPORTS),
-                ]
-            },
+            filters={fieldname: ["in", list(report_names)]},
             fields=usable_fields,
         )
 
@@ -698,18 +708,30 @@ def ensure_report_transport_cleanup() -> dict[str, Any]:
             report_name,
         )
 
-        if report.is_standard == "Yes":
-            frappe.throw(
-                "Refusing to delete standard Report "
-                f"{report_name!r}."
-            )
+        if report_name == PARTNER_ACTIVE_TICKETS:
+            # Its standard report source has been removed. Only retire the
+            # known installed record and leave the legacy Helpdesk guard intact.
+            expected_identity = {
+                "is_standard": "Yes",
+                "module": "FTelephony",
+                "report_type": "Script Report",
+                "ref_doctype": "HD Ticket",
+            }
+            if any(report.get(field) != value for field, value in expected_identity.items()):
+                frappe.throw(f"Refusing to delete unexpected Report {report_name!r}.")
+        else:
+            if report.is_standard == "Yes":
+                frappe.throw(
+                    "Refusing to delete standard Report "
+                    f"{report_name!r}."
+                )
 
-        if report.module != "Helpdesk":
-            frappe.throw(
-                "Refusing to delete obsolete Report "
-                f"{report_name!r} from unexpected "
-                f"module {report.module!r}."
-            )
+            if report.module != "Helpdesk":
+                frappe.throw(
+                    "Refusing to delete obsolete Report "
+                    f"{report_name!r} from unexpected "
+                    f"module {report.module!r}."
+                )
 
         frappe.delete_doc(
             "Report",

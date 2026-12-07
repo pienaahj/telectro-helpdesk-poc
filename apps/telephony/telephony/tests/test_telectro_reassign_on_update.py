@@ -12,6 +12,27 @@ class TestPartnerFulfilmentRoutingFields(unittest.TestCase):
         )
 
 
+class TestReleasedTicketRouting(unittest.TestCase):
+    def test_severity_only_save_keeps_released_ticket_held(self):
+        old_doc = _TicketDoc(
+            name="TEST-RELEASED", agent_group="SIM", custom_service_area="SIM",
+            custom_contextual_assignment_hold=1, custom_severity="Sev3", _assign="[]",
+        )
+        doc = _TicketDoc(old_doc, custom_severity="Sev4")
+        with (
+            mock.patch.object(reassign, "_get_old_doc", return_value=old_doc),
+            mock.patch.object(reassign, "seed_ticket_routing") as seed_routing,
+            mock.patch.object(reassign, "frappe") as frappe_mock,
+            mock.patch("telephony.managed_ticket_promotion.is_managed_ticket", return_value=False),
+        ):
+            reassign.reassign_if_routing_changed(doc)
+
+        seed_routing.assert_not_called()
+        frappe_mock.db.set_value.assert_not_called()
+        self.assertEqual(doc.custom_contextual_assignment_hold, 1)
+        self.assertEqual(doc._assign, "[]")
+
+
 class TestNativeTeamUsersSafety(unittest.TestCase):
     def test_disabled_native_rule_returns_no_team_users(self):
         rule_name = "TEST-CCTV-ASSIGNMENT-RULE"
