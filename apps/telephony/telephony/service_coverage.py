@@ -358,8 +358,8 @@ def resolve_contextual_team_assignment(
     This is a read-only decision helper.
 
     Contract:
-    - no matching Service Coverage rows means native team assignment remains
-      authoritative;
+    - no matching Service Coverage rows leaves the caller to decide whether
+      to hold the ticket in the Pool or permit native assignment;
     - matching coverage narrows, but never expands, native team capability;
     - native team order remains the assignment order;
     - coverage_role and priority do not define assignment tiers;

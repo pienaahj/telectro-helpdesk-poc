@@ -224,112 +224,112 @@ class TestDirectOwnerReassignment(unittest.TestCase):
 
 
 class TestNativeTeamReassignment(unittest.TestCase):
-    def test_boschendal_routing_change_falls_through_to_native_team(self):
-        doc = _TicketDoc(
-            name="TEST-BOSCHENDAL-PABX-REASSIGN",
-            subject="Boschendal PABX reassignment proof",
-            custom_fulfilment_party="Telectro",
-            custom_fulfilment_partner="",
-            custom_site_group="Boschendal",
-            custom_service_area="PABX",
-            agent_group="PABX",
-            custom_contextual_assignment_hold=1,
-        )
+    def test_routing_change_without_coverage_retires_even_a_valid_team_owner(self):
+        for status in ("Open", "Closed"):
+            with self.subTest(status=status):
+                doc = _TicketDoc(
+                    name="TEST-SIM-ROUTING-CHANGE", subject="Location changed",
+                    custom_service_area="SIM", agent_group="SIM", custom_fulfilment_party="Telectro",
+                    custom_site_group="New campus", status=status, custom_contextual_assignment_hold=0,
+                )
+                old = _TicketDoc(doc, custom_site_group="Old campus")
+                with (
+                    mock.patch.object(reassign, "_get_old_doc", return_value=old),
+                    mock.patch.object(reassign, "seed_ticket_routing"),
+                    mock.patch.object(reassign, "resolve_ticket_routing_policy", return_value=None),
+                    mock.patch.object(reassign, "get_ticket_assignment_policy", return_value=None),
+                    mock.patch.object(reassign, "_current_assignee", return_value="tech@example.test"),
+                    mock.patch.object(reassign, "_assignment_history_capture_enabled", return_value=False),
+                    mock.patch.object(reassign, "_native_team_assignment_state", return_value={}),
+                    mock.patch.object(reassign, "resolve_contextual_team_assignment", return_value={}),
+                    mock.patch.object(reassign, "_native_team_users") as native_users,
+                    mock.patch.object(reassign, "_normalize_assignment") as assign,
+                    mock.patch.object(reassign, "_advance_native_team_cursor") as advance,
+                    mock.patch.object(reassign, "_release_for_native_team_assignment") as retire,
+                    mock.patch.object(reassign.frappe.db, "set_value") as set_value,
+                ):
+                    reassign.reassign_if_routing_changed(doc)
 
+                set_value.assert_called_once_with(
+                    "HD Ticket", doc.name, "custom_contextual_assignment_hold", 1, update_modified=False,
+                )
+                self.assertEqual(doc.custom_contextual_assignment_hold, 1)
+                self.assertEqual(doc.status, status)
+                self.assertEqual(retire.call_args.args, (doc, doc.name))
+                self.assertIn("without matching Service Coverage", retire.call_args.kwargs["note"])
+                native_users.assert_not_called()
+                assign.assert_not_called()
+                advance.assert_not_called()
+
+    def test_missing_coverage_retirement_ends_prior_assignment_episode(self):
+        ticket = "TEST-RECORDED-POOL"
+        owner = "tech@example.test"
+        doc = _TicketDoc(
+            name=ticket, custom_service_area="SIM", agent_group="SIM",
+            custom_fulfilment_party="Telectro", _assign="[]",
+        )
+        old = _TicketDoc(doc, custom_service_area="PABX", agent_group="PABX", _assign='["tech@example.test"]')
         with (
-            mock.patch.object(
-                reassign,
-                "seed_ticket_routing",
-            ) as seed_ticket_routing,
-            mock.patch.object(
-                reassign,
-                "resolve_ticket_routing_policy",
-                return_value=None,
-            ) as resolve_policy,
-            mock.patch.object(
-                reassign,
-                "_current_assignee",
-                return_value="hendrik@local.test",
-            ),
-            mock.patch.object(
-                reassign,
-                "_native_team_users",
-                return_value=["tech.charlie@local.test"],
-            ) as native_team_users,
-            mock.patch.object(
-                reassign,
-                "_normalize_assignment",
-            ) as normalize_assignment,
-            mock.patch.object(
-                reassign,
-                "_release_for_native_team_assignment",
-            ) as release_for_native_team,
-            mock.patch.object(
-                reassign,
-                "_native_team_assignment_state",
-                return_value={
-                    "rule": "PABX - Support Rotation",
-                    "users": [
-                        "tech.charlie@local.test",
-                    ],
-                    "last_user": "",
-                },
-            ),
-            mock.patch.object(
-                reassign,
-                "resolve_contextual_team_assignment",
-                return_value={
-                    "coverage_applies": False,
-                    "coverage_rows": [],
-                    "eligible_users": [],
-                    "selected_user": "",
-                },
-            ),
-            mock.patch.object(
-                reassign.frappe.db,
-                "set_value",
-            ) as set_value,
+            mock.patch.object(reassign, "_get_old_doc", return_value=old),
+            mock.patch.object(reassign, "seed_ticket_routing"),
+            mock.patch.object(reassign, "resolve_ticket_routing_policy", return_value=None),
+            mock.patch.object(reassign, "get_ticket_assignment_policy", return_value=None),
+            mock.patch.object(reassign, "_current_assignee", return_value=None),
+            mock.patch.object(reassign, "_native_team_assignment_state", return_value={}),
+            mock.patch.object(reassign, "resolve_contextual_team_assignment", return_value={}),
+            mock.patch.object(reassign, "_assignment_history_capture_enabled", return_value=True),
+            mock.patch("telephony.time_booking_assignment_history._active", return_value={"name": "EPISODE"}) as active,
+            mock.patch.object(reassign, "_release_for_native_team_assignment", return_value="AUDIT") as retire,
+            mock.patch.object(reassign, "_record_assignment_end") as end,
+            mock.patch.object(reassign, "now_datetime", return_value="effective time"),
+            mock.patch.object(reassign, "frappe") as frappe_mock,
         ):
+            frappe_mock.session.user = "coordinator@example.test"
             reassign.reassign_if_routing_changed(doc)
 
-        seed_ticket_routing.assert_called_once_with(
-            doc,
-            method=None,
+        active.assert_called_once_with(ticket, owner)
+        end.assert_called_once_with(
+            ticket, owner, "EPISODE", "coordinator@example.test", "Routing Change",
+            retire.call_args.kwargs["note"], "AUDIT", "effective time",
         )
+        frappe_mock.db.commit.assert_not_called()
 
-        resolve_policy.assert_called_once_with(doc)
+    def test_pool_retirement_cancels_all_linked_assignments_and_clears_mirror(self):
+        doc = _TicketDoc(name="TEST-POOL-RETIREMENT", _assign='["previous@example.test"]')
+        with (
+            mock.patch.object(reassign, "_normalize_to_pool") as release,
+            mock.patch.object(reassign.frappe.db, "set_value") as set_value,
+        ):
+            reassign._release_for_native_team_assignment(doc, doc.name, note="Routing audit")
 
-        native_team_users.assert_called_once_with("PABX")
+        release.assert_called_once_with(doc.name, note="Routing audit")
+        self.assertEqual(set_value.call_args_list, [
+            mock.call("ToDo", {
+                "reference_type": "HD Ticket", "reference_name": doc.name, "status": ("!=", "Cancelled"),
+            }, "status", "Cancelled", update_modified=False),
+            mock.call("HD Ticket", doc.name, "_assign", "[]", update_modified=False),
+        ])
+        self.assertEqual(doc._assign, "[]")
 
-        normalize_assignment.assert_not_called()
-
-        release_for_native_team.assert_called_once()
-
-        args, kwargs = release_for_native_team.call_args
-
-        self.assertIs(args[0], doc)
-        self.assertEqual(
-            args[1],
-            "TEST-BOSCHENDAL-PABX-REASSIGN",
+    def test_ordinary_save_preserves_manual_pool_ownership(self):
+        doc = _TicketDoc(
+            name="TEST-CLAIMED-POOL", custom_service_area="SIM", agent_group="SIM",
+            custom_fulfilment_party="Telectro", custom_contextual_assignment_hold=1,
+            _assign='["claimant@example.test"]', custom_severity="Sev4",
         )
-
-        self.assertIn(
-            "group=PABX",
-            kwargs["note"],
-        )
-        set_value.assert_called_once_with(
-            "HD Ticket",
-            "TEST-BOSCHENDAL-PABX-REASSIGN",
-            "custom_contextual_assignment_hold",
-            0,
-            update_modified=False,
-        )
-
-        self.assertEqual(
-            doc.get("custom_contextual_assignment_hold"),
-            0,
-        )
-
+        old = _TicketDoc(doc, custom_severity="Sev3")
+        with (
+            mock.patch.object(reassign, "_get_old_doc", return_value=old),
+            mock.patch.object(reassign, "seed_ticket_routing") as seed,
+            mock.patch.object(reassign, "_release_for_native_team_assignment") as retire,
+            mock.patch.object(reassign.frappe.db, "set_value") as set_value,
+        ):
+            reassign.reassign_if_routing_changed(doc)
+        seed.assert_not_called()
+        retire.assert_not_called()
+        set_value.assert_not_called()
+        self.assertEqual(doc.custom_contextual_assignment_hold, 1)
+        self.assertEqual(doc._assign, '["claimant@example.test"]')
 
 class TestContextualCoverageReassignment(unittest.TestCase):
     def test_matching_coverage_without_capable_team_member_sets_hold_and_releases_owner(
@@ -568,7 +568,7 @@ class TestContextualCoverageReassignment(unittest.TestCase):
             selected_user,
         )
 
-    def test_no_contextual_coverage_clears_stale_hold_and_preserves_valid_native_owner(
+    def test_data_request_preserves_valid_native_owner_without_coverage(
         self,
     ):
         ticket = "TEST-NO-CONTEXTUAL-COVERAGE-REASSIGN"
@@ -582,8 +582,8 @@ class TestContextualCoverageReassignment(unittest.TestCase):
             custom_request_source="Customer",
             custom_customer="Emerald Life",
             custom_site_group="Emerald Life - Head Office",
-            custom_service_area="PABX",
-            agent_group="PABX",
+            custom_service_area="Data Request",
+            agent_group="Data Provisioning",
             custom_contextual_assignment_hold=1,
         )
 
@@ -611,7 +611,7 @@ class TestContextualCoverageReassignment(unittest.TestCase):
                 reassign,
                 "_native_team_assignment_state",
                 return_value={
-                    "rule": "PABX - Support Rotation",
+                    "rule": "Data Provisioning - Support Rotation",
                     "users": [current_user],
                     "last_user": current_user,
                 },
