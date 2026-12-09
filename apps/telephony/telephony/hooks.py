@@ -340,6 +340,10 @@ import os
 # Restore and verify controlled Workspace visibility after migrations.
 after_migrate = list(globals().get("after_migrate") or [])
 
+authority_state_after_migrate = "telephony.authority_state.install_authority_root"
+if authority_state_after_migrate not in after_migrate:
+    after_migrate.append(authority_state_after_migrate)
+
 managed_imap_capture_after_migrate = "telephony.managed_imap_capture.install_capture_table"
 if managed_imap_capture_after_migrate not in after_migrate:
     after_migrate.append(managed_imap_capture_after_migrate)
@@ -514,6 +518,7 @@ _append_hook(
 # --- Partner Permissions ---
 permission_query_conditions = {
     "Page": "telephony.commercial_reporting.page_query_condition",
+    "TELECTRO Authority State": "telephony.authority_state.authority_state_query",
     "HD Ticket": "telephony.permissions.hd_ticket_query_conditions",
 }
 
@@ -594,6 +599,8 @@ _append_hook(doc_events["HD Ticket"], "before_rename",
 for _event in ("before_validate", "before_change"):
     _append_hook(doc_events["DocShare"], _event,
                  "telephony.ticket_correspondence.prevent_private_share")
+    _append_hook(doc_events["DocShare"], _event,
+                 "telephony.authority_state.prevent_authority_state_share")
 
 # --- DocShare debug hook (OFF by default) ---
 if TELECTRO_DEBUG:

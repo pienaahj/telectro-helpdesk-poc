@@ -1,0 +1,35 @@
+{
+  "doctype": "DocType",
+  "name": "TELECTRO Authority State",
+  "module": "FTelephony",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": ["scope_kind", "scope_key", "generation"],
+  "fields": [
+    {
+      "fieldname": "scope_kind",
+      "fieldtype": "Select",
+      "label": "Scope Kind",
+      "options": "Root\nCustomer Policy\nParticipant Address\nRoute Identity",
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "scope_key",
+      "fieldtype": "Small Text",
+      "label": "Exact Scope Key",
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "generation",
+      "fieldtype": "Long Int",
+      "label": "Generation",
+      "read_only": 1,
+      "no_copy": 1
+    }
+  ],
+  "permissions": [],
+  "track_changes": 0,
+  "index_web_pages_for_search": 0
+}
