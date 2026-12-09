@@ -138,7 +138,7 @@ def get_customer_recipient_options(ticket_name: str):
 
     return eligible
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def resolve_customer_ticket(
     ticket_name: str,
     resolution_note: str,
@@ -241,7 +241,7 @@ def resolve_customer_ticket(
     }
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def add_customer_update(
     ticket_name: str,
     update_note: str,
@@ -355,7 +355,8 @@ def _create_customer_visible_portal_communication(doc, note: str):
         }
     )
 
-    with customer_portal_communication_scope(doc.name, frappe.session.user):
+    comm.flags.skip_add_signature = True
+    with customer_portal_communication_scope(comm, doc.name, frappe.session.user):
         comm.insert(ignore_permissions=True)
 
     return comm
@@ -416,6 +417,7 @@ def _add_portal_customer_update(doc, update_note: str, update_file: str | None):
         if update_file:
             update_file_doc = _get_portal_customer_visible_file(ticket_name, update_file)
 
+        locked = portal_correspondence.require_current_portal_publication(context)
         comm = _create_customer_visible_portal_communication(locked, update_note)
 
         update_file_link = None
@@ -432,7 +434,7 @@ def _add_portal_customer_update(doc, update_note: str, update_file: str | None):
             update_file_link.name if update_file_link else None,
         )
 
-    frappe.db.commit()
+        portal_correspondence.require_current_portal_publication(context)
 
     return {
         "name": ticket_name,
@@ -475,6 +477,9 @@ def _resolve_portal_customer_ticket(doc, resolution_note: str, completion_file: 
         locked.resolution_details = resolution_note
         locked.save(ignore_permissions=True)
 
+        locked = portal_correspondence.require_current_portal_publication(context)
+        if locked.status != "Resolved":
+            frappe.throw(_("The Ticket did not remain resolved during Portal publication."))
         comm = _create_customer_visible_portal_communication(locked, resolution_note)
 
         completion_file_link = None
@@ -490,11 +495,12 @@ def _resolve_portal_customer_ticket(doc, resolution_note: str, completion_file: 
             completion_file_link.name if completion_file_link else None,
         )
 
-    frappe.db.commit()
+        if portal_correspondence.require_current_portal_publication(context).status != "Resolved":
+            frappe.throw(_("The Ticket did not remain resolved during Portal publication."))
 
     return {
         "name": ticket_name,
-        "status": frappe.db.get_value("HD Ticket", ticket_name, "status"),
+        "status": "Resolved",
         "communication": comm.name,
         "communications_before": comm_count_before,
         "communications_after": _count_ticket_communications(ticket_name),
@@ -865,7 +871,7 @@ def get_customer_portal_correspondence(ticket_name: str):
     return portal_correspondence.portal_correspondence_state(ticket_name)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def reestablish_customer_portal_correspondence(
     ticket_name: str,
     expected_revision: int,
@@ -882,12 +888,10 @@ def reestablish_customer_portal_correspondence(
     except (TypeError, ValueError):
         frappe.throw(_("A valid correspondence revision is required"))
 
-    result = portal_correspondence.reestablish_portal_correspondence(
+    return portal_correspondence.reestablish_portal_correspondence(
         ticket_name,
         expected_revision=expected_revision,
     )
-    frappe.db.commit()
-    return result
 
 
 @frappe.whitelist()

@@ -1,10 +1,13 @@
 """Keep the upstream HD Ticket lifecycle for managed email promotion."""
 
+from contextvars import ContextVar
 from functools import partial
 
 import frappe
 from helpdesk.helpdesk.doctype.hd_ticket.hd_ticket import HDTicket
 
+
+_portal_intake_document = ContextVar("telectro_portal_ticket_after_insert", default=None)
 
 class ManagedHDTicket(HDTicket):
     def _save(self, *args, **kwargs):
@@ -46,16 +49,75 @@ class ManagedHDTicket(HDTicket):
         _recheck_native_classification(self)
         return result
 
-    def create_communication_via_contact(self, *args, **kwargs):
+    def _has_portal_provenance(self):
+        from telephony.customer_communication_privacy import portal_ticket_reference
+
+        return bool(portal_ticket_reference("HD Ticket", self.name))
+
+    def after_insert(self):
+        if not self._has_portal_provenance():
+            return super().after_insert()
+        token = _portal_intake_document.set(self)
+        try:
+            return super().after_insert()
+        finally:
+            _portal_intake_document.reset(token)
+
+    @frappe.whitelist()
+    def reply_via_agent(self, message, to=None, cc=None, bcc=None, attachments=None):
+        if self._has_portal_provenance():
+            frappe.throw("Use Customer Update or Customer Resolution for this Portal Ticket.", frappe.PermissionError)
+        return super().reply_via_agent(message, to=to, cc=cc, bcc=bcc, attachments=attachments or [])
+
+    @frappe.whitelist()
+    def create_communication_via_contact(self, message, attachments=None, new_ticket=False):
+        from telephony.customer_communication_privacy import portal_initial_communication_scope
         from telephony.managed_ticket_promotion import inserting_managed_ticket
 
-        if not (kwargs.get("new_ticket") and inserting_managed_ticket(self)):
-            return super().create_communication_via_contact(*args, **kwargs)
+        if new_ticket and inserting_managed_ticket(self):
+            return
+        if self._has_portal_provenance():
+            if not new_ticket or _portal_intake_document.get() is not self:
+                frappe.throw("Native replies are unavailable for this Portal Ticket.", frappe.PermissionError)
+            with portal_initial_communication_scope(self.name):
+                return super().create_communication_via_contact(message, attachments or [], new_ticket=True)
+        return super().create_communication_via_contact(message, attachments or [], new_ticket=new_ticket)
+
+    def run_notifications(self, method):
+        if self._has_portal_provenance() and not self.flags.portal_notifications_filtered:
+            # Native Notification.send_an_email creates a Communication and
+            # sends mail for the Ticket. Preserve its non-email channels.
+            self.flags.notifications = frappe.get_all(
+                "Notification",
+                filters={"enabled": 1, "document_type": self.doctype, "channel": ("!=", "Email")},
+                fields=["name", "event", "method"],
+            )
+            self.flags.portal_notifications_filtered = True
+        return super().run_notifications(method)
+
+    def on_communication_update(self, communication):
+        if (
+            self._has_portal_provenance()
+            and communication.sent_or_received == "Sent"
+            and communication.communication_medium == "Other"
+            and communication.custom_telectro_audience == "Customer"
+        ):
+            # Native outgoing callbacks can overwrite the status and fill the
+            # Ticket description from the message. Only record first response.
+            if not self.first_responded_on:
+                self.first_responded_on = frappe.utils.now_datetime()
+                self.save()
+            return
+        return super().on_communication_update(communication)
+
+    def handle_email_feedback(self):
+        if not self._has_portal_provenance():
+            return super().handle_email_feedback()
 
     def send_acknowledgement_email(self):
         from telephony.managed_ticket_promotion import inserting_managed_ticket
 
-        if not inserting_managed_ticket(self):
+        if not self._has_portal_provenance() and not inserting_managed_ticket(self):
             return super().send_acknowledgement_email()
 
     @frappe.whitelist()

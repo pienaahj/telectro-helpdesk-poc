@@ -16,7 +16,7 @@ from contextlib import contextmanager
 import frappe
 
 from telephony import ticket_correspondence as correspondence
-from telephony.authority_state import _authority_root
+from telephony.authority_state import _authority_root, _require_root
 from telephony.customer_communication_privacy import get_current_actor_access
 from telephony.telectro_ticket_edit_guard import validate_ticket_edit_rights
 from telephony.ticket_intake_method import FIELD as INTAKE_FIELD
@@ -154,7 +154,30 @@ def portal_correspondence_scope(ticket, *, operation="establish", expected_revis
             "relationship": _result(document),
             "ticket": parent,
             "access": access,
+            "material_context": correspondence._ticket_context(parent),
+            "requester": (parent.get("raised_by"), parent.get("contact")),
         }
+
+
+def require_current_portal_publication(context):
+    """Re-read the persisted authority for exactly the publication authorized above."""
+    _require_root()
+    authorized = context["relationship"]
+    ticket = frappe.get_doc("HD Ticket", authorized["ticket"], for_update=True)
+    if (
+        (ticket.get("raised_by"), ticket.get("contact")) != context["requester"]
+        or correspondence._ticket_context(ticket) != context["material_context"]
+    ):
+        raise frappe.ValidationError("Ticket context changed during Portal publication. Refresh and retry.")
+
+    _require_portal_identity(ticket, for_update=True)
+    relationship = correspondence._locked_relationship(authorized["ticket"])
+    if relationship is None or relationship.channel != CHANNEL or relationship.is_invalidated or (
+        _result(relationship) != authorized
+    ):
+        raise frappe.ValidationError("Portal correspondence changed during publication. Refresh and retry.")
+    _require_root()
+    return ticket
 
 
 def _transition(ticket, operation, expected_revision):

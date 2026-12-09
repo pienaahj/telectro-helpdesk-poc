@@ -34,6 +34,7 @@ _customer_portal_publication = ContextVar(
     "telectro_customer_portal_publication",
     default=None,
 )
+_portal_initial_communication = ContextVar("telectro_portal_initial_communication", default=None)
 
 
 @contextmanager
@@ -47,7 +48,7 @@ def managed_acknowledgement_scope(document):
 
 
 @contextmanager
-def customer_portal_communication_scope(ticket_name, actor):
+def customer_portal_communication_scope(document, ticket_name, actor):
     """Allow one verified Portal publication for the exact ticket and actor.
 
     The caller must already have validated Portal provenance and
@@ -63,11 +64,51 @@ def customer_portal_communication_scope(ticket_name, actor):
             frappe.PermissionError,
         )
 
-    token = _customer_portal_publication.set((ticket_name, actor))
+    token = _customer_portal_publication.set((document, ticket_name, actor))
     try:
         yield
     finally:
         _customer_portal_publication.reset(token)
+
+
+@contextmanager
+def portal_initial_communication_scope(ticket):
+    """Permit only the requester Communication made by native Portal intake."""
+    token = _portal_initial_communication.set((str(ticket), frappe.session.user))
+    try:
+        yield
+    finally:
+        _portal_initial_communication.reset(token)
+
+
+def portal_ticket_reference(doctype, name):
+    """Find Portal provenance for a Ticket or a native Communication chain."""
+    seen = set()
+    pending = [(doctype, name)]
+    while pending:
+        doctype, name = pending.pop()
+        if not name or (doctype, name) in seen:
+            continue
+        seen.add((doctype, name))
+        if doctype == "HD Ticket":
+            if frappe.db.get_value(doctype, name, "custom_intake_method") == "Portal":
+                return str(name)
+        elif doctype == "Communication":
+            row = frappe.db.get_value(
+                doctype, name, ["reference_doctype", "reference_name", "in_reply_to"], as_dict=True,
+            )
+            if row:
+                pending.extend((
+                    (row.reference_doctype, row.reference_name), ("Communication", row.in_reply_to),
+                ))
+    return None
+
+
+def _portal_communication_reference(doc):
+    return (
+        portal_ticket_reference(doc.get("reference_doctype"), doc.get("reference_name"))
+        or portal_ticket_reference("Communication", doc.get("in_reply_to"))
+    )
 
 
 def classify_actor_roles(roles, *, linked_hd_customers=()):
@@ -236,21 +277,10 @@ def classify_new_customer_communication(doc, method=None):
             frappe.PermissionError,
         )
 
-    if _managed_acknowledgement.get() is doc:
-        if not (
-            doc.reference_doctype == "HD Ticket" and doc.reference_name
-            and doc.sent_or_received == "Sent" and doc.communication_type == "Communication"
-            and doc.communication_medium == "Email" and doc.message_id and doc.recipients
-            and not doc.cc and not doc.bcc
-        ):
-            frappe.throw("Invalid confirmed Ticket acknowledgement.", frappe.PermissionError)
-        doc.custom_telectro_audience = "Customer"
-        return
-
     portal_publication = _customer_portal_publication.get()
 
-    if portal_publication is not None:
-        expected_ticket, expected_actor = portal_publication
+    if portal_publication is not None and portal_publication[0] is doc:
+        _, expected_ticket, expected_actor = portal_publication
 
         current_actor = str(
             getattr(frappe.session, "user", "") or ""
@@ -267,6 +297,9 @@ def classify_new_customer_communication(doc, method=None):
             not doc.get("recipients"),
             not doc.get("cc"),
             not doc.get("bcc"),
+            not doc.get("email_account"),
+            not doc.get("in_reply_to"),
+            not doc.get("message_id"),
         ))
 
         if not valid_publication:
@@ -275,6 +308,30 @@ def classify_new_customer_communication(doc, method=None):
                 frappe.PermissionError,
             )
 
+        doc.custom_telectro_audience = "Customer"
+        return
+
+    portal_ticket = _portal_communication_reference(doc)
+    if portal_ticket:
+        actor = frappe.session.user
+        if not (
+            _portal_initial_communication.get() == (portal_ticket, actor)
+            and doc.get("reference_doctype") == "HD Ticket"
+            and doc.get("sent_or_received") == "Received"
+            and doc.get("communication_medium") == "Email"
+            and doc.get("sender") == actor
+            and not any(doc.get(field) for field in ("recipients", "cc", "bcc", "in_reply_to"))
+        ):
+            frappe.throw("Use controlled Portal publication for this Ticket.", frappe.PermissionError)
+
+    if _managed_acknowledgement.get() is doc:
+        if not (
+            doc.reference_doctype == "HD Ticket" and doc.reference_name
+            and doc.sent_or_received == "Sent" and doc.communication_type == "Communication"
+            and doc.communication_medium == "Email" and doc.message_id and doc.recipients
+            and not doc.cc and not doc.bcc
+        ):
+            frappe.throw("Invalid confirmed Ticket acknowledgement.", frappe.PermissionError)
         doc.custom_telectro_audience = "Customer"
         return
 
@@ -360,6 +417,17 @@ def validate_communication_audience_integrity(doc, method=None):
 
     if previous is None:
         return
+
+    if _portal_communication_reference(doc) or _portal_communication_reference(previous):
+        if any(
+            (doc.get(field) or "") != (previous.get(field) or "")
+            for field in (
+                "reference_doctype", "reference_name", "sent_or_received", "communication_medium",
+                "communication_type", "email_account", "in_reply_to", "message_id",
+                "sender", "recipients", "cc", "bcc", "content", "subject",
+            )
+        ):
+            frappe.throw("Portal Communication provenance and content cannot be changed.", frappe.PermissionError)
 
     if (
         previous.get("reference_doctype") != "HD Ticket"
