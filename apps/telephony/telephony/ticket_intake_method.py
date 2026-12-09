@@ -129,29 +129,57 @@ def create_agent_ticket(doc, attachments=None):
         return native_create(doc, [] if attachments is None else attachments)
 
 
-def _require_customer_portal_identity():
-    user = frappe.session.user
-    account = frappe.db.get_value("User", user, ["enabled", "user_type"], as_dict=True)
+def _portal_customers(user, *, for_update=False):
+    """Resolve the HD Customer links with an optional current locking read."""
+    if not for_update:
+        return get_customer(user)
+    return frappe.db.sql("""
+        SELECT link.link_name
+        FROM `tabDynamic Link` link
+        JOIN `tabContact` contact ON contact.name = link.parent
+        WHERE link.parentfield = 'links'
+          AND link.parenttype = 'Contact'
+          AND link.link_doctype = 'HD Customer'
+          AND (link.parent = %s OR contact.email_id = %s)
+        FOR UPDATE
+    """, (user, user), pluck=True)
+
+
+def customer_portal_identity(user, *, for_update=False):
+    """Resolve one existing, enabled Customer Portal identity for an exact user.
+
+    This is the same identity model used for Portal creation. It is also used
+    when establishing correspondence for an already-recorded Portal Ticket.
+    Locking reads defeat an older REPEATABLE READ snapshot at the decision point.
+    """
+    user = str(user or "").strip()
+    account = frappe.db.get_value(
+        "User", user, ["enabled", "user_type"], as_dict=True, for_update=for_update,
+    )
     if (
         user == "Administrator"
         or not account
         or not account.enabled
         or account.user_type != "Website User"
-        or is_agent()
+        or is_agent(user)
     ):
         frappe.throw("Customer Portal Ticket creation requires an enabled Customer Portal account.", frappe.PermissionError)
 
-    customers = get_customer(user)
+    customers = _portal_customers(user, for_update=for_update)
     if len(customers) != 1 or classify_actor_roles(frappe.get_roles(user), linked_hd_customers=customers) != "customer":
         frappe.throw("Customer Portal Ticket creation requires a single authorized Customer.", frappe.PermissionError)
 
     customer = customers[0]
-    erp_customer = frappe.db.get_value("HD Customer", customer, "custom_erp_customer")
-    contacts = frappe.db.get_values("Contact", {"email_id": user}, "name", pluck=True, limit=2)
+    erp_customer = frappe.db.get_value(
+        "HD Customer", customer, "custom_erp_customer", for_update=for_update,
+    )
+    contacts = frappe.db.get_values(
+        "Contact", {"email_id": user}, "name", pluck=True, limit=2, for_update=for_update,
+    )
     if (
         not erp_customer
         or len(contacts) > 1
-        or (contacts and get_customer(contacts[0]) != customers)
+        or (contacts and _portal_customers(contacts[0], for_update=for_update) != customers)
     ):
         frappe.throw("Could not establish the Customer Portal Ticket identity.", frappe.PermissionError)
 
@@ -161,6 +189,10 @@ def _require_customer_portal_identity():
         "customer": customer,
         "custom_customer": erp_customer,
     }
+
+
+def _require_customer_portal_identity():
+    return customer_portal_identity(frappe.session.user)
 
 
 @frappe.whitelist(methods=["POST"])
