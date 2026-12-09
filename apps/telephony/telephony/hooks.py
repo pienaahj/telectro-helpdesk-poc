@@ -688,7 +688,8 @@ auth_hooks.append("telephony.authority_mutations.lock_rest_authority_write")
 for _authority_doctype in ("TELECTRO Email Authority", "Contact", "Customer", "HD Customer", "Location", "Email Account"):
     _authority_events = doc_events.setdefault(_authority_doctype, {})
     for _event, _handler in (
-        ("on_trash", "telephony.authority_mutations.before_authority_delete"),
+        ("before_rename", "telephony.authority_mutations.before_authority_rename"),
+        ("after_rename", "telephony.authority_mutations.after_authority_rename"),
         ("after_delete", "telephony.authority_mutations.after_authority_delete"),
     ):
         _handlers = _authority_events.get(_event, [])
@@ -700,6 +701,9 @@ for _authority_doctype in ("TELECTRO Email Authority", "Contact", "Customer", "H
 override_whitelisted_methods = dict(globals().get("override_whitelisted_methods") or {})
 override_whitelisted_methods.update({
     "frappe.client.delete": "telephony.authority_mutations.delete",
+    "frappe.client.rename_doc": "telephony.authority_mutations.rename_doc",
+    "frappe.model.rename_doc.update_document_title": "telephony.authority_mutations.update_document_title",
+    "erpnext.utilities.doctype.rename_tool.rename_tool.upload": "telephony.authority_mutations.rename_tool_upload",
     "frappe.desk.reportview.delete_items": "telephony.authority_mutations.delete_items",
     "frappe.email.doctype.email_queue.email_queue.bulk_retry": "telephony.managed_email_queue.bulk_retry",
     "frappe.desk.desktop.get_desktop_page": "telephony.commercial_reporting.get_desktop_page",

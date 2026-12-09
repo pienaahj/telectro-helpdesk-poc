@@ -39,9 +39,11 @@ class _RootScope:
     marker: str
     active: bool = True
     complete: bool = False
+    retained: bool = False
 
     def revoke(self):
         self.active = False
+        self.retained = False
 
     def finish_transaction(self):
         self.complete = True
@@ -127,7 +129,7 @@ def _require_new_authority_operation():
 
 def _check_scope_connection(scope):
     if (
-        scope is None or not scope.active or frappe.local.db is not scope.database
+        scope is None or not scope.active or scope.complete or frappe.local.db is not scope.database
         or scope.database._conn is not scope.connection or not scope.connection.open
         or frappe.session.user != scope.actor
     ):
@@ -153,7 +155,7 @@ def _require_root(*, restore_marker=True):
 
 
 @contextmanager
-def _authority_root(*, guest_contact_write=False):
+def _authority_root(*, guest_contact_write=False, retain_for_request=False):
     """Hold the fixed primary-key row in the enclosing business transaction.
 
     Use the controlled savepoint helper for subunits. The owner must keep DDL,
@@ -163,6 +165,8 @@ def _authority_root(*, guest_contact_write=False):
     if not actor or (actor == "Guest" and not guest_contact_write):
         _private()
     if _active_root.get() is not None:
+        if retain_for_request:
+            raise AuthorityScopeExpired("REST authority must begin before the native operation.")
         _require_root()
         yield
         return
@@ -184,7 +188,7 @@ def _authority_root(*, guest_contact_write=False):
     _validate_root(rows)
     if db.sql("SELECT @@in_transaction, @@autocommit") != ((1, 0),):
         raise AuthorityStateUnavailable("Authority state requires a caller-owned transaction.")
-    scope = _RootScope(db, db._conn, actor, f"ucc_root_{uuid4().hex}")
+    scope = _RootScope(db, db._conn, actor, f"ucc_root_{uuid4().hex}", retained=retain_for_request)
     db.savepoint(scope.marker)
     db.before_commit.add(scope.revoke)
     db.before_rollback.add(scope.revoke)
@@ -195,7 +199,32 @@ def _authority_root(*, guest_contact_write=False):
     try:
         yield
     finally:
-        scope.revoke()
+        scope.active = False
+        _active_root.reset(token)
+
+
+@contextmanager
+def _resume_request_root(scope):
+    """Reuse a pre-locked REST root only while its original marker is live."""
+    if not scope.retained or scope.complete:
+        raise AuthorityScopeExpired("The REST authority transaction is no longer available.")
+    if _active_root.get() is scope:
+        _require_root()
+        yield
+        return
+    if _active_root.get() is not None or scope.active:
+        raise AuthorityScopeExpired("A different authority operation is active.")
+    scope.active = True
+    token = _active_root.set(scope)
+    try:
+        try:
+            _require_root()
+        except AuthorityScopeExpired:
+            scope.revoke()
+            raise
+        yield
+    finally:
+        scope.active = False
         _active_root.reset(token)
 
 
