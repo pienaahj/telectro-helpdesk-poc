@@ -586,6 +586,15 @@ _append_hook(doc_events["HD Ticket"], "on_update", "telephony.telectro_reassign_
 _append_hook(doc_events["HD Ticket"], "on_update", "telephony.telectro_assign_sync.sync_ticket_assignments")
 _append_hook(doc_events["HD Ticket"], "on_update", "telephony.docshare_guard.hd_ticket_on_update")
 
+# Preserve private correspondence evidence on framework lifecycle operations.
+_append_hook(doc_events["HD Ticket"], "on_trash",
+             "telephony.ticket_correspondence.prevent_ticket_deletion")
+_append_hook(doc_events["HD Ticket"], "before_rename",
+             "telephony.ticket_correspondence.prevent_ticket_rename")
+for _event in ("before_validate", "before_change"):
+    _append_hook(doc_events["DocShare"], _event,
+                 "telephony.ticket_correspondence.prevent_private_share")
+
 # --- DocShare debug hook (OFF by default) ---
 if TELECTRO_DEBUG:
     _append_hook(doc_events["DocShare"], "before_insert", "telephony.debug_docshare.log_pool_hd_ticket_docshare")

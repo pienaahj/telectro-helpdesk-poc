@@ -1,0 +1,72 @@
+{
+  "doctype": "DocType",
+  "name": "TELECTRO Ticket Correspondence",
+  "module": "FTelephony",
+  "engine": "InnoDB",
+  "autoname": "hash",
+  "allow_rename": 0,
+  "field_order": [
+    "ticket",
+    "channel",
+    "recipient_email",
+    "represented_contact",
+    "revision",
+    "is_invalidated"
+  ],
+  "fields": [
+    {
+      "fieldname": "ticket",
+      "fieldtype": "Link",
+      "label": "Ticket",
+      "options": "HD Ticket",
+      "reqd": 1,
+      "unique": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "channel",
+      "fieldtype": "Select",
+      "label": "Channel",
+      "options": "Email\nPortal",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "recipient_email",
+      "fieldtype": "Data",
+      "label": "Recipient Email",
+      "length": 140,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "represented_contact",
+      "fieldtype": "Data",
+      "label": "Represented Contact",
+      "length": 140,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "revision",
+      "fieldtype": "Int",
+      "label": "Revision",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "is_invalidated",
+      "fieldtype": "Check",
+      "label": "Invalidated",
+      "default": "0",
+      "read_only": 1,
+      "no_copy": 1
+    }
+  ],
+  "permissions": [],
+  "track_changes": 0,
+  "index_web_pages_for_search": 0
+}
