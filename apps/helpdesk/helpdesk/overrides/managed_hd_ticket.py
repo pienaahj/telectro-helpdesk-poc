@@ -7,6 +7,23 @@ from helpdesk.helpdesk.doctype.hd_ticket.hd_ticket import HDTicket
 
 
 class ManagedHDTicket(HDTicket):
+    def _save(self, *args, **kwargs):
+        from telephony.managed_ticket_classification import _native_classification_save
+
+        with _native_classification_save(self):
+            return super()._save(*args, **kwargs)
+
+    def check_if_latest(self):
+        from telephony.managed_ticket_classification import (
+            _prepare_native_classification,
+            _recheck_native_classification,
+        )
+
+        _prepare_native_classification(self)
+        result = super().check_if_latest()
+        _recheck_native_classification(self)
+        return result
+
     def create_communication_via_contact(self, *args, **kwargs):
         from telephony.managed_ticket_promotion import inserting_managed_ticket
 

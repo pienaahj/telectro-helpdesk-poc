@@ -135,7 +135,7 @@ def _record_assignment_end(ticket, user, episode, actor, source, reason, event_i
 
 
 def _normalize_assignment(ticket: str, owner_email: str, note: str | None = None,
-                          *, comment_name: str | None = None):
+                          *, comment_name: str | None = None, locked_todos=None):
     """
     Enforce pilot invariant:
       - HD Ticket._assign = JSON list with exactly one user
@@ -158,19 +158,20 @@ def _normalize_assignment(ticket: str, owner_email: str, note: str | None = None
         (assign_json, ticket),
     )
 
-    todos = frappe.get_all(
-        "ToDo",
-        filters={
-            "reference_type": "HD Ticket",
-            "reference_name": ticket,
-            "status": "Open",
-        },
-        fields=["name", "allocated_to", "creation"],
-        order_by="creation asc",
-        ignore_permissions=True,
-        limit_page_length=200,
-    )
-
+    todos = locked_todos
+    if todos is None:
+        todos = frappe.get_all(
+            "ToDo",
+            filters={
+                "reference_type": "HD Ticket",
+                "reference_name": ticket,
+                "status": "Open",
+            },
+            fields=["name", "allocated_to", "creation"],
+            order_by="creation asc",
+            ignore_permissions=True,
+            limit_page_length=200,
+        )
     kept_open = 0
 
     for t in todos:
@@ -721,19 +722,32 @@ def telectro_handoff_ticket(ticket: str, to_user: str, reason: str = "", service
 
     from telephony.managed_ticket_promotion import promoted_pending
 
-    managed = bool(promoted_pending(ticket))
-    if service_area is not None and not managed:
+    if service_area is None:
+        return _handoff(ticket, to_user, reason, user, bool(promoted_pending(ticket)))
+
+    from telephony.managed_ticket_classification import _classification_preflight
+
+    previous = frappe.get_doc("HD Ticket", ticket)
+    pending_name = promoted_pending(previous.name)
+    if not pending_name:
         return {"ok": 0, "reason": "classification_requires_managed_ticket"}
+
+    service_area = service_area.strip()
+    route = (service_area, previous.agent_group, previous.custom_site_group)
+    with _classification_preflight(previous, pending_name, route):
+        return _handoff(ticket, to_user, reason, user, True, service_area)
+
+
+def _handoff(ticket, to_user, reason, user, managed, service_area=None):
     doc = frappe.get_doc("HD Ticket", ticket, for_update=True) if managed else frappe.get_doc("HD Ticket", ticket)
     if managed:
         from telephony.managed_ticket_access import technician_eligible
-        from telephony.managed_ticket_classification import eligible_destination
+        from telephony.managed_ticket_classification import _authorize_handoff_classification
 
         if service_area is None:
             eligible = technician_eligible(doc, to_user)
         else:
-            service_area = service_area.strip()
-            eligible = bool(eligible_destination(doc, service_area, to_user))
+            eligible = _authorize_handoff_classification(doc, service_area, to_user)
         if not eligible:
             return {"ok": 0, "reason": "destination_not_eligible"}
 
@@ -757,8 +771,20 @@ def telectro_handoff_ticket(ticket: str, to_user: str, reason: str = "", service
     if history_enabled:
         from telephony.time_booking_assignment_history import _lock_ticket
         _lock_ticket(ticket)
-    current = frappe.db.get_value("HD Ticket", ticket, "_assign") or ""
+    locked_todos = None
+    if service_area is not None:
+        from telephony.managed_ticket_classification import _current_open_todos
+
+        current = doc.get("_assign") or ""
+        locked_todos = _current_open_todos(ticket)
+    else:
+        current = frappe.db.get_value("HD Ticket", ticket, "_assign") or ""
     from_user = _first_assignee(current)
+    if locked_todos is not None and (
+        [row.allocated_to for row in locked_todos] != ([from_user] if from_user else [])
+        or current not in (("", "[]") if not from_user else (json.dumps([from_user]),))
+    ):
+        return {"ok": 0, "reason": "ownership_changed"}
 
     if from_user == to_user:
         return {
@@ -775,22 +801,23 @@ def telectro_handoff_ticket(ticket: str, to_user: str, reason: str = "", service
         user,
     )
 
+    assignment_options = {"locked_todos": locked_todos} if locked_todos is not None else {}
     try:
         if history_enabled:
             from frappe.utils import now_datetime
             episode = _history_active_episode(ticket, from_user) if from_user else None
             at = now_datetime()
-            transition_id = _normalize_assignment(ticket, to_user, note=msg)
+            transition_id = _normalize_assignment(ticket, to_user, note=msg, **assignment_options)
             if from_user:
                 _record_assignment_end(ticket, from_user, episode, user,
                                        "Controlled Handoff", reason, transition_id, at)
             _record_assignment_start(ticket, to_user, user,
                                      "Controlled Handoff", reason, transition_id, at)
         else:
-            _normalize_assignment(ticket, to_user, note=msg)
+            _normalize_assignment(ticket, to_user, note=msg, **assignment_options)
 
         if service_area is not None:
-            doc.reload()
+            doc._assign = frappe.db.get_value("HD Ticket", ticket, "_assign", for_update=True)
             doc.custom_service_area = service_area
             doc.save(ignore_permissions=True)
 
