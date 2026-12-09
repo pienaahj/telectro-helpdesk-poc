@@ -648,7 +648,7 @@ for p in [
     "/assets/telephony/js/partner_acceptance_review.js?v=2026-05-13-3",
     "/assets/telephony/js/partner_route_guard.js?v=2026-08-24-1",
     "/assets/telephony/js/telectro_handoff_action.js?v=2026-06-09-1",
-     "/assets/telephony/js/customer_resolution_action.js?v=2026-06-04-1",
+     "/assets/telephony/js/customer_resolution_action.js?v=2026-12-09-1",
     "/assets/telephony/js/telectro_location_map_zoom.js?v=2026-05-29-1",
 ]:
     if p not in app_include_js:

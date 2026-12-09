@@ -30,6 +30,10 @@ _customer_outbound_intent = ContextVar(
     default=None,
 )
 _managed_acknowledgement = ContextVar("confirmed_managed_acknowledgement", default=None)
+_customer_portal_publication = ContextVar(
+    "telectro_customer_portal_publication",
+    default=None,
+)
 
 
 @contextmanager
@@ -40,6 +44,30 @@ def managed_acknowledgement_scope(document):
         yield
     finally:
         _managed_acknowledgement.reset(token)
+
+
+@contextmanager
+def customer_portal_communication_scope(ticket_name, actor):
+    """Allow one verified Portal publication for the exact ticket and actor.
+
+    The caller must already have validated Portal provenance and
+    correspondence authority. This scope only authorises the audience
+    classification of the resulting Portal Communication.
+    """
+    ticket_name = str(ticket_name or "").strip()
+    actor = str(actor or "").strip()
+
+    if not ticket_name or not actor:
+        frappe.throw(
+            "Portal publication requires a ticket and actor.",
+            frappe.PermissionError,
+        )
+
+    token = _customer_portal_publication.set((ticket_name, actor))
+    try:
+        yield
+    finally:
+        _customer_portal_publication.reset(token)
 
 
 def classify_actor_roles(roles, *, linked_hd_customers=()):
@@ -98,7 +126,7 @@ def can_view_communication(
     # separately authorised Partner workflow.
     return False
 
-def get_current_actor_access(ticket_name):
+def get_current_actor_access(ticket_name, *, for_update=False):
     """Resolve Communication access from the authenticated session.
 
     Never accept an actor identity, ticket ownership decision,
@@ -108,7 +136,19 @@ def get_current_actor_access(ticket_name):
     ticket_name = str(ticket_name or "").strip()
 
     user = frappe.session.user or "Guest"
-    roles = set(frappe.get_roles(user))
+    roles = current_roles(user, for_update=for_update)
+
+    if for_update:
+        account = frappe.db.get_value(
+            "User", user, ["enabled", "user_type"], as_dict=True, for_update=True,
+        )
+        if not roles or not account or not account.enabled:
+            return {
+                "actor_kind": "unknown",
+                "ticket_read_allowed": False,
+                "is_ticket_customer": False,
+                "roles": frozenset(),
+            }
 
     linked_hd_customers = []
 
@@ -148,7 +188,32 @@ def get_current_actor_access(ticket_name):
         "actor_kind": actor_kind,
         "ticket_read_allowed": ticket_read_allowed,
         "is_ticket_customer": is_ticket_customer,
+        "roles": frozenset(roles),
     }
+
+
+def current_roles(user, *, for_update=False):
+    """Return the role set, or a fail-closed empty set on stale authority."""
+
+    roles = set(frappe.get_roles(user) or ())
+
+    if not for_update:
+        return roles
+
+    from frappe.permissions import AUTOMATIC_ROLES
+
+    persisted = set(frappe.db.get_values(
+        "Has Role",
+        {"parent": user, "parenttype": "User", "parentfield": "roles"},
+        "role",
+        pluck=True,
+        for_update=True,
+    ))
+
+    if roles.difference(AUTOMATIC_ROLES) != persisted.difference(AUTOMATIC_ROLES):
+        return set()
+
+    return persisted.union(roles.intersection(AUTOMATIC_ROLES))
 
 def classify_new_customer_communication(doc, method=None):
     """Classify a new, authenticated Customer-originated message.
@@ -179,6 +244,37 @@ def classify_new_customer_communication(doc, method=None):
             and not doc.cc and not doc.bcc
         ):
             frappe.throw("Invalid confirmed Ticket acknowledgement.", frappe.PermissionError)
+        doc.custom_telectro_audience = "Customer"
+        return
+
+    portal_publication = _customer_portal_publication.get()
+
+    if portal_publication is not None:
+        expected_ticket, expected_actor = portal_publication
+
+        current_actor = str(
+            getattr(frappe.session, "user", "") or ""
+        ).strip()
+
+        valid_publication = all((
+            doc.get("reference_doctype") == "HD Ticket",
+            str(doc.get("reference_name") or "") == expected_ticket,
+            doc.get("sent_or_received") == "Sent",
+            doc.get("communication_type") == "Communication",
+            doc.get("communication_medium") == "Other",
+            str(doc.get("sender") or "").strip() == expected_actor,
+            current_actor == expected_actor,
+            not doc.get("recipients"),
+            not doc.get("cc"),
+            not doc.get("bcc"),
+        ))
+
+        if not valid_publication:
+            frappe.throw(
+                "Portal Communication does not match the authorised publication.",
+                frappe.PermissionError,
+            )
+
         doc.custom_telectro_audience = "Customer"
         return
 

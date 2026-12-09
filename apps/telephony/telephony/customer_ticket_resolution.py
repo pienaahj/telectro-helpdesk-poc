@@ -2,9 +2,11 @@ import frappe
 from frappe import _
 from frappe.utils import now_datetime
 from frappe.utils.data import escape_html
+from telephony import ticket_portal_correspondence as portal_correspondence
 from telephony.customer_communication_privacy import (
     require_customer_update_authority,
     customer_outbound_communication_scope,
+    customer_portal_communication_scope,
 )
 
 _INTERNAL_RESOLUTION_ROLES = {
@@ -161,6 +163,13 @@ def resolve_customer_ticket(
     if not _is_customer_ticket(doc):
         frappe.throw(_("This action is only available for Customer tickets"))
 
+    if _is_portal_ticket(doc):
+        return _resolve_portal_customer_ticket(
+            doc,
+            resolution_note,
+            completion_file,
+        )
+
     current_status = (doc.get("status") or "").strip()
     if current_status in {"Resolved", "Closed"}:
         frappe.throw(_("This ticket is already resolved or closed"))
@@ -258,6 +267,9 @@ def add_customer_update(
     if not _is_customer_ticket(doc):
         frappe.throw(_("This action is only available for Customer tickets"))
 
+    if _is_portal_ticket(doc):
+        return _add_portal_customer_update(doc, update_note, update_file)
+
     current_status = (doc.get("status") or "").strip()
     if current_status in {"Closed", "Archived"}:
         frappe.throw(_("This ticket is closed or archived"))
@@ -315,6 +327,187 @@ def add_customer_update(
     }
     
     
+def _portal_publication_content(note: str) -> str:
+    return (
+        '<div class="ql-editor read-mode">'
+        f"<p>{escape_html(note)}</p>"
+        "</div>"
+    )
+
+
+def _create_customer_visible_portal_communication(doc, note: str):
+    """Persist one Portal-visible Communication without any Email fields."""
+    comm = frappe.get_doc(
+        {
+            "doctype": "Communication",
+            "communication_type": "Communication",
+            "communication_medium": "Other",
+            "sent_or_received": "Sent",
+            "email_status": "",
+            "delivery_status": "",
+            "sender": frappe.session.user,
+            "subject": f"Re: {doc.get('subject') or doc.name} (#{doc.name})",
+            "content": _portal_publication_content(note),
+            "status": "Linked",
+            "reference_doctype": "HD Ticket",
+            "reference_name": doc.name,
+            "communication_date": now_datetime(),
+        }
+    )
+
+    with customer_portal_communication_scope(doc.name, frappe.session.user):
+        comm.insert(ignore_permissions=True)
+
+    return comm
+
+
+def _portal_expected_revision(ticket_name: str) -> int:
+    state = portal_correspondence.portal_correspondence_state(ticket_name)
+
+    if state["exists"] and state["channel"] != "Portal":
+        frappe.throw(
+            _("An existing Email correspondence relationship cannot be converted to Portal."),
+            frappe.PermissionError,
+        )
+
+    if state["exists"] and state["is_invalidated"]:
+        frappe.throw(
+            _("Portal correspondence is invalidated at revision {0}. Re-establish it before publishing.").format(
+                state["revision"],
+            ),
+            frappe.ValidationError,
+        )
+
+    return state["revision"] if state["exists"] else 0
+
+
+def _get_portal_customer_visible_file(ticket_name: str, file_ref: str):
+    file_doc = _get_customer_visible_ticket_file(ticket_name, file_ref)
+    if (
+        file_doc.get("attached_to_doctype") != "HD Ticket"
+        or str(file_doc.get("attached_to_name")) != str(ticket_name)
+    ):
+        frappe.throw(
+            _("Portal attachments must already be attached to this ticket."),
+            frappe.PermissionError,
+        )
+    return file_doc
+
+
+def _add_portal_customer_update(doc, update_note: str, update_file: str | None):
+    ticket_name = doc.name
+    update_file = (update_file or "").strip()
+
+    expected_revision = _portal_expected_revision(ticket_name)
+    comm_count_before = _count_ticket_communications(ticket_name)
+    comment_count_before = _count_ticket_comments(ticket_name)
+
+    with portal_correspondence.portal_correspondence_scope(
+        ticket_name,
+        operation="establish",
+        expected_revision=expected_revision,
+    ) as context:
+        locked = context["ticket"]
+        current_status = (locked.get("status") or "").strip()
+        if current_status in {"Closed", "Archived"}:
+            frappe.throw(_("This ticket is closed or archived"))
+
+        update_file_doc = None
+        if update_file:
+            update_file_doc = _get_portal_customer_visible_file(ticket_name, update_file)
+
+        comm = _create_customer_visible_portal_communication(locked, update_note)
+
+        update_file_link = None
+        if update_file_doc:
+            update_file_link = _attach_file_to_customer_communication(
+                communication_name=comm.name,
+                file_doc=update_file_doc,
+            )
+
+        audit_comment = _add_internal_customer_update_audit_comment(
+            ticket_name,
+            update_note,
+            comm.name,
+            update_file_link.name if update_file_link else None,
+        )
+
+    frappe.db.commit()
+
+    return {
+        "name": ticket_name,
+        "status": frappe.db.get_value("HD Ticket", ticket_name, "status"),
+        "communication": comm.name,
+        "communications_before": comm_count_before,
+        "communications_after": _count_ticket_communications(ticket_name),
+        "comment": audit_comment.name if audit_comment else None,
+        "comments_before": comment_count_before,
+        "comments_after": _count_ticket_comments(ticket_name),
+        "message": _("Customer update published to Portal."),
+        "update_file": update_file_link.name if update_file_link else None,
+        "channel": context["relationship"]["channel"],
+        "correspondence_revision": context["relationship"]["revision"],
+    }
+
+
+def _resolve_portal_customer_ticket(doc, resolution_note: str, completion_file: str | None):
+    ticket_name = doc.name
+
+    expected_revision = _portal_expected_revision(ticket_name)
+    comm_count_before = _count_ticket_communications(ticket_name)
+    comment_count_before = _count_ticket_comments(ticket_name)
+
+    with portal_correspondence.portal_correspondence_scope(
+        ticket_name,
+        operation="establish",
+        expected_revision=expected_revision,
+    ) as context:
+        locked = context["ticket"]
+        current_status = (locked.get("status") or "").strip()
+        if current_status in {"Resolved", "Closed"}:
+            frappe.throw(_("This ticket is already resolved or closed"))
+
+        completion_file_doc = None
+        if completion_file:
+            completion_file_doc = _get_portal_customer_visible_file(ticket_name, completion_file)
+
+        locked.status = "Resolved"
+        locked.resolution_details = resolution_note
+        locked.save(ignore_permissions=True)
+
+        comm = _create_customer_visible_portal_communication(locked, resolution_note)
+
+        completion_file_link = None
+        if completion_file_doc:
+            completion_file_link = _attach_completion_file_to_customer_communication(
+                communication_name=comm.name,
+                file_doc=completion_file_doc,
+            )
+
+        audit_comment = _add_internal_resolution_audit_comment(
+            ticket_name,
+            resolution_note,
+            completion_file_link.name if completion_file_link else None,
+        )
+
+    frappe.db.commit()
+
+    return {
+        "name": ticket_name,
+        "status": frappe.db.get_value("HD Ticket", ticket_name, "status"),
+        "communication": comm.name,
+        "communications_before": comm_count_before,
+        "communications_after": _count_ticket_communications(ticket_name),
+        "comment": audit_comment.name if audit_comment else None,
+        "comments_before": comment_count_before,
+        "comments_after": _count_ticket_comments(ticket_name),
+        "message": _("Customer resolution published to Portal."),
+        "completion_file": completion_file_link.name if completion_file_link else None,
+        "channel": context["relationship"]["channel"],
+        "correspondence_revision": context["relationship"]["revision"],
+    }
+
+
 def _attach_file_to_customer_communication(
     communication_name: str,
     file_doc,
@@ -408,6 +601,11 @@ def _is_customer_ticket(doc) -> bool:
         return True
 
     return False
+
+
+def _is_portal_ticket(doc) -> bool:
+    """Positive server-controlled Portal provenance, never a client flag."""
+    return (doc.get("custom_intake_method") or "").strip() == "Portal"
 
 def _create_customer_visible_update_communication(
     doc,
@@ -635,6 +833,63 @@ def _get_customer_completion_evidence_file(
 
     return file_doc
   
+@frappe.whitelist()
+def get_customer_portal_correspondence(ticket_name: str):
+    """Return safe Portal correspondence state for the technician dialog."""
+    ticket_name = (ticket_name or "").strip()
+    if not ticket_name:
+        frappe.throw(_("Ticket is required"))
+
+    _require_internal_resolution_access()
+
+    from telephony.customer_communication_privacy import get_current_actor_access
+
+    access = get_current_actor_access(ticket_name)
+    if not (
+        access["actor_kind"] == "internal"
+        and access["ticket_read_allowed"]
+        and frappe.has_permission("HD Ticket", "write", doc=ticket_name)
+    ):
+        frappe.throw(
+            _("Internal ticket read and write access is required."),
+            frappe.PermissionError,
+        )
+
+    doc = frappe.get_doc("HD Ticket", ticket_name)
+    if not _is_portal_ticket(doc):
+        frappe.throw(
+            _("Portal correspondence is only available for Portal tickets."),
+            frappe.PermissionError,
+        )
+
+    return portal_correspondence.portal_correspondence_state(ticket_name)
+
+
+@frappe.whitelist()
+def reestablish_customer_portal_correspondence(
+    ticket_name: str,
+    expected_revision: int,
+):
+    """Explicitly re-establish invalidated Portal correspondence."""
+    ticket_name = (ticket_name or "").strip()
+    if not ticket_name:
+        frappe.throw(_("Ticket is required"))
+
+    _require_internal_resolution_access()
+
+    try:
+        expected_revision = int(expected_revision)
+    except (TypeError, ValueError):
+        frappe.throw(_("A valid correspondence revision is required"))
+
+    result = portal_correspondence.reestablish_portal_correspondence(
+        ticket_name,
+        expected_revision=expected_revision,
+    )
+    frappe.db.commit()
+    return result
+
+
 @frappe.whitelist()
 def download_customer_completion_evidence(
     ticket_name: str,

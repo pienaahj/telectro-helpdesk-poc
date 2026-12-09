@@ -8,7 +8,7 @@ import frappe
 from helpdesk.helpdesk.doctype.hd_ticket.api import new as native_create
 from helpdesk.utils import get_customer, is_agent
 
-from telephony.customer_communication_privacy import classify_actor_roles
+from telephony.customer_communication_privacy import classify_actor_roles, current_roles
 
 FIELD = "custom_intake_method"
 
@@ -145,6 +145,14 @@ def _portal_customers(user, *, for_update=False):
     """, (user, user), pluck=True)
 
 
+def _is_agent(user, roles, *, for_update=False):
+    if user == "Administrator" or roles.intersection({"Agent", "Agent Manager"}):
+        return True
+    return bool(frappe.db.get_value(
+        "HD Agent", user, "name", for_update=for_update,
+    ))
+
+
 def customer_portal_identity(user, *, for_update=False):
     """Resolve one existing, enabled Customer Portal identity for an exact user.
 
@@ -156,17 +164,19 @@ def customer_portal_identity(user, *, for_update=False):
     account = frappe.db.get_value(
         "User", user, ["enabled", "user_type"], as_dict=True, for_update=for_update,
     )
+    roles = current_roles(user, for_update=for_update)
     if (
         user == "Administrator"
         or not account
         or not account.enabled
         or account.user_type != "Website User"
-        or is_agent(user)
+        or not roles
+        or _is_agent(user, roles, for_update=for_update)
     ):
         frappe.throw("Customer Portal Ticket creation requires an enabled Customer Portal account.", frappe.PermissionError)
 
     customers = _portal_customers(user, for_update=for_update)
-    if len(customers) != 1 or classify_actor_roles(frappe.get_roles(user), linked_hd_customers=customers) != "customer":
+    if len(customers) != 1 or classify_actor_roles(roles, linked_hd_customers=customers) != "customer":
         frappe.throw("Customer Portal Ticket creation requires a single authorized Customer.", frappe.PermissionError)
 
     customer = customers[0]
