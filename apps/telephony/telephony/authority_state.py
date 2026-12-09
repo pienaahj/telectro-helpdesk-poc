@@ -153,20 +153,20 @@ def _require_root(*, restore_marker=True):
 
 
 @contextmanager
-def _authority_root():
+def _authority_root(*, guest_contact_write=False):
     """Hold the fixed primary-key row in the enclosing business transaction.
 
     Use the controlled savepoint helper for subunits. The owner must keep DDL,
     unmanaged savepoints and changes to autocommit outside this operation.
     """
+    actor = frappe.session.user
+    if not actor or (actor == "Guest" and not guest_contact_write):
+        _private()
     if _active_root.get() is not None:
         _require_root()
         yield
         return
 
-    actor = frappe.session.user
-    if not actor or actor == "Guest":
-        _private()
     db = frappe.local.db
     if db.auto_commit_on_many_writes:
         raise AuthorityStateUnavailable("Authority state requires an explicit transaction owner.")
@@ -305,3 +305,23 @@ def _advance_generations(scopes):
         WHERE name IN %s
     """, (now_datetime(), scope.actor, tuple(names)))
     return {identity: generation + 1 for identity, generation in current.items()}
+
+
+def _record_material_mutation(scopes):
+    """Establish first-write scopes and advance existing scopes once.
+
+    A missing scope has never issued a generation. Its first material write
+    establishes generation 1, and removal never deletes the generation row.
+    The writer owns the savepoint encompassing both business and state writes.
+    """
+    if not scopes:
+        return
+    _require_root()
+    established = []
+    for kind, key in sorted(scopes):
+        name = _scope_name(kind, key)
+        if _scope_row(name, kind, key, required=False) is None:
+            _establish_generation(kind, key)
+        else:
+            established.append((kind, key))
+    _advance_generations(established)

@@ -434,6 +434,12 @@ doc_events.setdefault("DocShare", {})
 override_doctype_class = dict(globals().get("override_doctype_class") or {})
 override_doctype_class["Email Account"] = "telephony.structured_email_intake.TelectroEmailAccount"
 override_doctype_class["Email Queue"] = "telephony.managed_email_queue.TelectroEmailQueue"
+override_doctype_class.update({
+    "Contact": "telephony.authority_mutations.AuthorityContact",
+    "Customer": "telephony.authority_mutations.AuthorityCustomer",
+    "HD Customer": "telephony.authority_mutations.AuthorityHDCustomer",
+    "Location": "telephony.authority_mutations.AuthorityLocation",
+})
 override_doctype_class.setdefault(
     "Timesheet", "telephony.time_booking_timesheet_controller.TelectroBookingTimesheet"
 )
@@ -676,9 +682,25 @@ if TELECTRO_RULE_DEBUG_COMMENTS:
         if fn not in before_job:
             before_job.append(fn)
 
+auth_hooks = list(globals().get("auth_hooks") or [])
+auth_hooks.append("telephony.authority_mutations.lock_rest_authority_write")
+
+for _authority_doctype in ("TELECTRO Email Authority", "Contact", "Customer", "HD Customer", "Location", "Email Account"):
+    _authority_events = doc_events.setdefault(_authority_doctype, {})
+    for _event, _handler in (
+        ("on_trash", "telephony.authority_mutations.before_authority_delete"),
+        ("after_delete", "telephony.authority_mutations.after_authority_delete"),
+    ):
+        _handlers = _authority_events.get(_event, [])
+        if isinstance(_handlers, str):
+            _handlers = [_handlers]
+        _authority_events[_event] = [*_handlers, _handler]
+
 # ✅ Whitelisted method overrides (must exist at module level)
 override_whitelisted_methods = dict(globals().get("override_whitelisted_methods") or {})
 override_whitelisted_methods.update({
+    "frappe.client.delete": "telephony.authority_mutations.delete",
+    "frappe.desk.reportview.delete_items": "telephony.authority_mutations.delete_items",
     "frappe.email.doctype.email_queue.email_queue.bulk_retry": "telephony.managed_email_queue.bulk_retry",
     "frappe.desk.desktop.get_desktop_page": "telephony.commercial_reporting.get_desktop_page",
 

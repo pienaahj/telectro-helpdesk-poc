@@ -3,10 +3,11 @@
 import frappe
 from frappe.model.document import Document
 
+from telephony.authority_mutations import AuthorityMutationDocument
 from telephony.email_authority import valid_rule
 
 
-class TELECTROEmailAuthority(Document):
+class TELECTROEmailAuthority(AuthorityMutationDocument, Document):
     def validate(self):
         if not valid_rule(self):
             frappe.throw("Managed email authority requires a valid purpose, exact scope and explicit decision.")

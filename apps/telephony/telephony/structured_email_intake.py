@@ -10,6 +10,7 @@ import frappe
 from frappe.email.receive import InboundMail
 from helpdesk.overrides.email_account import CustomEmailAccount
 
+from telephony.authority_mutations import AuthorityMutationDocument
 from telephony.authority_state import _authority_root, _require_new_authority_operation
 from telephony.data_request_intake import DATA_REQUEST
 from telephony.email01_parser import Finding, FindingStatus, ParsedSubmission, parse_email01
@@ -125,7 +126,7 @@ def _clean_receive_transaction():
     )
 
 
-class TelectroEmailAccount(CustomEmailAccount):
+class TelectroEmailAccount(AuthorityMutationDocument, CustomEmailAccount):
     def _managed_imap_folder(self, intake):
         if not intake or self.name != intake.receiving[0]:
             return None
