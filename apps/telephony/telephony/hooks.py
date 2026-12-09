@@ -543,6 +543,8 @@ _append_hook(
 # --- HD Ticket hooks ---
 _append_hook(doc_events["HD Ticket"], "before_validate",
              "telephony.ticket_intake_method.enforce_method")
+_append_hook(doc_events["HD Ticket"], "before_save",
+             "telephony.ticket_intake_method.validate_portal_creation")
 _append_hook(doc_events["HD Ticket"], "before_change",
              "telephony.ticket_intake_method.protect_direct_change")
 _append_hook(doc_events["HD Ticket"], "before_validate",

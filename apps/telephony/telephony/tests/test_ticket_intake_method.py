@@ -123,35 +123,118 @@ class TestTicketIntakeMethod(TestCase):
         name, = self.ticket_names()
         self.reload_ticket(name, "Manual", manual_origin=1)
 
-    def test_agent_and_portal_use_invoked_operation_for_same_authorized_user(self):
+    def test_agent_creation_keeps_manual_provenance_and_cannot_claim_portal(self):
         self.use_user("Agent", lambda user: is_agent() and frappe.has_permission("HD Ticket", "create"))
         agent = self.dispatch("create_agent_ticket", self.payload("agent", via_customer_portal=1))
-        portal = self.dispatch("create_portal_ticket", self.payload("portal as agent", via_customer_portal=0))
+        with self.assertRaises(frappe.PermissionError):
+            self.dispatch("create_portal_ticket", self.payload(
+                "portal as agent", custom_intake_method="Portal", via_customer_portal=1,
+            ))
         for operation in ("create_agent_ticket", "create_portal_ticket"):
             with self.assertRaises(frappe.PermissionError):
                 self.dispatch(operation, self.payload("invalid HTTP method"), http_method="GET")
         legacy = legacy_create(self.payload("legacy as agent", via_customer_portal=1))
         self.reload_ticket(agent.name, "Manual")
-        self.reload_ticket(portal.name, "Portal")
         self.reload_ticket(legacy.name, "")
         self.assertTrue(agent.via_customer_portal)
-        self.assertTrue(portal.via_customer_portal)
+        self.assertCountEqual(self.ticket_names(), [agent.name, legacy.name])
 
     def test_portal_preserves_customer_identity_isolation_and_validation(self):
         other = ticket_intake_method.create_agent_ticket(self.payload("unrelated agent"))
         customer = self.use_customer()
-        portal = ticket_intake_method.create_portal_ticket(
-            self.payload("customer", custom_request_source="Customer", via_customer_portal=0)
-        )
+        portal = self.dispatch("create_portal_ticket", self.payload(
+            "customer", custom_request_source="Customer", via_customer_portal=0,
+            custom_telectro_manual_origin=1,
+        ))
         persisted = self.reload_ticket(portal.name, "Portal", source="Customer")
         self.assertEqual(persisted.owner, customer)
+        self.assertEqual(persisted.raised_by, customer)
+        self.assertEqual(persisted.contact, frappe.db.get_value("Contact", {"email_id": customer}))
         self.assertEqual([persisted.customer], get_customer(customer))
+        self.assertEqual(persisted.custom_customer, frappe.db.get_value(
+            "HD Customer", persisted.customer, "custom_erp_customer",
+        ))
+        self.assertEqual(persisted.custom_site_group, self.campus)
+        self.assertTrue(persisted.via_customer_portal)
         self.assertTrue(persisted.has_permission("read"))
         self.assertFalse(frappe.get_doc("HD Ticket", other.name).has_permission("read"))
         with self.assertRaises(frappe.ValidationError):
             ticket_intake_method.create_portal_ticket(self.payload("invalid portal", custom_request_type="New"))
         with self.assertRaises(frappe.PermissionError):
             ticket_intake_method.create_agent_ticket(self.payload("customer choosing agent", via_customer_portal=1))
+        self.assertCountEqual(self.ticket_names(), [other.name, portal.name])
+
+    def test_administrator_cannot_claim_portal_provenance(self):
+        with self.assertRaises(frappe.PermissionError):
+            self.dispatch("create_portal_ticket", self.payload(
+                "administrator", custom_intake_method="Portal", via_customer_portal=1,
+            ))
+        self.assertEqual(self.ticket_names(), [])
+        ordinary = ticket_intake_method.create_agent_ticket(self.payload("admin agent"))
+        self.reload_ticket(ordinary.name, "Manual")
+
+    def test_disabled_customer_cannot_create_portal_ticket(self):
+        user = self.use_customer()
+        frappe.db.set_value("User", user, "enabled", 0, update_modified=False)
+        with self.assertRaises(frappe.PermissionError):
+            self.dispatch("create_portal_ticket", self.payload("disabled"))
+        self.assertEqual(self.ticket_names(), [])
+
+    def test_authenticated_without_customer_role_and_mixed_internal_customer_are_denied(self):
+        self.use_customer()
+        roles = frappe.get_roles()
+        role_sets = (
+            [role for role in roles if role != "Customer"],
+            [*roles, "TELECTRO-POC Role - Tech"],
+        )
+        for effective_roles in role_sets:
+            with self.subTest(roles=effective_roles), patch.object(
+                frappe, "get_roles", return_value=effective_roles,
+            ):
+                with self.assertRaises(frappe.PermissionError):
+                    self.dispatch("create_portal_ticket", self.payload("role denied"))
+        self.assertEqual(self.ticket_names(), [])
+
+    def test_client_cannot_override_authorized_portal_identity(self):
+        user = self.use_customer()
+        customer, = get_customer(user)
+        other = frappe.db.get_value(
+            "HD Customer", {"name": ["!=", customer], "custom_erp_customer": ["is", "set"]},
+            ["name", "custom_erp_customer"], as_dict=True,
+        )
+        self.assertTrue(other)
+        for field, value in {
+            "customer": other.name,
+            "custom_customer": other.custom_erp_customer,
+            "raised_by": "different.requester@example.invalid",
+            "contact": "Different Contact",
+        }.items():
+            with self.subTest(field=field), self.assertRaises(frappe.PermissionError):
+                self.dispatch("create_portal_ticket", self.payload("foreign context", **{field: value}))
+        self.assertEqual(self.ticket_names(), [])
+
+    def test_verified_portal_provenance_survives_ordinary_and_direct_edits(self):
+        self.use_customer()
+        portal = self.dispatch("create_portal_ticket", self.payload("portal provenance edit"))
+        client.set_value("HD Ticket", portal.name, '{"custom_intake_method":"Manual"}')
+        self.reload_ticket(portal.name, "Portal")
+        with self.assertRaises(frappe.PermissionError):
+            portal.db_set("custom_intake_method", "")
+        self.reload_ticket(portal.name, "Portal")
+
+    def test_portal_rechecks_identity_after_native_validation(self):
+        self.use_customer()
+        controller = get_controller("HD Ticket")
+        before_save = controller.before_save
+
+        def change_requester(ticket):
+            before_save(ticket)
+            ticket.raised_by = "different.requester@example.invalid"
+
+        with patch.object(controller, "before_save", change_requester):
+            with self.assertRaises(frappe.PermissionError):
+                self.dispatch("create_portal_ticket", self.payload("late identity change"))
+        self.assertEqual(self.ticket_names(), [])
 
     def test_partner_operation_stamps_manual_and_keeps_partner_boundaries(self):
         partner_role = partner_create.PARTNER_CREATOR_ROLE
@@ -349,10 +432,11 @@ class TestTicketIntakeMethod(TestCase):
                 self.dispatch(operation, self.payload("guest"))
             with self.assertRaises(frappe.PermissionError):
                 getattr(ticket_intake_method, operation)(self.payload("guest"))
+        self.assertEqual(self.ticket_names(), [])
 
     def test_generic_client_insert_and_actual_import_path_remain_blank(self):
         generic = client.insert({
-            **self.payload("generic", via_customer_portal=1, email_account="Helpdesk"),
+            **self.payload("generic", custom_intake_method="Portal", via_customer_portal=1, email_account="Helpdesk"),
             "doctype": "HD Ticket",
         })
         self.reload_ticket(generic["name"], "")
@@ -414,15 +498,22 @@ class TestTicketIntakeMethod(TestCase):
         with patch.object(controller, "before_validate", before_validate):
             outer = ticket_intake_method.create_agent_ticket(self.payload("outer"))
             self.reload_ticket(outer.name, "Manual")
+            self.use_customer()
+            portal = ticket_intake_method.create_portal_ticket(self.payload("portal outer"))
+            self.reload_ticket(portal.name, "Portal")
             with self.assertRaisesRegex(RuntimeError, "fixture insert failure"):
                 ticket_intake_method.create_portal_ticket(self.payload("failed"))
         self.reload_ticket(legacy_create(self.payload("subsequent")).name, "")
 
-        with ticket_intake_method.ticket_creation("Portal"):
+        with self.assertRaises(frappe.PermissionError):
+            with ticket_intake_method.ticket_creation("Portal"):
+                self.fail("Portal intent started without an authorized identity")
+
+        with ticket_intake_method.ticket_creation("Manual"):
             retained = copy_context()
             first = legacy_create(self.payload("first consumption"))
             second = legacy_create(self.payload("second consumption"))
-        self.reload_ticket(first.name, "Portal")
+        self.reload_ticket(first.name, "Manual")
         self.reload_ticket(second.name, "")
         third = retained.run(legacy_create, self.payload("revoked context"))
         self.reload_ticket(third.name, "")
