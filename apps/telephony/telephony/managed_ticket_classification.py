@@ -1,12 +1,13 @@
 """Controlled classification of an already claimed managed Ticket."""
 
 import json
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 
 import frappe
 
+from telephony.authority_state import _authority_root, _require_new_authority_operation
 from telephony.data_request_intake import DATA_REQUEST
 from telephony.email_authority import current_service_entitlements
 from telephony.email01_validation import _evaluate_entitlement
@@ -87,28 +88,31 @@ def _classification_preflight(previous, pending_name, route, *, document=None):
         yield
         return
 
+    _require_new_authority_operation()
     pending = frappe.get_doc(PENDING_INTAKE, pending_name, for_update=True)
     if not _pending_matches(pending, pending_name, previous):
         raise ClassificationConflict("Managed Ticket promotion changed. Refresh and retry.")
     provenance = prior_payload(pending).get("established_authority") or {}
     area, _, campus = route
-    entitlements = facts.entitlements
-    if _destination_team(facts, pending, area) and provenance.get("source") == "receiver":
-        entitlements = current_service_entitlements(previous.custom_customer, campus or None)
+    receiver_policy = provenance.get("source") == "receiver" and _destination_team(facts, pending, area)
+    with _authority_root() if receiver_policy else nullcontext():
+        entitlements = facts.entitlements
+        if receiver_policy:
+            entitlements = current_service_entitlements(previous.custom_customer, campus or None)
 
-    db = frappe.local.db
-    evidence = _ClassificationPreflight(
-        document, db, actor, facts, _ticket_context(previous), route,
-        pending_name, pending, provenance, entitlements,
-    )
-    db.before_commit.add(evidence.revoke)
-    db.before_rollback.add(evidence.revoke)
-    token = _preflight.set(evidence)
-    try:
-        yield
-    finally:
-        evidence.revoke()
-        _preflight.reset(token)
+        db = frappe.local.db
+        evidence = _ClassificationPreflight(
+            document, db, actor, facts, _ticket_context(previous), route,
+            pending_name, pending, provenance, entitlements,
+        )
+        db.before_commit.add(evidence.revoke)
+        db.before_rollback.add(evidence.revoke)
+        token = _preflight.set(evidence)
+        try:
+            yield
+        finally:
+            evidence.revoke()
+            _preflight.reset(token)
 
 
 @contextmanager

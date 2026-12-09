@@ -16,6 +16,7 @@ _KINDS = frozenset(("Customer Policy", "Participant Address", "Route Identity"))
 _MAX_GENERATION = (1 << 63) - 1
 _STATE_COLUMNS = "name, scope_kind, scope_key, generation"
 _active_root = ContextVar("telectro_authority_root", default=None)
+_unfinished_root = ContextVar("telectro_unfinished_authority_root", default=None)
 
 
 class AuthorityStateUnavailable(frappe.ValidationError):
@@ -37,9 +38,15 @@ class _RootScope:
     actor: str
     marker: str
     active: bool = True
+    complete: bool = False
 
     def revoke(self):
         self.active = False
+
+    def finish_transaction(self):
+        self.complete = True
+        if _unfinished_root.get() is self:
+            _unfinished_root.set(None)
 
 
 def _private():
@@ -105,6 +112,19 @@ def install_authority_root():
     _validate_root(roots)
 
 
+def _require_new_authority_operation():
+    """Reject a new receipt/Pending operation before it takes earlier locks."""
+    unfinished = _unfinished_root.get()
+    db = frappe.local.db
+    # Keep this entry guard until after the SQL boundary, including while
+    # Frappe's before-commit or before-rollback callbacks are running.
+    if _active_root.get() is not None or (
+        unfinished is not None and not unfinished.complete and unfinished.database is db
+        and unfinished.connection is db._conn
+    ):
+        raise AuthorityScopeExpired("Start authority work at a fresh transaction boundary.")
+
+
 def _check_scope_connection(scope):
     if (
         scope is None or not scope.active or frappe.local.db is not scope.database
@@ -168,6 +188,9 @@ def _authority_root():
     db.savepoint(scope.marker)
     db.before_commit.add(scope.revoke)
     db.before_rollback.add(scope.revoke)
+    db.after_commit.add(scope.finish_transaction)
+    db.after_rollback.add(scope.finish_transaction)
+    _unfinished_root.set(scope)
     token = _active_root.set(scope)
     try:
         yield

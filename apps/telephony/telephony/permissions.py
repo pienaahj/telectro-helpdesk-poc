@@ -167,7 +167,7 @@ def _get_contact_names_for_user(user: str, *, for_update=False) -> list[str]:
             ("Contact", "name", {"email_id": user}),
             ("Contact Email", "parent", {"email_id": user, "parenttype": "Contact", "parentfield": "email_ids"}),
         ):
-            for name, address in frappe.db.get_values(doctype, filters, [identity, "email_id"], for_update=True):
+            for name, address in frappe.db.get_values(doctype, filters, [identity, "email_id"], for_update=True, wait=False):
                 if address == user:
                     contacts.add(name)
         return sorted(contacts)

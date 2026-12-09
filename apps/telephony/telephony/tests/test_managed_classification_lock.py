@@ -11,7 +11,7 @@ from frappe.api import v1, v2
 from frappe.client import save, set_value
 from frappe.desk.form.save import savedocs
 
-from telephony import managed_ticket_classification as classification
+from telephony import authority_state, managed_ticket_classification as classification
 from telephony.managed_ticket_promotion import PENDING_INTAKE
 from telephony.structured_email_intake import PendingIntakeMail, _synthetic_intake
 from telephony.telectro_claim import _normalize_assignment, telectro_handoff_ticket
@@ -232,6 +232,26 @@ class TestManagedClassificationLock(TestCase):
         notify.assert_called_once()
         self.assertIsNone(classification._preflight.get())
 
+    def test_receiver_handoff_failure_rolls_back_under_the_root(self):
+        def fail_after_audit(**kwargs):
+            authority_state._require_root()
+            self.assertEqual(self._area(), "SIM")
+            self.assertEqual(frappe.db.count("TELECTRO Assignment Handoff Log", {"ticket": self.ticket}), 1)
+            raise RuntimeError("Synthetic failure during receiver handoff")
+
+        with (
+            patch.dict(frappe.conf, {"telectro_assignment_history_capture": 0}),
+            patch("telephony.telectro_claim._notify_controlled_handoff_receiver", side_effect=fail_after_audit),
+            self.assertRaisesRegex(RuntimeError, "failure during receiver handoff"),
+        ):
+            telectro_handoff_ticket(self.ticket, self.other, "Synthetic rollback", "SIM")
+        self.assertEqual(self._area(), "CCTV")
+        self.assertFalse(frappe.db.exists("TELECTRO Assignment Handoff Log", {"ticket": self.ticket}))
+        self.assertEqual(frappe.db.get_all("ToDo", filters={
+            "reference_type": "HD Ticket", "reference_name": self.ticket, "status": "Open",
+        }, pluck="allocated_to"), [self.owner])
+        self.assertIsNone(authority_state._active_root.get())
+
     def test_customer_contention_then_revocation_uses_current_policy(self):
         frappe.db.get_value("Customer", self.customer, "name", for_update=True)
         contended, proceed = Event(), Event()
@@ -242,18 +262,24 @@ class TestManagedClassificationLock(TestCase):
 
             def observe(doctype, filters=None, *args, **kwargs):
                 if (doctype, filters) == ("Customer", self.customer) and kwargs.get("for_update"):
-                    with self.assertRaises(frappe.QueryTimeoutError):
-                        get_value(doctype, filters, *args, **kwargs, wait=False)
-                    contended.set()
-                    self.assertTrue(proceed.wait(15))
+                    self.assertIs(kwargs.get("wait"), False)
+                    try:
+                        return get_value(doctype, filters, *args, **kwargs)
+                    except frappe.QueryTimeoutError:
+                        contended.set()
+                        self.assertTrue(proceed.wait(15))
+                        raise
                 return get_value(doctype, filters, *args, **kwargs)
 
             with (
                 patch.object(frappe.local.db, "get_value", side_effect=observe),
-                self.assertRaisesRegex(frappe.PermissionError, "outside the authorized route"),
+                self.assertRaises(frappe.QueryTimeoutError),
             ):
                 self._doc().save()
             self.assertEqual(frappe.db.get_value(promotion.RULE, self.rule.name, "decision"), "Allow")
+            frappe.db.rollback()
+            with self.assertRaisesRegex(frappe.PermissionError, "outside the authorized route"):
+                self._doc().save()
             self.assertEqual(get_value(promotion.RULE, self.rule.name, "decision", for_update=True), "Deny")
 
         with ThreadPoolExecutor(max_workers=1) as executor:

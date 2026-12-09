@@ -26,6 +26,7 @@ from pymysql.err import IntegrityError
 from werkzeug.exceptions import Forbidden
 from werkzeug.http import parse_options_header
 
+from telephony.authority_state import _authority_root
 from telephony.email_authority import RULE, SenderAuthentication, current_authority
 from telephony.email01_validation import ServiceEntitlement, VerifiedSender
 from telephony.email02_clarification import INTENT_DOCTYPE
@@ -502,7 +503,8 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         with ThreadPoolExecutor(max_workers=1) as pool:
             pool.submit(revoke).result(timeout=15)
         self.assertEqual(frappe.db.get_value(RULE, grant.name, "decision"), "Allow")
-        self.assertFalse(current_authority(delegate).relationship)
+        with _authority_root():
+            self.assertFalse(current_authority(delegate).relationship)
         frappe.db.rollback()
 
     def test_email_authority_authorized_partial_promotes_and_reply_uses_current_grant(self):
