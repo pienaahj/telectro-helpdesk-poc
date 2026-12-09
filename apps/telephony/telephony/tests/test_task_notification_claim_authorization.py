@@ -98,6 +98,13 @@ class FakeDatabase:
                 result = {field: self.ticket.get(field) for field in fieldname}
                 return result if kwargs.get("as_dict") else tuple(result.values())
             return self.ticket.get(fieldname)
+        if doctype == "TELECTRO Pending Email Intake" and name == "PENDING":
+            assert kwargs == {"as_dict": True, "for_update": True}
+            assert self.ticket_locks == 0
+            error = getattr(self, "pending_lock_error", None)
+            if error:
+                raise error
+            return {"name": name, "promoted_ticket": TICKET, "processing_state": "Promoted"}
         if doctype == "User" and name == self.identity["user"]:
             if isinstance(fieldname, (list, tuple)):
                 result = {field: self.identity.get(field) for field in fieldname}
@@ -170,11 +177,11 @@ def compile_claim(case):
     helpers = [
         node for node in tree.body
         if isinstance(node, ast.FunctionDef)
-        and node.name == "_require_claim_authorization"
+        and node.name in {"_require_claim_authorization", "_lock_claim_pending"}
     ]
-    assert len(helpers) == 1
+    assert len(helpers) == 2
     module = ast.Module(
-        body=[atomic, copy.deepcopy(helpers[0]), function], type_ignores=[]
+        body=[atomic, *copy.deepcopy(helpers), function], type_ignores=[]
     )
     ast.fix_missing_locations(module)
 
@@ -259,12 +266,14 @@ class TestTaskNotificationClaimAuthorization(unittest.TestCase):
         normalize.assert_not_called()
         capture.assert_not_called()
 
-    def test_unexpected_current_authority_error_propagates(self):
-        self.promoted_pending.side_effect = [None, RuntimeError("simulated database failure")]
+    def test_unexpected_pending_lock_error_propagates_before_ticket_lock(self):
+        self.promoted_pending.return_value = "PENDING"
         claim, database, normalize, capture = compile_claim(build_case())
-        with self.assertRaisesRegex(RuntimeError, "simulated database failure"):
-            claim(TICKET)
-        self.assertEqual((database.ticket_locks, database.updates, database.commits), (1, 0, 0))
+        database.pending_lock_error = RuntimeError("simulated database failure")
+        with mock.patch("telephony.managed_ticket_access.technician_eligible", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "simulated database failure"):
+                claim(TICKET)
+        self.assertEqual((database.ticket_locks, database.updates, database.commits), (0, 0, 0))
         normalize.assert_not_called()
         capture.assert_not_called()
 

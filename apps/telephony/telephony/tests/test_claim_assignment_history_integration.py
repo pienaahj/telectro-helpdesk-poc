@@ -39,6 +39,7 @@ class TestClaimHistoryIntegration(unittest.TestCase):
         self.normalize_to_pool = self.ns["_normalize_to_pool"]
         self.ns.update(
             _claim_with_assignment_capture=Mock(return_value={"ok": 1, "ticket": "T", "assigned_to": "tech"}),
+            _lock_claim_pending=Mock(return_value=True),
             _require_claim_authorization=Mock(return_value={"agent_group": "team", "privileged": False}),
             _normalize_assignment=Mock(return_value="COMMENT-1"),
             _normalize_to_pool=Mock(return_value="COMMENT-2"),

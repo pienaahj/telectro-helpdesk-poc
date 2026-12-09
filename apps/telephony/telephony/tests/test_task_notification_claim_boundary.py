@@ -137,7 +137,8 @@ def load_actual_claim(db, user, normalize):
         ),
         # These legacy tests cover Claim/capture ordering, not role authorization.
         # Role authorization is exercised in the dedicated real-helper tests.
-        "_require_claim_authorization": lambda ticket, user, *, for_update=False: {
+        "_lock_claim_pending": lambda preliminary: True,
+        "_require_claim_authorization": lambda ticket, user, *, for_update=False, preliminary=None: {
             "agent_group": "Routing", "privileged": False,
         },
         "_normalize_assignment": normalize,

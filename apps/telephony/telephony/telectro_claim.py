@@ -279,13 +279,33 @@ def _normalize_to_pool(ticket: str, note: str | None = None, *, retire_for_relea
         return comment.name
 
 
-def _require_claim_authorization(ticket, user, *, for_update=False):
+def _lock_claim_pending(preliminary):
+    """Lock the discovered promotion by name before any Claim Ticket lock."""
+    pending_name = preliminary["pending_name"]
+    if not pending_name:
+        return True
+
+    from telephony.managed_ticket_promotion import PENDING_INTAKE
+
+    pending = frappe.db.get_value(
+        PENDING_INTAKE, pending_name, ["name", "promoted_ticket", "processing_state"],
+        as_dict=True, for_update=True,
+    )
+    return bool(
+        pending
+        and pending.get("name") == pending_name
+        and pending.get("processing_state") == "Promoted"
+        and str(pending.get("promoted_ticket")) == preliminary["ticket_identity"][0]
+    )
+
+
+def _require_claim_authorization(ticket, user, *, for_update=False, preliminary=None):
     """Check Claim eligibility, using current reads for the locked decision."""
     user = str(user or "").strip()
     if not user or user == "Guest":
         return None
 
-    fields = ["name", "status", "agent_group", "custom_fulfilment_party"]
+    fields = ["name", "creation", "status", "agent_group", "custom_fulfilment_party"]
     if for_update:
         # In REPEATABLE READ a regular SELECT after taking the Ticket lock can
         # still see the preliminary snapshot. Read the current row first and
@@ -330,6 +350,9 @@ def _require_claim_authorization(ticket, user, *, for_update=False):
         row = frappe.db.get_value("HD Ticket", ticket, fields, as_dict=True)
     if not row:
         return None
+    ticket_identity = (str(row.get("name")), row.get("creation"))
+    if for_update and (not preliminary or ticket_identity != preliminary["ticket_identity"]):
+        return None
     team = str(row.get("agent_group") or "").strip()
     if row.get("status") != "Open" or row.get("custom_fulfilment_party") != "Telectro":
         return None
@@ -356,9 +379,20 @@ def _require_claim_authorization(ticket, user, *, for_update=False):
     }):
         return None
 
-    from telephony.managed_ticket_promotion import promoted_pending
+    if for_update:
+        # A discovered Pending row was checked and locked before the Ticket.
+        # No Pending row lock (including a missing-key lock) is taken here.
+        pending_name = preliminary["pending_name"]
+    else:
+        from telephony.managed_ticket_promotion import promoted_pending
 
-    managed = bool(promoted_pending(ticket, for_update=for_update))
+        # Read the Ticket before its association. Managed promotion inserts a
+        # new Ticket and its unique, immutable link in one transaction. A
+        # snapshot that already sees this Ticket cannot miss a later link to
+        # that same Ticket through the protected promotion path.
+        pending_name = promoted_pending(ticket_identity[0])
+
+    managed = bool(pending_name)
     # Supply the current document to the native permission hooks rather than
     # making them load the Ticket again from the preliminary snapshot.
     doc = frappe.get_doc("HD Ticket", ticket, for_update=True) if for_update else ticket
@@ -373,7 +407,10 @@ def _require_claim_authorization(ticket, user, *, for_update=False):
         if not technician_eligible(doc, user, for_update=for_update):
             return None
 
-    return {"agent_group": team, "privileged": privileged}
+    return {
+        "agent_group": team, "privileged": privileged,
+        "ticket_identity": ticket_identity, "pending_name": pending_name,
+    }
 
 
 def _atomic_claim(ticket, user, eligibility):
@@ -446,7 +483,8 @@ def _claim_with_assignment_capture(ticket):
     from telephony.time_booking_cooption import _require_recipient_identity
 
     user = frappe.session.user
-    if _require_claim_authorization(ticket, user) is None:
+    preliminary = _require_claim_authorization(ticket, user)
+    if preliminary is None:
         return {"ok": 0, "reason": "not_authorized"}
     if not frappe.db.table_exists("TELECTRO Task Notification Intent", cached=False):
         return {"ok": 0, "ticket": ticket, "reason": "notification_schema_unavailable"}
@@ -454,7 +492,9 @@ def _claim_with_assignment_capture(ticket):
 
     def authorize(locked_ticket, actor):
         nonlocal eligibility
-        eligibility = _require_claim_authorization(locked_ticket, actor, for_update=True)
+        eligibility = _require_claim_authorization(
+            locked_ticket, actor, for_update=True, preliminary=preliminary,
+        )
         if eligibility is None:
             raise _ClaimCaptureRejected({"ok": 0, "reason": "not_authorized"})
         return True
@@ -472,6 +512,8 @@ def _claim_with_assignment_capture(ticket):
         return todos, rows[0].get("_assign") or ""
 
     try:
+        if not _lock_claim_pending(preliminary):
+            return {"ok": 0, "reason": "not_authorized"}
         with _assignment_capture_operation(ticket=ticket, authorize=authorize) as operation:
             event_id = uuid4().hex
             at = now_datetime()
@@ -517,7 +559,8 @@ def telectro_claim_ticket(ticket: str):
         return _claim_with_assignment_capture(ticket)
 
     user = frappe.session.user
-    if _require_claim_authorization(ticket, user) is None:
+    preliminary = _require_claim_authorization(ticket, user)
+    if preliminary is None:
         return {"ok": 0, "reason": "not_authorized"}
 
     # The new runtime can become active before site migration.
@@ -536,7 +579,9 @@ def telectro_claim_ticket(ticket: str):
             "reason": "notification_schema_unavailable",
         }
 
-    eligibility = _require_claim_authorization(ticket, user, for_update=True)
+    if not _lock_claim_pending(preliminary):
+        return {"ok": 0, "reason": "not_authorized"}
+    eligibility = _require_claim_authorization(ticket, user, for_update=True, preliminary=preliminary)
     if eligibility is None:
         return {"ok": 0, "reason": "not_authorized"}
 
