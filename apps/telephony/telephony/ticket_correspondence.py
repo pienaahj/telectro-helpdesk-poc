@@ -23,7 +23,8 @@ _RELATIONSHIP_FIELDS = (
     "ticket", "channel", "recipient_email", "represented_contact", "revision", "is_invalidated",
 )
 _AUDIT_FIELDS = ("correspondence", "revision", "actor", "recorded_at", "before_state", "after_state")
-_CONTEXT_FIELDS = ("customer", "custom_customer", "custom_site_group", "custom_service_area", "email_account")
+_CUSTOMER_FIELDS = ("customer", "custom_customer")
+_CONTEXT_FIELDS = (*_CUSTOMER_FIELDS, "custom_site_group", "custom_service_area", "email_account")
 
 
 @dataclass
@@ -188,6 +189,70 @@ def _ticket_context(ticket):
     return {field: ticket.get(field) or "" for field in _CONTEXT_FIELDS}
 
 
+def _locked_ticket_context(ticket):
+    return frappe.db.get_value(
+        "HD Ticket", ticket, [*_CONTEXT_FIELDS, "subject", "description"],
+        as_dict=True, for_update=True, order_by=None,
+    )
+
+
+def _protect_customer_history(ticket, persisted, proposed, relationship):
+    old = _ticket_context(persisted)
+    if all(old[field] == proposed[field] for field in _CUSTOMER_FIELDS):
+        return
+
+    if any(old[field] and old[field] != proposed[field] for field in _CUSTOMER_FIELDS):
+        raise frappe.PermissionError("Customer ownership cannot be transferred on an existing Ticket.")
+
+    if old["customer"]:
+        # Filling in the ERP identity of the same HD Customer leaves the
+        # Customer-portal ownership and historical audience intact.
+        bridge = frappe.db.get_value("HD Customer", old["customer"], "custom_erp_customer")
+        if bridge and bridge == proposed["custom_customer"]:
+            return
+        raise frappe.PermissionError("The ERP Customer must match the Ticket's existing HD Customer.")
+
+    # Do not widen the audience for historical Ticket content. Both the
+    # Portal and ordinary intake can set initial ownership on insertion.
+    if relationship or persisted.subject or persisted.description or any(
+        frappe.db.get_value(
+            doctype, {type_field: "HD Ticket", name_field: ticket}, "name",
+            for_update=True, order_by=None,
+        )
+        for doctype, type_field, name_field in (
+            ("Communication", "reference_doctype", "reference_name"),
+            ("File", "attached_to_doctype", "attached_to_name"),
+        )
+    ):
+        raise frappe.PermissionError("Customer ownership cannot be added to a Ticket with correspondence or historical content.")
+
+
+@contextmanager
+def _protect_ticket_context(ticket, values):
+    """Keep a validated Ticket write and any resulting invalidation atomic."""
+    persisted = _locked_ticket_context(ticket)
+    if persisted is None:
+        yield
+        return
+    before = _ticket_context(persisted)
+    proposed = {field: (values.get(field) or "") if field in values else value for field, value in before.items()}
+    if before == proposed:
+        yield
+        return
+
+    relationship = _locked_relationship(ticket)
+    _protect_customer_history(ticket, persisted, proposed, relationship)
+    with _atomic_writes():
+        yield
+        current = _ticket_context(_locked_ticket_context(ticket))
+        if current != proposed:
+            _protect_customer_history(ticket, persisted, current, relationship)
+        if relationship and current != before:
+            _transition_locked(
+                str(ticket), relationship, current, relationship.revision, "invalidate", previous_context=before,
+            )
+
+
 def _locked_relationship(ticket):
     name = frappe.db.get_value(RELATIONSHIP, {"ticket": ticket}, "name", for_update=True)
     return frappe.get_doc(RELATIONSHIP, name, for_update=True) if name else None
@@ -260,14 +325,26 @@ def _transition(ticket, expected_revision, operation, *, channel=None, email="",
     parent = frappe.get_doc("HD Ticket", ticket, for_update=True)
     ticket = str(parent.name)
     doc = _locked_relationship(ticket)
+    return _transition_locked(
+        ticket, doc, _ticket_context(parent), expected_revision, operation, channel=channel, email=email, contact=contact,
+    )
+
+
+def _transition_locked(ticket, doc, context, expected_revision, operation, *,
+                       channel=None, email="", contact="", previous_context=None):
+    actor = frappe.session.user
+    if not actor or actor == "Guest":
+        _denied()
     current = _read_values(doc, _RELATIONSHIP_FIELDS) if doc else None
     if (current["revision"] if current else 0) != expected_revision:
         raise frappe.ValidationError("Stale correspondence revision.")
 
     desired = _desired_state(current, operation, ticket=ticket, channel=channel, email=email, contact=contact)
     before = _previous_snapshot(doc, current) if doc else ""
-    context = _ticket_context(parent)
-    context_changed = bool(before and json.loads(before)["ticket_context"] != context)
+    audited_context = json.loads(before)["ticket_context"] if before else None
+    if previous_context is not None and audited_context != previous_context:
+        raise frappe.ValidationError("The Ticket context does not match its latest correspondence audit.")
+    context_changed = audited_context is not None and audited_context != context
     if context_changed and operation not in ("invalidate", "reestablish"):
         raise frappe.ValidationError("Correspondence must be invalidated after a material Ticket change.")
     if desired == current and not context_changed:

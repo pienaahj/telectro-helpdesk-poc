@@ -13,6 +13,28 @@ class ManagedHDTicket(HDTicket):
         with _native_classification_save(self):
             return super()._save(*args, **kwargs)
 
+    def db_update(self):
+        from telephony.ticket_correspondence import _protect_ticket_context
+
+        if self.is_new() or not self.name:
+            return super().db_update()
+        # Native save calls db_update after all validation and before its
+        # post-save callbacks. Read the exact representation written by Frappe.
+        values = self.get_valid_dict(convert_dates_to_str=True, ignore_virtual=True)
+        with _protect_ticket_context(self.name, values):
+            return super().db_update()
+
+    def db_set(self, fieldname, value=None, update_modified=True, notify=False, commit=False):
+        from telephony.ticket_correspondence import _CONTEXT_FIELDS, _protect_ticket_context
+
+        values = fieldname if isinstance(fieldname, dict) else {fieldname: value}
+        if not self.name or not any(field in values for field in _CONTEXT_FIELDS):
+            return super().db_set(fieldname, value, update_modified, notify, commit)
+        if commit:
+            raise frappe.ValidationError("Material Ticket updates require a caller-owned transaction.")
+        with _protect_ticket_context(self.name, values):
+            return super().db_set(fieldname, value, update_modified, notify, commit=False)
+
     def check_if_latest(self):
         from telephony.managed_ticket_classification import (
             _prepare_native_classification,

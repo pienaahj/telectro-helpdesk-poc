@@ -368,9 +368,11 @@ def _check_lifecycle_references(doc, target=None):
             references.append({"customer": ("in", bridges)})
     elif doc.doctype == "HD Customer":
         references.append({"customer": ("in", names)})
+    elif doc.doctype == "Location":
+        references.append({"custom_site_group": ("in", names)})
     for filters in references:
         if frappe.db.get_value("HD Ticket", filters, "name", for_update=True, wait=False, order_by=None):
-            raise frappe.LinkExistsError("This Customer is still referenced by Helpdesk Tickets.")
+            raise frappe.LinkExistsError("This record is still referenced by Helpdesk Ticket context.")
 
 
 def before_authority_rename(doc, method, old, new, merge=False):
