@@ -12,14 +12,18 @@ from uuid import uuid4
 import frappe
 from frappe.app import application
 from frappe.model.base_document import BaseDocument
+from frappe.utils import now_datetime
 from frappe.utils.password import set_encrypted_password
 from werkzeug.test import Client
 from werkzeug.wrappers import Response
 
 from telephony import authority_state, customer_followup_notifications, customer_ticket_followup
-from telephony import ticket_correspondence
+from telephony import customer_reopening_assignment, ticket_correspondence
 from telephony import ticket_reopening_evidence as evidence
 from telephony.task_notification_outbox import INTENT_DOCTYPE
+from telephony.time_booking_assignment_capture import RECEIPT
+from telephony.time_booking_assignment_history import DOCTYPE as ASSIGNMENT_HISTORY
+from telephony.time_booking_assignment_history import start_assignment
 from telephony.tests import test_portal_customer_communication
 
 FOLLOWUP = "/api/method/telephony.customer_ticket_followup.add_customer_followup"
@@ -38,7 +42,11 @@ class TestCustomerTicketFollowup(TestCase):
         from helpdesk.utils import get_customer
         foreign_customer = next(iter(get_customer(other)))
         self.users, self.tickets, self.credentials = {}, [], {}
+        self.reopening_fixtures = []
         self.addCleanup(self._cleanup)
+        self.capture_gate = self.enterContext(patch.object(
+            customer_reopening_assignment, "_assignment_history_capture_enabled", return_value=False,
+        ))
         self.actor = self._user("Website User", ("Customer",), self.identity["customer"])
         self.peer = self._user("Website User", ("Customer",), self.identity["customer"])
         self.foreign = self._user("Website User", ("Customer",), foreign_customer)
@@ -146,6 +154,9 @@ class TestCustomerTicketFollowup(TestCase):
                 "assignments": frappe.get_all("ToDo", filters={
                     "reference_type": "HD Ticket", "reference_name": ticket,
                 }, fields=["name", "allocated_to", "status"], order_by="name"),
+                "episodes": frappe.get_all(ASSIGNMENT_HISTORY, filters={"ticket": ticket},
+                                           fields=["*"], order_by="effective_start, name"),
+                "receipts": frappe.get_all(RECEIPT, filters={"ticket": ticket}, pluck="name", order_by="name"),
                 "resolutions": frappe.get_all(evidence.RESOLUTION, filters={"ticket": ticket},
                                               fields=["*"], order_by="name"),
                 "reopenings": frappe.get_all(evidence.REOPENING, filters={"ticket": ticket},
@@ -187,6 +198,8 @@ class TestCustomerTicketFollowup(TestCase):
                 frappe.db.delete(ticket_correspondence.AUDIT, {"correspondence": relation})
                 frappe.db.delete(ticket_correspondence.RELATIONSHIP, {"name": relation})
             for doctype, filters in (
+                (RECEIPT, {"ticket": ticket}),
+                (ASSIGNMENT_HISTORY, {"ticket": ticket}),
                 (evidence.REOPENING, {"ticket": ticket}),
                 (evidence.RESOLUTION, {"ticket": ticket}),
                 ("ToDo", {"reference_type": "HD Ticket", "reference_name": ticket}),
@@ -201,6 +214,8 @@ class TestCustomerTicketFollowup(TestCase):
                 ("HD Ticket", {"name": ticket, "subject": ("like", f"{self.label}%")}),
             ):
                 frappe.db.delete(doctype, filters)
+        for doctype, name in reversed(self.reopening_fixtures):
+            frappe.db.delete(doctype, {"name": name})
         for user, contact in self.users.items():
             if contact:
                 for child in ("Dynamic Link", "Contact Email", "Contact Phone"):
@@ -394,31 +409,19 @@ class TestCustomerTicketFollowup(TestCase):
         self.assertEqual(body["message"], {"communication": original_message, "duplicate": True})
 
     def test_assignment_collaboration_capture_failure_and_duplicate(self):
-        tech, collaborator, former = self._staff(), self._staff(), self._staff()
-        ticket = self._ticket(status="Resolved", _assign=json.dumps([tech]))
-        for user, status in ((tech, "Open"), (former, "Cancelled")):
-            BaseDocument.db_insert(frappe.get_doc({
-                "doctype": "ToDo", "name": uuid4().hex, "reference_type": "HD Ticket",
-                "reference_name": ticket, "allocated_to": user, "status": status,
-                "description": self.label,
-            }))
+        collaborator, former = self._staff(), self._staff()
+        ticket = self._ticket(custom_fulfilment_party="Telectro")
+        tech, _, _ = self._reopening_technician(ticket)
+        self._assign_for_resolution(ticket, tech)
+        self._resolve_technically(ticket)
+        self._reopening_fixture(
+            "ToDo", reference_type="HD Ticket", reference_name=ticket, allocated_to=former,
+            status="Cancelled", description=self.label,
+        )
         self._share(ticket, collaborator)
-
-        frappe.db.set_value(
-            "HD Ticket",
-            ticket,
-            "_assign",
-            json.dumps([tech]),
-            update_modified=False,
-        )
-
         frappe.db.commit()
-
         baseline = self._snapshot(ticket)
-        self.assertEqual(
-            json.loads(baseline["ticket"]["_assign"] or "[]"),
-            [tech],
-        )
+        historical = self._historical_todos(ticket)
         payload = self._submission(ticket)
         write_alert = customer_followup_notifications._create_notification_log
 
@@ -441,8 +444,9 @@ class TestCustomerTicketFollowup(TestCase):
             self.assertEqual(intent.event_id, body["message"]["communication"])
             self.assertEqual((intent.email_status, intent.in_app_status), ("Pending", "Created"))
             self.assertIn(intent.notification_log, result["alerts"])
-        self.assertEqual(result["ticket"]["_assign"], baseline["ticket"]["_assign"])
-        self.assertEqual(result["assignments"], baseline["assignments"])
+        self.assertEqual(json.loads(result["ticket"]["_assign"]), [tech])
+        self.assertEqual(self._historical_todos(ticket), historical)
+        self.assertEqual(len(result["assignments"]), len(historical) + 1)
         self.assertEqual(result["queue"] + result["linked_queue"], 0)
         code, retry = self._request(self.actor, FOLLOWUP, method="POST", json=payload)
         self.assertEqual(code, 200, retry)
@@ -584,24 +588,74 @@ class TestCustomerTicketFollowup(TestCase):
         self.assertEqual(after_save["resolutions"], first["resolutions"])
         self.assertEqual(after_save["assignments"], first["assignments"])
 
-    def test_reopening_links_latest_resolution_in_each_cycle_and_exact_retry_is_unique(self):
+    def _reopening_fixture(self, doctype, **values):
+        name = (
+            frappe.db.get_next_sequence_val(doctype)
+            if frappe.get_meta(doctype).autoname == "autoincrement"
+            else uuid4().hex
+        )
+        doc = frappe.get_doc({"doctype": doctype, "name": name, **values})
+        BaseDocument.db_insert(doc)
+        self.reopening_fixtures.append((doctype, doc.name))
+        return doc.name
+
+    def _reopening_technician(self, ticket, *, booking_identity=False):
         technician = self._staff()
-        ticket = self._ticket()
+        doc = frappe.get_doc("HD Ticket", ticket)
+        member = self._reopening_fixture(
+            "HD Team Member", parent=doc.agent_group, parenttype="HD Team", parentfield="users",
+            user=technician,
+        )
+        if booking_identity:
+            company = frappe.db.get_value("Company", {}, "name")
+            self.assertTrue(company)
+            self._reopening_fixture("Employee", employee_name=self.label, user_id=technician,
+                                    status="Active", company=company)
+        coverage = self._reopening_fixture(
+            "TELECTRO Service Coverage", enabled=1, customer=doc.custom_customer,
+            campus=doc.custom_site_group,
+            coverage_scope="Customer/Campus" if doc.custom_site_group else "Customer",
+            service_area=doc.custom_service_area, user=technician, coverage_role="Primary",
+        )
+        return technician, member, coverage
+
+    def _historical_todos(self, ticket):
+        return self._fresh(lambda: frappe.get_all("ToDo", filters={
+            "reference_type": "HD Ticket", "reference_name": ticket,
+            "status": ("in", ["Closed", "Cancelled"]),
+        }, fields=["*"], order_by="name"))
+
+    def test_reopening_restores_accountable_technician_each_cycle_and_exact_retry_is_unique(self):
+        ticket = self._ticket(custom_fulfilment_party="Telectro")
+        technician, _, _ = self._reopening_technician(ticket)
+        todo = self._assign_for_resolution(ticket, technician)
+        self.assertFalse(frappe.db.exists("Employee", {"user_id": technician}))
         communication_names = set()
-        assignment_names = set()
         previous_evidence = None
         for cycle in range(1, 3):
-            if cycle == 1:
-                assignment_names.add(self._assign_for_resolution(ticket, technician))
+            existing_history = self._historical_todos(ticket)
             self._resolve_technically(ticket)
+            closed = self._reopening_fixture(
+                "ToDo", reference_type="HD Ticket", reference_name=ticket, allocated_to=technician,
+                status="Closed", description=self.label,
+            )
             frappe.db.commit()
             before = self._snapshot(ticket)
+            historical = self._historical_todos(ticket)
+            by_name = {row.name: row for row in historical}
+            self.assertEqual([by_name.get(row.name) for row in existing_history], existing_history)
             resolution = before["resolutions"][-1]
             self.assertEqual(len(before["resolutions"]), cycle)
             if previous_evidence is not None:
                 self.assertGreater(resolution.name, previous_evidence)
             previous_evidence = resolution.name
-            self.assertEqual(resolution.accountability, "Assigned" if cycle == 1 else "Unassigned")
+            self.assertEqual(resolution.accountability, "Assigned")
+            self.assertEqual(resolution.resolved_by, "Administrator")
+            self.assertEqual(resolution.accountable_technician, technician)
+            self.assertEqual(resolution.assignment_todo, todo)
+            self.assertEqual({row.name: row.status for row in historical}[closed], "Closed")
+            self.assertEqual({row.name: row.status for row in historical}[todo], "Cancelled")
+            self.assertEqual(before["episodes"], [])
 
             payload = self._submission(ticket)
             code, body = self._request(self.actor, FOLLOWUP, method="POST", json=payload)
@@ -616,16 +670,201 @@ class TestCustomerTicketFollowup(TestCase):
             self.assertEqual(event.reopened_by, self.actor)
             self.assertTrue(event.reopened_at)
             self.assertEqual(event.resolution_evidence, str(resolution.name))
-            self.assertEqual(event.accountability, resolution.accountability)
-            self.assertEqual(event.previous_accountable_technician or None, technician if cycle == 1 else None)
+            self.assertEqual(event.accountability, "Assigned")
+            self.assertEqual(event.previous_accountable_technician, technician)
             self.assertEqual(after["resolutions"], before["resolutions"])
-            self.assertEqual(after["assignments"], before["assignments"])
-            self.assertEqual({row.name for row in after["assignments"]}, assignment_names)
+            self.assertEqual(self._historical_todos(ticket), historical)
+            active_todo, = (row for row in after["assignments"] if row.status == "Open")
+            self.assertNotIn(active_todo.name, {row.name for row in historical})
+            self.assertEqual(active_todo.allocated_to, technician)
+            self.assertEqual(json.loads(after["ticket"]._assign), [technician])
+            todo = active_todo.name
+
+            self.assertEqual(after["episodes"], [])
+            self.assertEqual(after["receipts"], [])
+            intent, = (row for row in after["intents"] if row.event_id == communication)
+            self.assertEqual((intent.action, intent.recipient), ("customer_reopen", technician))
+            self.assertIn(intent.notification_log, after["alerts"])
+            self.assertEqual(len(after["alerts"]), cycle)
+            self.assertEqual(after["queue"] + after["linked_queue"], 0)
 
             code, retry = self._request(self.actor, FOLLOWUP, method="POST", json=payload)
             self.assertEqual(code, 200, retry)
             self.assertEqual(retry["message"], {"communication": communication, "duplicate": True})
             self.assertEqual(self._snapshot(ticket), after)
+
+    def test_ineligible_previous_technician_leaves_open_ticket_in_pool(self):
+        for condition in ("disabled", "removed from team", "outside coverage"):
+            with self.subTest(condition=condition):
+                ticket = self._ticket(custom_fulfilment_party="Telectro")
+                technician, member, coverage = self._reopening_technician(ticket)
+                self._assign_for_resolution(ticket, technician)
+                self._resolve_technically(ticket)
+                if condition == "disabled":
+                    frappe.db.set_value("User", technician, "enabled", 0)
+                elif condition == "removed from team":
+                    frappe.db.delete("HD Team Member", {"name": member})
+                else:
+                    frappe.db.set_value("TELECTRO Service Coverage", coverage, "user", self._staff())
+                frappe.db.commit()
+
+                historical = self._historical_todos(ticket)
+                code, body = self._request(self.actor, FOLLOWUP, method="POST", json=self._submission(ticket))
+                self.assertEqual(code, 200, body)
+                self._assert_reopened_in_pool(ticket, "Assigned", historical)
+                frappe.db.delete("TELECTRO Service Coverage", {"name": coverage})
+                frappe.db.commit()
+
+    def test_unknown_and_unassigned_accountability_leave_ticket_in_pool(self):
+        for count, expected in ((0, "Unassigned"), (2, "Unknown")):
+            with self.subTest(accountability=expected):
+                ticket = self._ticket(custom_fulfilment_party="Telectro")
+                technician, _, coverage = self._reopening_technician(ticket)
+                for _ in range(count):
+                    self._assign_for_resolution(ticket, technician)
+                self._resolve_technically(ticket)
+                frappe.db.commit()
+                historical = self._historical_todos(ticket)
+
+                code, body = self._request(self.actor, FOLLOWUP, method="POST", json=self._submission(ticket))
+                self.assertEqual(code, 200, body)
+                self._assert_reopened_in_pool(ticket, expected, historical)
+                frappe.db.delete("TELECTRO Service Coverage", {"name": coverage})
+                frappe.db.commit()
+
+    def _assert_reopened_in_pool(self, ticket, accountability, historical):
+        saved = self._snapshot(ticket)
+        event, = saved["reopenings"]
+        self.assertEqual(event.accountability, accountability)
+        self.assertEqual(saved["ticket"].status, "Open")
+        self.assertEqual(saved["ticket"]._assign, "[]")
+        self.assertEqual(len(saved["assignments"]), len(historical))
+        self.assertEqual(self._historical_todos(ticket), historical)
+        self.assertEqual(saved["episodes"], [])
+        self.assertEqual(saved["intents"], [])
+        self.assertEqual(saved["alerts"], [])
+
+    def test_assignment_failure_rolls_back_and_same_submission_can_retry(self):
+        ticket = self._ticket(custom_fulfilment_party="Telectro")
+        technician, _, _ = self._reopening_technician(ticket)
+        self._assign_for_resolution(ticket, technician)
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+        before = self._snapshot(ticket)
+        historical = self._historical_todos(ticket)
+        payload = self._submission(ticket)
+        normalize = customer_reopening_assignment._normalize_assignment
+
+        def fail_after_assignment(*args, **kwargs):
+            normalize(*args, **kwargs)
+            self.assertEqual(len(customer_reopening_assignment._open_todos(ticket)), 1)
+            raise RuntimeError("Synthetic failure after assignment write")
+
+        with patch.object(
+            customer_reopening_assignment,
+            "_normalize_assignment",
+            side_effect=fail_after_assignment,
+        ) as writer:
+            code, body = self._request(self.actor, FOLLOWUP, method="POST", json=payload)
+
+        writer.assert_called_once()
+        self.assertNotEqual(code, 200, body)
+        self.assertEqual(self._snapshot(ticket), before)
+        self.assertEqual(self._historical_todos(ticket), historical)
+
+        code, body = self._request(self.actor, FOLLOWUP, method="POST", json=payload)
+        self.assertEqual(code, 200, body)
+        saved = self._snapshot(ticket)
+        self.assertEqual(len(saved["messages"]), 1)
+        self.assertEqual(saved["episodes"], [])
+        self.assertEqual(len(saved["reopenings"]), 1)
+        self.assertEqual(len(saved["intents"]), 1)
+
+    def test_capture_enabled_cannot_restore_using_customer_authority(self):
+        ticket = self._ticket(custom_fulfilment_party="Telectro")
+        technician, _, _ = self._reopening_technician(ticket, booking_identity=True)
+        self._assign_for_resolution(ticket, technician)
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+        before = self._snapshot(ticket)
+
+        self.capture_gate.return_value = True
+        code, body = self._request(self.actor, FOLLOWUP, method="POST", json=self._submission(ticket))
+        self.assertNotEqual(code, 200, body)
+        self.assertIn("while Time Booking capture is enabled", str(body))
+        self.assertEqual(self._snapshot(ticket), before)
+
+    def test_existing_active_episode_blocks_restore_and_pool_fallback(self):
+        ticket = self._ticket(custom_fulfilment_party="Telectro")
+        technician, member, _ = self._reopening_technician(ticket, booking_identity=True)
+        self._assign_for_resolution(ticket, technician)
+        start_assignment(ticket=ticket, user=technician, actor="Administrator", source="Fixture",
+                         reason="Synthetic observed assignment", event_id=uuid4().hex, effective_start=now_datetime())
+        self._resolve_technically(ticket)
+        for capture_enabled, remove_membership in ((False, False), (False, True), (True, True)):
+            with self.subTest(capture_enabled=capture_enabled, remove_membership=remove_membership):
+                if remove_membership:
+                    frappe.db.delete("HD Team Member", {"name": member})
+                frappe.db.commit()
+                before = self._snapshot(ticket)
+                self.capture_gate.return_value = capture_enabled
+                code, body = self._request(self.actor, FOLLOWUP, method="POST", json=self._submission(ticket))
+                self.assertNotEqual(code, 200, body)
+                self.assertIn("active Time Booking assignment episode", str(body))
+                self.assertEqual(self._snapshot(ticket), before)
+
+    def test_previously_recorded_technician_can_be_resolved_after_losing_eligibility(self):
+        ticket = self._ticket(custom_fulfilment_party="Telectro")
+        technician, _, _ = self._reopening_technician(ticket, booking_identity=True)
+        todo = self._assign_for_resolution(ticket, technician)
+        episode = start_assignment(
+            ticket=ticket, user=technician, actor="Administrator", source="Fixture",
+            reason="Synthetic observed assignment", event_id=uuid4().hex, effective_start=now_datetime(),
+        )
+        frappe.db.set_value("Employee", {"user_id": technician}, "status", "Inactive")
+        frappe.db.set_value("User", technician, "enabled", 0)
+        self.capture_gate.return_value = True
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+
+        saved = self._snapshot(ticket)
+        self.assertEqual(saved["ticket"].status, "Resolved")
+        resolution, = saved["resolutions"]
+        self.assertEqual(resolution.accountability, "Unknown")
+        self.assertEqual(saved["assignments"], [
+            {"name": todo, "allocated_to": technician, "status": "Cancelled"},
+        ])
+        active, = saved["episodes"]
+        self.assertEqual(active.name, episode)
+        self.assertEqual(active.state, "Active")
+        self.assertIsNone(active.effective_end)
+        self.assertEqual(saved["receipts"], [])
+
+        code, body = self._request(self.actor, FOLLOWUP, method="POST", json=self._submission(ticket))
+        self.assertNotEqual(code, 200, body)
+        self.assertIn("active Time Booking assignment episode", str(body))
+        self.assertEqual(self._snapshot(ticket), saved)
+
+    def test_history_mutation_after_reassignment_rolls_back_followup(self):
+        ticket = self._ticket(custom_fulfilment_party="Telectro")
+        technician, _, _ = self._reopening_technician(ticket)
+        cancelled = self._assign_for_resolution(ticket, technician)
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+        before = self._snapshot(ticket)
+        historical = self._historical_todos(ticket)
+        normalize = customer_reopening_assignment._normalize_assignment
+
+        def mutate_history(*args, **kwargs):
+            normalize(*args, **kwargs)
+            frappe.db.set_value("ToDo", cancelled, "description", "Unexpected historical change")
+
+        with patch.object(customer_reopening_assignment, "_normalize_assignment", mutate_history):
+            code, body = self._request(self.actor, FOLLOWUP, method="POST", json=self._submission(ticket))
+        self.assertNotEqual(code, 200, body)
+        self.assertIn("change its history", str(body))
+        self.assertEqual(self._snapshot(ticket), before)
+        self.assertEqual(self._historical_todos(ticket), historical)
 
     def test_legacy_reopening_keeps_sla_evidence_and_does_not_infer_owner(self):
         technician = self._staff()
@@ -635,7 +874,7 @@ class TestCustomerTicketFollowup(TestCase):
         )
         todo = self._assign_for_resolution(ticket, technician)
         frappe.db.set_value("ToDo", todo, "status", "Cancelled")
-        frappe.db.set_value("HD Ticket", ticket, "_assign", "[]")
+        stale_todo = self._assign_for_resolution(ticket, technician)
         frappe.db.commit()
         before = self._snapshot(ticket)
         self.assertEqual(before["reopening_summary"], {"classification": None, "reopen_count": 0})
@@ -651,7 +890,11 @@ class TestCustomerTicketFollowup(TestCase):
         self.assertEqual(event.previous_resolution_date, before["ticket"].resolution_date)
         self.assertEqual(event.previous_resolution_time, before["ticket"].resolution_time)
         self.assertEqual(event.previous_resolution_deadline, before["ticket"].resolution_by)
-        self.assertEqual(after["assignments"], before["assignments"])
+        self.assertEqual({row.name: row.status for row in after["assignments"]}, {
+            todo: "Cancelled", stale_todo: "Cancelled",
+        })
+        self.assertEqual(after["ticket"]._assign, "[]")
+        self.assertEqual(after["intents"], [])
         self.assertFalse(after["resolutions"])
         self.assertTrue(self._fresh(lambda: frappe.db.exists("Comment", {
             "reference_doctype": "HD Ticket", "reference_name": ticket,

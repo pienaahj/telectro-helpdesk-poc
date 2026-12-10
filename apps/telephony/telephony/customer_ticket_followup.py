@@ -15,7 +15,7 @@ from frappe.core.api.file import get_max_file_size
 from frappe.handler import ALLOWED_MIMETYPES
 from frappe.utils import escape_html, strip_html
 
-from telephony.authority_state import _authority_root, _require_root
+from telephony.authority_state import _authority_root, _authority_savepoint, _require_root
 from telephony.ticket_intake_method import customer_portal_identity
 
 
@@ -34,6 +34,7 @@ class _Followup:
     ticket: object
     actor: str
     message_id: str
+    reopening: bool
     communication: object = None
 
 
@@ -222,6 +223,10 @@ def active_followup(ticket):
     return state is not None and state.ticket is ticket and state.actor == frappe.session.user
 
 
+def active_reopening(ticket):
+    return active_followup(ticket) and _ACTIVE.get().reopening
+
+
 def is_followup_communication(doc):
     state = _ACTIVE.get()
     return state is not None and state.communication is doc
@@ -317,11 +322,6 @@ def _verify_followup_write(state, files):
 @frappe.whitelist(methods=["POST"])
 def add_customer_followup(ticket_name, message, submission_id, attachments=None):
     """Acquire authority before Frappe loads or locks an HD Ticket document."""
-    from helpdesk.helpdesk.doctype.hd_ticket.hd_ticket import HDTicket
-
-    from telephony.customer_followup_notifications import capture_followup_notifications
-    from telephony.ticket_reopening_evidence import record_reopening, resolution_for_reopening
-
     if not isinstance(message, str) or not strip_html(message).replace("\xa0", "").strip():
         raise frappe.ValidationError(_("Enter follow-up information before sending."))
 
@@ -345,40 +345,69 @@ def add_customer_followup(ticket_name, message, submission_id, attachments=None)
                 ))
             return {"communication": previous.name, "duplicate": True}
 
-        files = _validated_attachments(ticket, receipts)
-        reopened = ticket.status == "Resolved"
-        snapshot = {field: ticket.get(field) for field in _SLA_FIELDS} if reopened else None
-        resolution = resolution_for_reopening(ticket) if reopened else None
-        closed_assignments = frappe.db.get_values("ToDo", {
-            "reference_type": "HD Ticket", "reference_name": ticket.name, "status": "Closed",
-        }, "name", pluck=True, for_update=True)
+        with _authority_savepoint():
+            return _write_followup(ticket, message, message_id, receipts)
 
-        state = _Followup(ticket, frappe.session.user, message_id)
-        token = _ACTIVE.set(state)
-        try:
-            # Let native SLA processing observe the Open category during save.
-            ticket.status_category = _OPEN
-            HDTicket.create_communication_via_contact(ticket, message, files, new_ticket=False)
-        finally:
-            _ACTIVE.reset(token)
 
-        _require_root()
-        communication = _verify_followup_write(state, files)
-        saved = frappe.get_doc("HD Ticket", ticket.name, for_update=True)
-        if saved.status != _OPEN or saved.status_category != _OPEN:
-            raise frappe.ValidationError(_("Customer follow-up could not leave the Ticket Open."))
-        if closed_assignments:
-            remaining = frappe.db.get_values("ToDo", {
-                "name": ("in", closed_assignments), "status": "Closed",
-            }, "name", pluck=True, for_update=True)
-            if set(remaining) != set(closed_assignments):
-                # Native rules can reopen historical Closed ToDos during a save.
-                raise frappe.ValidationError(_(
-                    "An assignment rule would reactivate a past assignment. Ask Telectro to review this Ticket."
-                ))
-        if reopened:
-            record_reopening(saved, communication, state.actor, snapshot, resolution)
-            _record_previous_sla(saved, communication, snapshot)
-        capture_followup_notifications(saved, communication, state.actor, reopened=reopened)
-        _require_root()
-        return {"communication": communication, "duplicate": False}
+def _historical_assignments(ticket, *, reopened):
+    return frappe.db.get_values("ToDo", {
+        "reference_type": "HD Ticket", "reference_name": ticket,
+        "status": ("in", ["Closed", "Cancelled"]) if reopened else "Closed",
+    }, "*", as_dict=True, for_update=True, order_by="name")
+
+
+def _verify_historical_assignments(historical, *, reopened):
+    if historical:
+        current = frappe.db.get_values(
+            "ToDo", {"name": ("in", [row.name for row in historical])},
+            "*", as_dict=True, for_update=True, order_by="name",
+        )
+        changed = current != historical if reopened else (
+            [row.name for row in current if row.status == "Closed"] != [row.name for row in historical]
+        )
+        if changed:
+            raise frappe.ValidationError(_(
+                "An assignment rule would reactivate a past assignment or change its history. "
+                "Ask Telectro to review this Ticket."
+            ))
+
+
+def _write_followup(ticket, message, message_id, receipts):
+    from helpdesk.helpdesk.doctype.hd_ticket.hd_ticket import HDTicket
+
+    from telephony.customer_followup_notifications import capture_followup_notifications
+    from telephony.customer_reopening_assignment import prepare_reopening_assignment, restore_reopening_assignment
+    from telephony.ticket_reopening_evidence import record_reopening, resolution_for_reopening
+
+    files = _validated_attachments(ticket, receipts)
+    reopened = ticket.status == "Resolved"
+    snapshot = {field: ticket.get(field) for field in _SLA_FIELDS} if reopened else None
+    resolution = resolution_for_reopening(ticket) if reopened else None
+    if reopened:
+        prepare_reopening_assignment(ticket)
+    historical = _historical_assignments(ticket.name, reopened=reopened)
+
+    state = _Followup(ticket, frappe.session.user, message_id, reopened)
+    token = _ACTIVE.set(state)
+    try:
+        # Let native SLA processing observe the Open category during save.
+        ticket.status_category = _OPEN
+        HDTicket.create_communication_via_contact(ticket, message, files, new_ticket=False)
+    finally:
+        _ACTIVE.reset(token)
+
+    _require_root()
+    communication = _verify_followup_write(state, files)
+    saved = frappe.get_doc("HD Ticket", ticket.name, for_update=True)
+    if saved.status != _OPEN or saved.status_category != _OPEN:
+        raise frappe.ValidationError(_("Customer follow-up could not leave the Ticket Open."))
+    _verify_historical_assignments(historical, reopened=reopened)
+    if reopened:
+        record_reopening(saved, communication, state.actor, snapshot, resolution)
+        restore_reopening_assignment(saved, resolution)
+        _record_previous_sla(saved, communication, snapshot)
+    capture_followup_notifications(saved, communication, state.actor, reopened=reopened)
+    if reopened:
+        _verify_historical_assignments(historical, reopened=True)
+    _require_root()
+    return {"communication": communication, "duplicate": False}

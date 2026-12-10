@@ -226,20 +226,14 @@ def _normalize_to_pool(ticket: str, note: str | None = None, *, retire_for_relea
     if not ticket:
         return
 
+    frappe.db.set_value(
+        "ToDo",
+        {"reference_type": "HD Ticket", "reference_name": ticket, "status": "Open"},
+        "status",
+        "Cancelled" if retire_for_release else "Closed",
+        update_modified=False,
+    )
     if retire_for_release:
-        # Native Assignment Rules can reopen any Closed ToDo on this ticket,
-        # including rows from earlier assignments, even when the hold is set.
-        frappe.db.set_value(
-            "ToDo",
-            {
-                "reference_type": "HD Ticket",
-                "reference_name": ticket,
-                "status": ("!=", "Cancelled"),
-            },
-            "status",
-            "Cancelled",
-            update_modified=False,
-        )
         # Advance the ticket version so a pre-Release document cannot save
         # its stale hold or ownership after waiting for the Release lock.
         frappe.db.set_value(
@@ -248,22 +242,6 @@ def _normalize_to_pool(ticket: str, note: str | None = None, *, retire_for_relea
             {"_assign": json.dumps([]), "custom_contextual_assignment_hold": 1},
         )
     else:
-        todos = frappe.get_all(
-            "ToDo",
-            filters={
-                "reference_type": "HD Ticket",
-                "reference_name": ticket,
-                "status": "Open",
-            },
-            fields=["name"],
-            order_by="creation asc",
-            ignore_permissions=True,
-            limit_page_length=200,
-        )
-
-        for t in todos:
-            frappe.db.set_value("ToDo", t["name"], "status", "Closed", update_modified=False)
-
         frappe.db.set_value("HD Ticket", ticket, "_assign", json.dumps([]), update_modified=False)
 
     if note:

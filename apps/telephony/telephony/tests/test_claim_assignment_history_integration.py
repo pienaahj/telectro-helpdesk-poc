@@ -14,7 +14,7 @@ class TestClaimHistoryIntegration(unittest.TestCase):
         source = Path(__file__).resolve().parents[1] / "telectro_claim.py"
         tree = ast.parse(source.read_text())
         wanted = {"_assignment_history_capture_enabled", "_atomic_claim", "telectro_claim_ticket",
-                  "_normalize_to_pool", "telectro_release_ticket", "telectro_handoff_ticket"}
+                  "_normalize_to_pool", "telectro_release_ticket", "telectro_handoff_ticket", "_handoff"}
         functions = []
         for node in tree.body:
             if isinstance(node, ast.FunctionDef) and node.name in wanted:
@@ -115,26 +115,24 @@ class TestClaimHistoryIntegration(unittest.TestCase):
         with self.assertRaises(RuntimeError): self.ns["telectro_release_ticket"]("T", "done")
         self.f.db.rollback.assert_called_once(); self.f.db.commit.assert_not_called()
 
-    def test_release_retires_open_and_historical_closed_todos_for_one_ticket(self):
+    def test_release_retires_only_open_todos_for_one_ticket(self):
         self.normalize_to_pool("T", retire_for_release=True)
 
         self.assertEqual(self.f.db.set_value.call_args_list, [
             call("ToDo", {
                 "reference_type": "HD Ticket",
                 "reference_name": "T",
-                "status": ("!=", "Cancelled"),
+                "status": "Open",
             }, "status", "Cancelled", update_modified=False),
             call("HD Ticket", "T", {"_assign": "[]", "custom_contextual_assignment_hold": 1}),
         ])
 
     def test_shared_pool_normalization_keeps_closed_status_and_preserves_hold(self):
-        self.f.get_all = Mock(return_value=[{"name": "OPEN-TODO"}])
-
         self.normalize_to_pool("T")
 
-        self.assertEqual(self.f.get_all.call_args.kwargs["filters"]["status"], "Open")
         self.assertEqual(self.f.db.set_value.call_args_list, [
-            call("ToDo", "OPEN-TODO", "status", "Closed", update_modified=False),
+            call("ToDo", {"reference_type": "HD Ticket", "reference_name": "T", "status": "Open"},
+                 "status", "Closed", update_modified=False),
             call("HD Ticket", "T", "_assign", "[]", update_modified=False),
         ])
 
