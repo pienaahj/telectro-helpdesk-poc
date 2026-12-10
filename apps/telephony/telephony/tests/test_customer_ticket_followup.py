@@ -21,6 +21,7 @@ from telephony import authority_state, customer_followup_notifications, customer
 from telephony import customer_reopening_assignment, ticket_correspondence
 from telephony import ticket_reopening_evidence as evidence
 from telephony.task_notification_outbox import INTENT_DOCTYPE
+from telephony.ftelephony.report.telectro_unclaimed_war_room import telectro_unclaimed_war_room as war_room
 from telephony.time_booking_assignment_capture import RECEIPT
 from telephony.time_booking_assignment_history import DOCTYPE as ASSIGNMENT_HISTORY
 from telephony.time_booking_assignment_history import start_assignment
@@ -728,11 +729,11 @@ class TestCustomerTicketFollowup(TestCase):
 
                 code, body = self._request(self.actor, FOLLOWUP, method="POST", json=self._submission(ticket))
                 self.assertEqual(code, 200, body)
-                self._assert_reopened_in_pool(ticket, expected, historical)
+                self._assert_reopened_in_pool(ticket, expected, historical, pool_recipient=technician)
                 frappe.db.delete("TELECTRO Service Coverage", {"name": coverage})
                 frappe.db.commit()
 
-    def _assert_reopened_in_pool(self, ticket, accountability, historical):
+    def _assert_reopened_in_pool(self, ticket, accountability, historical, *, pool_recipient=None):
         saved = self._snapshot(ticket)
         event, = saved["reopenings"]
         self.assertEqual(event.accountability, accountability)
@@ -741,8 +742,12 @@ class TestCustomerTicketFollowup(TestCase):
         self.assertEqual(len(saved["assignments"]), len(historical))
         self.assertEqual(self._historical_todos(ticket), historical)
         self.assertEqual(saved["episodes"], [])
-        self.assertEqual(saved["intents"], [])
-        self.assertEqual(saved["alerts"], [])
+        self.assertEqual(event.empty_notification_pool, int(pool_recipient is None))
+        self.assertEqual(
+            [(row.recipient, row.action) for row in saved["intents"]],
+            [(pool_recipient, "customer_reopen_pool")] if pool_recipient else [],
+        )
+        self.assertEqual(len(saved["alerts"]), int(pool_recipient is not None))
 
     def test_assignment_failure_rolls_back_and_same_submission_can_retry(self):
         ticket = self._ticket(custom_fulfilment_party="Telectro")
@@ -993,3 +998,337 @@ class TestCustomerTicketFollowup(TestCase):
         )
         self.assertTrue(indexes, "A full-column database unique key must protect reopening Communication")
         self.assertEqual(self._snapshot(ticket), saved)
+
+    def _pool_team(self, suffix):
+        name = f"{self.label} {suffix} {uuid4().hex[:8]}"
+        return self._reopening_fixture("HD Team", name=name, team_name=name, ignore_restrictions=0)
+
+    def _pool_ticket(self, **values):
+        return self._ticket(
+            agent_group=self._pool_team("pool"), custom_fulfilment_party="Telectro", ticket_type="Service Request",
+            **values,
+        )
+
+    def _pool_member(self, ticket, user, *, team=None):
+        return self._reopening_fixture(
+            "HD Team Member", parent=team or frappe.db.get_value("HD Ticket", ticket, "agent_group"),
+            parenttype="HD Team", parentfield="users", user=user,
+        )
+
+    def _submit_pool_followup(self, ticket, payload=None):
+        code, body = self._request(
+            self.actor, FOLLOWUP, method="POST", json=payload or self._submission(ticket),
+        )
+        self.assertEqual(code, 200, body)
+        return body["message"]
+
+    def _intent_actions(self, snapshot):
+        return {row.recipient: row.action for row in snapshot["intents"]}
+
+    def _war_room_exception(self, ticket, viewer):
+        def read():
+            frappe.set_user(viewer)
+            columns, rows = war_room.execute()
+            row = next((row for row in rows if str(row.ticket) == ticket), None)
+            return {col["fieldname"] for col in columns}, row
+
+        return self._fresh(read)
+
+    def test_reopening_pool_context_deduplicates_and_uses_generic_alert(self):
+        ticket = self._pool_ticket()
+        technician, _, _ = self._reopening_technician(ticket)
+        uncovered = self._staff()
+        self._pool_member(ticket, uncovered)
+        shared = self._user("System User", ("Agent", "TELECTRO-POC Role - Coordinator Ops"))
+        self._share(ticket, technician)
+        self._share(ticket, shared)
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+
+        payload = self._submission(ticket, message="Private synthetic correspondence")
+        result = self._submit_pool_followup(ticket, payload)
+        snapshot = self._snapshot(ticket)
+        self.assertEqual(self._intent_actions(snapshot), {
+            technician: "customer_reopen_pool", shared: "customer_reopen",
+        })
+        self.assertEqual(len(snapshot["alerts"]), 2)
+        self.assertEqual(snapshot["reopenings"][0].empty_notification_pool, 0)
+        pool, = (row for row in snapshot["intents"] if row.recipient == technician)
+        self.assertEqual((pool.event_id, pool.in_app_status, pool.email_status),
+                         (result["communication"], "Created", "Pending"))
+        self.assertEqual(snapshot["queue"] + snapshot["linked_queue"], 0)
+        alert = self._fresh(lambda: frappe.get_doc("Notification Log", pool.notification_log).as_dict())
+        self.assertEqual((alert.type, alert.document_type, str(alert.document_name), alert.for_user),
+                         ("Alert", "HD Ticket", ticket, technician))
+        self.assertIn("claim", (alert.subject + alert.email_content).lower())
+        for private in (self.actor, self.label, payload["message"], "Synthetic technical resolution"):
+            self.assertNotIn(private, alert.subject + alert.email_content)
+        self.assertEqual(self._submit_pool_followup(ticket, payload), {
+            "communication": result["communication"], "duplicate": True,
+        })
+        self.assertEqual(self._snapshot(ticket), snapshot)
+        changed = {**payload, "message": "Different reopening content"}
+        code, body = self._request(self.actor, FOLLOWUP, method="POST", json=changed)
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["exc_type"], "FollowupSubmissionConflict")
+        self.assertEqual(self._snapshot(ticket), snapshot)
+
+    def test_reopening_pool_team_fallback_requires_current_internal_technician_read(self):
+        ticket = self._pool_ticket(custom_service_area="Other")
+        tech = self._staff()
+        disabled = self._staff()
+        frappe.db.set_value("User", disabled, "enabled", 0)
+        denied = self._user("System User", ("TELECTRO-POC Role - Tech",))
+        other_team = self._staff()
+        self._pool_member(ticket, other_team, team=self._pool_team("other team"))
+        candidates = (
+            tech, disabled, denied, self._user("Website User", ("TELECTRO-POC Role - Tech",)),
+            self._user("System User", ("Agent", "Customer", "TELECTRO-POC Role - Tech")),
+            self._user("System User", ("Agent", "TELECTRO-POC Role - Partner")),
+            self._user("System User", ("Agent", "TELECTRO-POC Role - Tech", "TELECTRO-POC Role - Partner Creator")),
+            self._user("System User", ("Agent", "TELECTRO-POC Role - Tech", "TELECTRO-POC Role- Partner Creator")),
+            self._user("System User", ("Agent", "TELECTRO-POC Role - Coordinator Ops")),
+            "Administrator", "Guest",
+        )
+        for user in candidates:
+            self._pool_member(ticket, user)
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+
+        self._submit_pool_followup(ticket)
+        self.assertEqual(self._intent_actions(self._snapshot(ticket)), {tech: "customer_reopen_pool"})
+
+    def test_reopening_pool_locking_reads_reject_role_membership_and_share_revocations(self):
+        ticket = self._pool_ticket(custom_service_area="Other")
+        role_user, member_user = self._staff(), self._staff()
+        share_user = self._user("System User", ("TELECTRO-POC Role - Tech",))
+        coordinator = self._user("System User", ("Agent", "TELECTRO-POC Role - Coordinator Ops"))
+        for user in (role_user, member_user, share_user):
+            member = self._pool_member(ticket, user)
+            if user == member_user:
+                member_to_revoke = member
+        self._share(ticket, share_user)
+        self._share(ticket, coordinator)
+        frappe.db.commit()
+
+        def revoke():
+            frappe.db.delete("Has Role", {
+                "parent": role_user, "parenttype": "User", "parentfield": "roles",
+                "role": "TELECTRO-POC Role - Tech",
+            })
+            frappe.db.delete("HD Team Member", {"name": member_to_revoke})
+            frappe.db.delete("DocShare", {
+                "share_doctype": "HD Ticket", "share_name": ticket, "user": ("in", [share_user, coordinator]),
+            })
+            frappe.db.commit()
+
+        frappe.set_user(self.actor)
+        try:
+            with authority_state._authority_root():
+                doc = frappe.get_doc("HD Ticket", ticket, for_update=True)
+                self.assertIn("TELECTRO-POC Role - Tech", frappe.get_roles(role_user))
+                self.assertTrue(frappe.db.exists("HD Team Member", member_to_revoke))
+                self.assertTrue(doc.has_permission("read", user=share_user))
+                self._fresh(revoke)
+                self.assertTrue(frappe.db.exists("HD Team Member", member_to_revoke))
+                self.assertTrue(doc.has_permission("read", user=share_user))
+                self.assertIn("TELECTRO-POC Role - Tech", frappe.get_roles(role_user))
+                self.assertTrue(customer_followup_notifications.capture_followup_notifications(
+                    doc, "stale-authority-probe", self.actor, reopened=True,
+                ))
+                self.assertFalse(frappe.db.exists(INTENT_DOCTYPE, {"ticket": ticket}))
+                self.assertEqual(frappe.session.user, self.actor)
+        finally:
+            frappe.db.rollback()
+            frappe.set_user("Administrator")
+
+    def test_reopening_empty_pool_persists_and_escalates_only_to_named_staff(self):
+        ticket = self._pool_ticket()
+        _, _, coverage = self._reopening_technician(ticket)
+        wrong_team = self._staff()
+        frappe.db.set_value("TELECTRO Service Coverage", coverage, "user", wrong_team)
+        coordinator = self._user("System User", ("Agent", "TELECTRO-POC Role - Coordinator Ops"))
+        supervisor = self._user("System User", ("Agent", "TELECTRO-POC Role - Supervisor Governance"))
+        self._share(ticket, coordinator)
+        other_ticket = self._ticket(ticket_type="Service Request")
+        self._reopening_fixture(
+            "User Permission", user=supervisor, allow="HD Ticket", for_value=other_ticket,
+            apply_to_all_doctypes=1,
+        )
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+
+        self._submit_pool_followup(ticket)
+        snapshot = self._snapshot(ticket)
+        self.assertEqual(self._intent_actions(snapshot), {coordinator: "customer_reopen_escalation"})
+        self.assertEqual(snapshot["reopenings"][0].empty_notification_pool, 1)
+        self.assertEqual(snapshot["queue"] + snapshot["linked_queue"], 0)
+        intent, = snapshot["intents"]
+        alert = self._fresh(lambda: frappe.get_doc("Notification Log", intent.notification_log).as_dict())
+        self.assertIn("coordinate ownership", alert.email_content)
+        self.assertEqual((alert.type, str(alert.document_name)), ("Alert", ticket))
+        self.assertNotIn(self.label, alert.subject + alert.email_content)
+        self.assertNotIn(self.actor, alert.subject + alert.email_content)
+        self.assertEqual(self._war_room_exception(ticket, coordinator)[1].reopening_exception,
+                         "No eligible Technician at reopening")
+
+        _, denied = self._war_room_exception(ticket, supervisor)
+        self.assertIsNone(denied.get("reopening_exception"))
+        tech_columns, tech_row = self._war_room_exception(ticket, wrong_team)
+        self.assertNotIn("reopening_exception", tech_columns)
+        self.assertNotIn("reopening_exception", tech_row)
+
+    def test_reopening_empty_pool_marker_without_escalation_is_immutable(self):
+        ticket = self._pool_ticket()
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+
+        payload = self._submission(ticket)
+        self._submit_pool_followup(ticket, payload)
+        saved = self._snapshot(ticket)
+        event, = saved["reopenings"]
+        self.assertEqual(saved["intents"], [])
+        self.assertEqual(saved["alerts"], [])
+        self.assertEqual(event.empty_notification_pool, 1)
+        self.assertTrue(self._submit_pool_followup(ticket, payload)["duplicate"])
+        doc = frappe.get_doc(evidence.REOPENING, event.name)
+        with self.assertRaises(frappe.PermissionError):
+            doc.db_set("empty_notification_pool", 0)
+        doc = frappe.get_doc(evidence.REOPENING, event.name)
+        with self.assertRaises(frappe.PermissionError):
+            doc.save(ignore_permissions=True)
+        frappe.db.rollback()
+        url = f"/api/resource/{quote(evidence.REOPENING)}/{event.name}"
+        self.assertEqual(self._request(self.actor, url, method="GET")[0], 403)
+        self.assertEqual(self._request(
+            self.actor, url, method="PUT", json={"empty_notification_pool": 0},
+        )[0], 403)
+        self.assertEqual(self._snapshot(ticket), saved)
+
+    def test_reopening_war_room_excludes_mixed_external_viewers(self):
+        from telephony.customer_communication_privacy import classify_actor_roles
+
+        ticket = self._pool_ticket(custom_service_area="Other")
+
+        coordinator = self._user(
+            "System User",
+            ("Agent", "TELECTRO-POC Role - Coordinator Ops"),
+        )
+        mixed_customer = self._user(
+            "System User",
+            ("Agent", "TELECTRO-POC Role - Coordinator Ops", "Customer"),
+        )
+        mixed_partner = self._user(
+            "System User",
+            (
+                "Agent",
+                "TELECTRO-POC Role - Supervisor Governance",
+                "TELECTRO-POC Role - Partner",
+            ),
+        )
+
+        for user in (coordinator, mixed_customer, mixed_partner):
+            self._share(ticket, user)
+
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+        self._submit_pool_followup(ticket)
+
+        self.assertTrue(
+            self._war_room_exception(ticket, coordinator)[1].reopening_exception
+        )
+
+        for user in (mixed_customer, mixed_partner):
+            with self.subTest(user=user):
+                self.assertEqual(
+                    classify_actor_roles(frappe.get_roles(user)),
+                    "unknown",
+                )
+                row = self._war_room_exception(ticket, user)[1]
+                self.assertFalse(row and row.get("reopening_exception"))
+
+    def test_reopening_war_room_tracks_only_the_latest_unassigned_open_episode(self):
+        ticket = self._pool_ticket(custom_service_area="Other")
+        coordinator = self._user("System User", ("Agent", "TELECTRO-POC Role - Coordinator Ops"))
+        self._share(ticket, coordinator)
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+        first = self._submit_pool_followup(ticket)
+        self.assertTrue(self._war_room_exception(ticket, coordinator)[1].reopening_exception)
+
+        code, body = self._request(
+            coordinator, "/api/method/telephony.telectro_claim.telectro_claim_ticket",
+            method="POST", json={"ticket": ticket},
+        )
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["message"]["ok"], 1, body)
+        self.assertIsNone(self._war_room_exception(ticket, coordinator)[1])
+
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+        self.assertIsNone(self._war_room_exception(ticket, coordinator)[1])
+        second = self._submit_pool_followup(ticket)
+        self.assertTrue(self._war_room_exception(ticket, coordinator)[1].reopening_exception)
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+        self.assertIsNone(self._war_room_exception(ticket, coordinator)[1])
+
+        self._pool_member(ticket, self._staff())
+        frappe.db.commit()
+        third = self._submit_pool_followup(ticket)
+        self.assertIsNone(self._war_room_exception(ticket, coordinator)[1].get("reopening_exception"))
+        events = {row.communication: row.empty_notification_pool for row in self._snapshot(ticket)["reopenings"]}
+        self.assertEqual(len(events), 3)
+        self.assertEqual(events, {
+            first["communication"]: 1, second["communication"]: 1, third["communication"]: 0,
+        })
+
+    def test_reopening_pool_intent_alert_and_marker_failures_are_atomic(self):
+        for stage in ("intent", "alert", "marker"):
+            with self.subTest(stage=stage):
+                ticket = self._pool_ticket(custom_service_area="Other")
+                if stage == "marker":
+                    recipient = self._user("System User", ("Agent", "TELECTRO-POC Role - Coordinator Ops"))
+                    self._share(ticket, recipient)
+                else:
+                    self._pool_member(ticket, self._staff())
+                self._resolve_technically(ticket)
+                frappe.db.commit()
+                before = self._snapshot(ticket)
+                payload = self._submission(ticket)
+
+                def fail_after(original):
+                    def fail(*args, **kwargs):
+                        original(*args, **kwargs)
+                        raise frappe.ValidationError(f"Synthetic {stage} persistence failure")
+                    return fail
+
+                target = {
+                    "intent": "capture_task_notification_intent",
+                    "alert": "_create_notification_log",
+                }.get(stage)
+                if target:
+                    original = getattr(customer_followup_notifications, target)
+                    operation = patch.object(customer_followup_notifications, target, fail_after(original))
+                else:
+                    # Each HTTP request owns a separate DB object.
+                    controller = type(frappe.local.db)
+                    original = controller.set_value
+
+                    def fail_marker(db, doctype, *args, **kwargs):
+                        result = original(db, doctype, *args, **kwargs)
+                        if doctype == evidence.REOPENING:
+                            raise frappe.ValidationError("Synthetic marker persistence failure")
+                        return result
+
+                    operation = patch.object(controller, "set_value", fail_marker)
+                with operation:
+                    code, body = self._request(self.actor, FOLLOWUP, method="POST", json=payload)
+                self.assertNotEqual(code, 200, body)
+                self.assertIn(f"Synthetic {stage} persistence failure", body["exception"])
+                self.assertEqual(self._snapshot(ticket), before)
+                self._submit_pool_followup(ticket, payload)
+                after = self._snapshot(ticket)
+                self.assertEqual(len(after["intents"]), 1)
+                self.assertEqual(len(after["alerts"]), 1)
+                self.assertEqual(after["reopenings"][0].empty_notification_pool, int(stage == "marker"))

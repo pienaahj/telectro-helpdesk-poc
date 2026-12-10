@@ -1,5 +1,6 @@
 """Controlled Customer follow-up and upload entry points for Portal Tickets."""
 
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
@@ -402,11 +403,17 @@ def _write_followup(ticket, message, message_id, receipts):
     if saved.status != _OPEN or saved.status_category != _OPEN:
         raise frappe.ValidationError(_("Customer follow-up could not leave the Ticket Open."))
     _verify_historical_assignments(historical, reopened=reopened)
-    if reopened:
+    reopening = (
         record_reopening(saved, communication, state.actor, snapshot, resolution)
-        restore_reopening_assignment(saved, resolution)
-        _record_previous_sla(saved, communication, snapshot)
-    capture_followup_notifications(saved, communication, state.actor, reopened=reopened)
+        if reopened else nullcontext()
+    )
+    with reopening as notification_evidence:
+        if reopened:
+            restore_reopening_assignment(saved, resolution)
+            _record_previous_sla(saved, communication, snapshot)
+        empty_pool = capture_followup_notifications(saved, communication, state.actor, reopened=reopened)
+        if reopened:
+            notification_evidence.empty_pool = empty_pool
     if reopened:
         _verify_historical_assignments(historical, reopened=True)
     _require_root()

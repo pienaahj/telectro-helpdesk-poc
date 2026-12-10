@@ -15,7 +15,8 @@
     "previous_resolution_date",
     "previous_resolution_time",
     "previous_resolution_deadline",
-    "resolution_evidence"
+    "resolution_evidence",
+    "empty_notification_pool"
   ],
   "fields": [
     {
@@ -96,6 +97,13 @@
       "read_only": 1,
       "no_copy": 1,
       "search_index": 1
+    },
+    {
+      "fieldname": "empty_notification_pool",
+      "fieldtype": "Check",
+      "label": "Empty Technician Pool at Reopening",
+      "read_only": 1,
+      "no_copy": 1
     }
   ],
   "permissions": [],

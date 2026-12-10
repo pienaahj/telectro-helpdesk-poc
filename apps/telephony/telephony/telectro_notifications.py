@@ -87,18 +87,21 @@ def _create_notification_log(
     email_intro: str,
     note: str | None = None,
     note_label: str = "Note",
+    generic: bool = False,
 ):
-    subject = escape_html(doc.get("subject") or doc.name)
     ticket_label = escape_html(doc.name)
-    actor_label = escape_html(
-        frappe.db.get_value("User", actor_user, "full_name") or actor_user
-    )
-
-    notification_subject = (
-        f"<strong>{actor_label}</strong> {escape_html(action_text)} "
-        f"<strong>HD Ticket</strong> "
-        f'<b class="subject-title">{subject}</b>'
-    )
+    if generic:
+        notification_subject = f"{escape_html(action_text)} · <strong>HD Ticket {ticket_label}</strong>"
+    else:
+        subject = escape_html(doc.get("subject") or doc.name)
+        actor_label = escape_html(
+            frappe.db.get_value("User", actor_user, "full_name") or actor_user
+        )
+        notification_subject = (
+            f"<strong>{actor_label}</strong> {escape_html(action_text)} "
+            f"<strong>HD Ticket</strong> "
+            f'<b class="subject-title">{subject}</b>'
+        )
 
     email_content = (
         f"<p>{escape_html(email_intro)} "

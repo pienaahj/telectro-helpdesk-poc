@@ -233,7 +233,7 @@ def get_current_actor_access(ticket_name, *, for_update=False):
     }
 
 
-def current_roles(user, *, for_update=False):
+def current_roles(user, *, for_update=False, wait=True):
     """Return the role set, or a fail-closed empty set on stale authority."""
 
     roles = set(frappe.get_roles(user) or ())
@@ -249,6 +249,7 @@ def current_roles(user, *, for_update=False):
         "role",
         pluck=True,
         for_update=True,
+        wait=wait,
     ))
 
     if roles.difference(AUTOMATIC_ROLES) != persisted.difference(AUTOMATIC_ROLES):

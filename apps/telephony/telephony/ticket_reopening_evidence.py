@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 import frappe
 from frappe.model.document import Document
@@ -126,12 +127,18 @@ def resolution_for_reopening(ticket):
     return None
 
 
+@dataclass
+class _ReopeningNotificationEvidence:
+    empty_pool: bool = False
+
+
+@contextmanager
 def record_reopening(ticket, communication, actor, snapshot, resolution):
     """Append to the protected follow-up transaction after verifying the native write."""
     _require_root()
     if actor != frappe.session.user or ticket.status != "Open":
         _deny()
-    return _insert(
+    event = _insert(
         REOPENING, ticket=str(ticket.name), communication=communication,
         reopened_by=actor, reopened_at=now_datetime(),
         accountability=resolution.accountability if resolution else "Unknown",
@@ -141,6 +148,14 @@ def record_reopening(ticket, communication, actor, snapshot, resolution):
         previous_resolution_time=snapshot["resolution_time"],
         previous_resolution_deadline=snapshot["resolution_by"],
     )
+
+    notification = _ReopeningNotificationEvidence()
+    yield notification
+    if notification.empty_pool:
+        _require_root()
+        # Only the newly inserted event can acquire the marker. Historical
+        # evidence retains its normal controller and document-write guards.
+        frappe.db.set_value(REOPENING, event, "empty_notification_pool", 1, update_modified=False)
 
 
 def reopening_summary(ticket):

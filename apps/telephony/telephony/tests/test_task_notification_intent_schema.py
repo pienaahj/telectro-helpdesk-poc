@@ -70,6 +70,8 @@ class TestTaskNotificationIntentSchema(unittest.TestCase):
             "share_context",
             "customer_followup",
             "customer_reopen",
+            "customer_reopen_pool",
+            "customer_reopen_escalation",
         })
 
         for field in ("ticket", "action", "event_id", "recipient"):
