@@ -311,6 +311,11 @@ def classify_new_customer_communication(doc, method=None):
         doc.custom_telectro_audience = "Customer"
         return
 
+    from telephony.customer_ticket_followup import classify_followup_communication
+
+    if classify_followup_communication(doc):
+        return
+
     portal_ticket = _portal_communication_reference(doc)
     if portal_ticket:
         actor = frappe.session.user

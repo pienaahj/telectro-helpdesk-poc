@@ -627,7 +627,15 @@ class TestPortalCustomerCommunication(TestCase):
             "communication_medium": "Other",
             "sent_or_received": "Received",
         })
-        internal.insert(ignore_permissions=True)
+        # Simulate historical internal correspondence predating
+        # the controlled Portal publication boundary.
+        internal.custom_telectro_audience = "Internal"
+        internal.set_new_name()
+        internal.db_insert()
+
+        self.assertTrue(
+            frappe.db.exists("Communication", internal.name)
+        )
         self._publish(resolution.add_customer_update, ticket, "Synthetic public activity")
 
         frappe.set_user(owner)

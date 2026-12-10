@@ -60,6 +60,8 @@ def task_notification_event_key(
         "claim",
         "handoff",
         "share_context",
+        "customer_followup",
+        "customer_reopen",
     }
 
     if action not in allowed_actions:

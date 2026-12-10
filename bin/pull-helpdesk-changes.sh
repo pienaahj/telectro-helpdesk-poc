@@ -88,6 +88,7 @@ fi
 
 # --- Helpdesk Python/app files we changed previously ---
 cp_helpdesk_py_from_container "overrides/email_account.py" "overrides/email_account.py"
+cp_helpdesk_py_from_container "overrides/managed_hd_ticket.py" "overrides/managed_hd_ticket.py"
 
 # --- Helpdesk generated route template for the compiled desk frontend ---
 cp_helpdesk_py_from_container "www/helpdesk/index.html" "www/helpdesk/index.html"
@@ -105,6 +106,7 @@ docker compose cp \
 
 # --- Helpdesk desk frontend files changed for Customer portal lifecycle hardening ---
 cp_helpdesk_desk_from_container "src/pages/ticket/TicketCustomer.vue" "src/pages/ticket/TicketCustomer.vue"
+cp_helpdesk_desk_from_container "src/pages/ticket/TicketTextEditor.vue" "src/pages/ticket/TicketTextEditor.vue"
 
 # --- Helpdesk desk frontend files changed for Service Coverage Model ---
 cp_helpdesk_desk_from_container "src/components/layouts/layoutSettings.ts" "src/components/layouts/layoutSettings.ts"

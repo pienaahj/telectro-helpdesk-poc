@@ -83,6 +83,28 @@ class ManagedHDTicket(HDTicket):
                 return super().create_communication_via_contact(message, attachments or [], new_ticket=True)
         return super().create_communication_via_contact(message, attachments or [], new_ticket=new_ticket)
 
+    @property
+    def ticket_reopen_status(self):
+        from telephony.customer_ticket_followup import active_followup
+
+        if active_followup(self):
+            return "Open"
+        return super().ticket_reopen_status
+
+    def send_reply_email_to_agent(self):
+        from telephony.customer_ticket_followup import active_followup
+
+        if not active_followup(self):
+            return super().send_reply_email_to_agent()
+
+    def notify_agent(self, agent, notification_type="Assignment"):
+        from telephony.customer_ticket_followup import active_followup
+
+        if notification_type == "Reaction" and active_followup(self):
+            # The captured follow-up raises one alert for current recipients.
+            return
+        return super().notify_agent(agent, notification_type)
+
     def run_notifications(self, method):
         if self._has_portal_provenance() and not self.flags.portal_notifications_filtered:
             # Native Notification.send_an_email creates a Communication and
@@ -96,6 +118,12 @@ class ManagedHDTicket(HDTicket):
         return super().run_notifications(method)
 
     def on_communication_update(self, communication):
+        from telephony.customer_ticket_followup import is_followup_communication
+
+        if is_followup_communication(communication):
+            # Native follow-up already saved Open before creating this message.
+            # Avoid a second save that can substitute the SLA's default status.
+            return
         if (
             self._has_portal_provenance()
             and communication.sent_or_received == "Sent"
