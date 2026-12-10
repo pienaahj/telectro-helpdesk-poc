@@ -18,19 +18,24 @@ class ManagedHDTicket(HDTicket):
 
     def db_update(self):
         from telephony.ticket_correspondence import _protect_ticket_context
+        from telephony.ticket_reopening_evidence import capture_resolution_write
 
         if self.is_new() or not self.name:
             return super().db_update()
         # Native save calls db_update after all validation and before its
         # post-save callbacks. Read the exact representation written by Frappe.
         values = self.get_valid_dict(convert_dates_to_str=True, ignore_virtual=True)
-        with _protect_ticket_context(self.name, values):
+        with _protect_ticket_context(self.name, values), capture_resolution_write(self.name, values):
             return super().db_update()
 
     def db_set(self, fieldname, value=None, update_modified=True, notify=False, commit=False):
         from telephony.ticket_correspondence import _CONTEXT_FIELDS, _protect_ticket_context
 
         values = fieldname if isinstance(fieldname, dict) else {fieldname: value}
+        if self.name and values.get("status") == "Resolved":
+            from telephony.ticket_reopening_evidence import reject_direct_portal_resolution
+
+            reject_direct_portal_resolution(self.name, values)
         if not self.name or not any(field in values for field in _CONTEXT_FIELDS):
             return super().db_set(fieldname, value, update_modified, notify, commit)
         if commit:

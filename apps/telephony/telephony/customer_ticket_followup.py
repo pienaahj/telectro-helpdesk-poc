@@ -320,6 +320,7 @@ def add_customer_followup(ticket_name, message, submission_id, attachments=None)
     from helpdesk.helpdesk.doctype.hd_ticket.hd_ticket import HDTicket
 
     from telephony.customer_followup_notifications import capture_followup_notifications
+    from telephony.ticket_reopening_evidence import record_reopening, resolution_for_reopening
 
     if not isinstance(message, str) or not strip_html(message).replace("\xa0", "").strip():
         raise frappe.ValidationError(_("Enter follow-up information before sending."))
@@ -347,6 +348,7 @@ def add_customer_followup(ticket_name, message, submission_id, attachments=None)
         files = _validated_attachments(ticket, receipts)
         reopened = ticket.status == "Resolved"
         snapshot = {field: ticket.get(field) for field in _SLA_FIELDS} if reopened else None
+        resolution = resolution_for_reopening(ticket) if reopened else None
         closed_assignments = frappe.db.get_values("ToDo", {
             "reference_type": "HD Ticket", "reference_name": ticket.name, "status": "Closed",
         }, "name", pluck=True, for_update=True)
@@ -375,6 +377,7 @@ def add_customer_followup(ticket_name, message, submission_id, attachments=None)
                     "An assignment rule would reactivate a past assignment. Ask Telectro to review this Ticket."
                 ))
         if reopened:
+            record_reopening(saved, communication, state.actor, snapshot, resolution)
             _record_previous_sla(saved, communication, snapshot)
         capture_followup_notifications(saved, communication, state.actor, reopened=reopened)
         _require_root()

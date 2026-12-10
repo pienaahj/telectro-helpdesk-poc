@@ -1,0 +1,104 @@
+{
+  "doctype": "DocType",
+  "name": "TELECTRO Ticket Reopening Event",
+  "module": "FTelephony",
+  "engine": "InnoDB",
+  "autoname": "hash",
+  "allow_rename": 0,
+  "field_order": [
+    "ticket",
+    "communication",
+    "reopened_by",
+    "reopened_at",
+    "accountability",
+    "previous_accountable_technician",
+    "previous_resolution_date",
+    "previous_resolution_time",
+    "previous_resolution_deadline",
+    "resolution_evidence"
+  ],
+  "fields": [
+    {
+      "fieldname": "ticket",
+      "fieldtype": "Data",
+      "label": "Ticket",
+      "read_only": 1,
+      "no_copy": 1,
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "communication",
+      "fieldtype": "Data",
+      "label": "Reopening Communication",
+      "read_only": 1,
+      "no_copy": 1,
+      "reqd": 1,
+      "unique": 1
+    },
+    {
+      "fieldname": "reopened_by",
+      "fieldtype": "Data",
+      "label": "Reopening Actor",
+      "read_only": 1,
+      "no_copy": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "reopened_at",
+      "fieldtype": "Datetime",
+      "label": "Reopened At",
+      "read_only": 1,
+      "no_copy": 1,
+      "reqd": 1
+    },
+    {
+      "fieldname": "accountability",
+      "fieldtype": "Select",
+      "label": "Prior Accountability",
+      "read_only": 1,
+      "no_copy": 1,
+      "options": "Assigned\nUnassigned\nUnknown",
+      "reqd": 1
+    },
+    {
+      "fieldname": "previous_accountable_technician",
+      "fieldtype": "Data",
+      "label": "Previous Accountable Technician",
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "previous_resolution_date",
+      "fieldtype": "Datetime",
+      "label": "Previous Resolution Date",
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "previous_resolution_time",
+      "fieldtype": "Duration",
+      "label": "Previous Resolution Time",
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "previous_resolution_deadline",
+      "fieldtype": "Datetime",
+      "label": "Previous Resolution Deadline",
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "resolution_evidence",
+      "fieldtype": "Data",
+      "label": "Resolution Evidence",
+      "read_only": 1,
+      "no_copy": 1,
+      "search_index": 1
+    }
+  ],
+  "permissions": [],
+  "track_changes": 0,
+  "index_web_pages_for_search": 0
+}

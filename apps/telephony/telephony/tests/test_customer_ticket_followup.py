@@ -6,6 +6,7 @@ import json
 from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
+from urllib.parse import quote
 from uuid import uuid4
 
 import frappe
@@ -17,6 +18,7 @@ from werkzeug.wrappers import Response
 
 from telephony import authority_state, customer_followup_notifications, customer_ticket_followup
 from telephony import ticket_correspondence
+from telephony import ticket_reopening_evidence as evidence
 from telephony.task_notification_outbox import INTENT_DOCTYPE
 from telephony.tests import test_portal_customer_communication
 
@@ -137,12 +139,18 @@ class TestCustomerTicketFollowup(TestCase):
             return {
                 "ticket": frappe.db.get_value("HD Ticket", ticket, [
                     "status", "status_category", "first_responded_on", "resolution_details", "_assign",
+                    "resolution_date", "resolution_time", "resolution_by",
                 ], as_dict=True),
                 "messages": messages, "files": files, "linked": linked,
                 "actions": frappe.get_all("HD Ticket Activity", filters={"ticket": ticket}, pluck="name", order_by="name"),
                 "assignments": frappe.get_all("ToDo", filters={
                     "reference_type": "HD Ticket", "reference_name": ticket,
                 }, fields=["name", "allocated_to", "status"], order_by="name"),
+                "resolutions": frappe.get_all(evidence.RESOLUTION, filters={"ticket": ticket},
+                                              fields=["*"], order_by="name"),
+                "reopenings": frappe.get_all(evidence.REOPENING, filters={"ticket": ticket},
+                                             fields=["*"], order_by="name"),
+                "reopening_summary": evidence.reopening_summary(ticket),
                 "relationship": relationship,
                 "audits": frappe.db.count(ticket_correspondence.AUDIT, {
                     "correspondence": relationship.name,
@@ -179,6 +187,8 @@ class TestCustomerTicketFollowup(TestCase):
                 frappe.db.delete(ticket_correspondence.AUDIT, {"correspondence": relation})
                 frappe.db.delete(ticket_correspondence.RELATIONSHIP, {"name": relation})
             for doctype, filters in (
+                (evidence.REOPENING, {"ticket": ticket}),
+                (evidence.RESOLUTION, {"ticket": ticket}),
                 ("ToDo", {"reference_type": "HD Ticket", "reference_name": ticket}),
                 ("DocShare", {"share_doctype": "HD Ticket", "share_name": ticket}),
                 (INTENT_DOCTYPE, {"ticket": ticket}),
@@ -526,3 +536,217 @@ class TestCustomerTicketFollowup(TestCase):
         code, body = self._request(self.peer, FOLLOWUP, method="POST", json=self._submission(ticket))
         self.assertEqual(code, 403, body)
         self.assertFalse(self._snapshot(ticket)["messages"])
+
+    def _assign_for_resolution(self, ticket, technician):
+        todo = frappe.get_doc({
+            "doctype": "ToDo", "name": uuid4().hex, "reference_type": "HD Ticket",
+            "reference_name": ticket, "allocated_to": technician, "status": "Open",
+            "description": self.label,
+        })
+        BaseDocument.db_insert(todo)
+        frappe.db.set_value("HD Ticket", ticket, "_assign", json.dumps([technician]))
+        return todo.name
+
+    def _resolve_technically(self, ticket):
+        doc = frappe.get_doc("HD Ticket", ticket)
+        doc.status = "Resolved"
+        doc.status_category = "Resolved"
+        doc.resolution_details = "Synthetic technical resolution"
+        doc.save()
+
+    def test_technical_resolution_records_owner_before_cleanup_and_only_on_transition(self):
+        technician = self._staff()
+        ticket = self._ticket()
+        todo = self._assign_for_resolution(ticket, technician)
+        with self.assertRaisesRegex(frappe.ValidationError, "native Ticket save lifecycle"):
+            frappe.get_doc("HD Ticket", ticket).db_set("status", "Resolved")
+        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, "status"), "Open")
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+
+        first = self._snapshot(ticket)
+        resolution, = first["resolutions"]
+        self.assertEqual(resolution.accountability, "Assigned")
+        self.assertEqual(resolution.accountable_technician, technician)
+        self.assertEqual(resolution.assignment_todo, todo)
+        self.assertEqual(resolution.resolved_by, "Administrator")
+        self.assertNotEqual(resolution.resolved_by, resolution.accountable_technician)
+        self.assertTrue(resolution.resolved_at)
+        self.assertEqual(first["assignments"], [
+            {"name": todo, "allocated_to": technician, "status": "Cancelled"},
+        ])
+        self.assertEqual(first["messages"], [])
+        self.assertIsNone(first["relationship"])
+
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+        after_save = self._snapshot(ticket)
+        self.assertEqual(after_save["resolutions"], first["resolutions"])
+        self.assertEqual(after_save["assignments"], first["assignments"])
+
+    def test_reopening_links_latest_resolution_in_each_cycle_and_exact_retry_is_unique(self):
+        technician = self._staff()
+        ticket = self._ticket()
+        communication_names = set()
+        assignment_names = set()
+        previous_evidence = None
+        for cycle in range(1, 3):
+            if cycle == 1:
+                assignment_names.add(self._assign_for_resolution(ticket, technician))
+            self._resolve_technically(ticket)
+            frappe.db.commit()
+            before = self._snapshot(ticket)
+            resolution = before["resolutions"][-1]
+            self.assertEqual(len(before["resolutions"]), cycle)
+            if previous_evidence is not None:
+                self.assertGreater(resolution.name, previous_evidence)
+            previous_evidence = resolution.name
+            self.assertEqual(resolution.accountability, "Assigned" if cycle == 1 else "Unassigned")
+
+            payload = self._submission(ticket)
+            code, body = self._request(self.actor, FOLLOWUP, method="POST", json=payload)
+            self.assertEqual(code, 200, body)
+            communication = body["message"]["communication"]
+            self.assertNotIn(communication, communication_names)
+            communication_names.add(communication)
+            after = self._snapshot(ticket)
+            self.assertEqual(after["reopening_summary"], {"classification": "Reopened", "reopen_count": cycle})
+            event, = (row for row in after["reopenings"] if row.communication == communication)
+            self.assertEqual(event.ticket, ticket)
+            self.assertEqual(event.reopened_by, self.actor)
+            self.assertTrue(event.reopened_at)
+            self.assertEqual(event.resolution_evidence, str(resolution.name))
+            self.assertEqual(event.accountability, resolution.accountability)
+            self.assertEqual(event.previous_accountable_technician or None, technician if cycle == 1 else None)
+            self.assertEqual(after["resolutions"], before["resolutions"])
+            self.assertEqual(after["assignments"], before["assignments"])
+            self.assertEqual({row.name for row in after["assignments"]}, assignment_names)
+
+            code, retry = self._request(self.actor, FOLLOWUP, method="POST", json=payload)
+            self.assertEqual(code, 200, retry)
+            self.assertEqual(retry["message"], {"communication": communication, "duplicate": True})
+            self.assertEqual(self._snapshot(ticket), after)
+
+    def test_legacy_reopening_keeps_sla_evidence_and_does_not_infer_owner(self):
+        technician = self._staff()
+        ticket = self._ticket(
+            status="Resolved", resolution_date="2026-01-07 15:16:17",
+            resolution_time=7500, resolution_by="2026-01-08 16:17:18",
+        )
+        todo = self._assign_for_resolution(ticket, technician)
+        frappe.db.set_value("ToDo", todo, "status", "Cancelled")
+        frappe.db.set_value("HD Ticket", ticket, "_assign", "[]")
+        frappe.db.commit()
+        before = self._snapshot(ticket)
+        self.assertEqual(before["reopening_summary"], {"classification": None, "reopen_count": 0})
+        self.assertFalse(before["resolutions"])
+
+        code, body = self._request(self.actor, FOLLOWUP, method="POST", json=self._submission(ticket))
+        self.assertEqual(code, 200, body)
+        after = self._snapshot(ticket)
+        event, = after["reopenings"]
+        self.assertFalse(event.previous_accountable_technician)
+        self.assertFalse(event.resolution_evidence)
+        self.assertEqual(event.accountability, "Unknown")
+        self.assertEqual(event.previous_resolution_date, before["ticket"].resolution_date)
+        self.assertEqual(event.previous_resolution_time, before["ticket"].resolution_time)
+        self.assertEqual(event.previous_resolution_deadline, before["ticket"].resolution_by)
+        self.assertEqual(after["assignments"], before["assignments"])
+        self.assertFalse(after["resolutions"])
+        self.assertTrue(self._fresh(lambda: frappe.db.exists("Comment", {
+            "reference_doctype": "HD Ticket", "reference_name": ticket,
+            "content": ("like", "%Previous SLA resolution%"),
+        })))
+
+    def test_resolution_and_reopening_roll_back_with_native_and_request_failures(self):
+        ticket = self._ticket()
+        frappe.db.commit()
+        before = self._snapshot(ticket)
+        controller = type(frappe.get_doc("HD Ticket", ticket))
+        native_cleanup = controller.on_update
+
+        def fail_resolution(doc):
+            native_cleanup(doc)
+            self.assertTrue(frappe.db.exists(evidence.RESOLUTION, {"ticket": ticket}))
+            raise frappe.ValidationError("Synthetic failure after the resolution write")
+
+        with patch.object(controller, "on_update", fail_resolution):
+            with self.assertRaisesRegex(frappe.ValidationError, "Synthetic failure"):
+                self._resolve_technically(ticket)
+        frappe.db.rollback()
+        self.assertEqual(self._snapshot(ticket), before)
+
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+        resolved = self._snapshot(ticket)
+        payload = self._submission(ticket)
+        rolled_back = Event()
+
+        def fail_reopening(*args, **kwargs):
+            self.assertTrue(frappe.db.exists(evidence.REOPENING, {"ticket": ticket}))
+            frappe.db.after_rollback.add(rolled_back.set)
+            raise frappe.ValidationError("Synthetic failure after the reopening event")
+
+        with patch.object(customer_followup_notifications, "capture_followup_notifications", fail_reopening):
+            code, body = self._request(self.actor, FOLLOWUP, method="POST", json=payload)
+        self.assertNotEqual(code, 200, body)
+        self.assertTrue(rolled_back.is_set())
+        self.assertEqual(self._snapshot(ticket), resolved)
+        self.assertEqual(self._request(self.actor, FOLLOWUP, method="POST", json=payload)[0], 200)
+        self.assertEqual(self._snapshot(ticket)["reopening_summary"]["reopen_count"], 1)
+
+    def test_evidence_denies_generic_access_mutation_sharing_and_anchor_removal(self):
+        ticket = self._ticket()
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+        code, body = self._request(self.actor, FOLLOWUP, method="POST", json=self._submission(ticket))
+        self.assertEqual(code, 200, body)
+        communication = body["message"]["communication"]
+        saved = self._snapshot(ticket)
+
+        for doctype, row in (
+            (evidence.RESOLUTION, saved["resolutions"][0]),
+            (evidence.REOPENING, saved["reopenings"][0]),
+        ):
+            code, body = self._request(
+                self.actor, f"/api/resource/{quote(doctype)}/{row.name}", method="GET",
+            )
+            self.assertEqual(code, 403, body)
+            doc = frappe.get_doc(doctype, row.name)
+            with self.assertRaises(frappe.PermissionError):
+                doc.db_set("ticket", "1")
+
+            # Reload after the deliberately rejected mutation.
+            doc = frappe.get_doc(doctype, row.name)
+
+            with self.assertRaises(frappe.PermissionError):
+                doc.save(ignore_permissions=True)
+            with self.assertRaises(frappe.PermissionError):
+                frappe.copy_doc(doc).insert(ignore_permissions=True, ignore_mandatory=True)
+            with self.assertRaises(frappe.PermissionError):
+                frappe.delete_doc(doctype, row.name, force=True, ignore_permissions=True)
+            with self.assertRaises(frappe.PermissionError):
+                frappe.get_doc({
+                    "doctype": "DocShare", "share_doctype": doctype,
+                    "share_name": str(row.name), "user": self.actor, "read": 1,
+                }).insert(ignore_permissions=True)
+            frappe.db.rollback()
+
+        for doctype, name in (("HD Ticket", ticket), ("Communication", communication)):
+            with self.assertRaises(frappe.PermissionError):
+                frappe.delete_doc(doctype, name, force=True, ignore_permissions=True)
+            frappe.db.rollback()
+
+        indexes = frappe.db.sql(
+            """
+            SELECT INDEX_NAME
+            FROM information_schema.STATISTICS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND NON_UNIQUE = 0
+            GROUP BY INDEX_NAME
+            HAVING COUNT(*) = 1 AND MAX(COLUMN_NAME) = 'communication'
+                AND COUNT(SUB_PART) = 0
+            """,
+            (f"tab{evidence.REOPENING}",),
+        )
+        self.assertTrue(indexes, "A full-column database unique key must protect reopening Communication")
+        self.assertEqual(self._snapshot(ticket), saved)

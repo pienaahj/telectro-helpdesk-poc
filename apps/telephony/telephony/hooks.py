@@ -602,11 +602,18 @@ _append_hook(doc_events["HD Ticket"], "on_trash",
              "telephony.ticket_correspondence.prevent_ticket_deletion")
 _append_hook(doc_events["HD Ticket"], "before_rename",
              "telephony.ticket_correspondence.prevent_ticket_rename")
+for _event in ("on_trash", "before_rename"):
+    _append_hook(doc_events["HD Ticket"], _event,
+                 "telephony.ticket_reopening_evidence.protect_ticket_evidence_anchor")
+    _append_hook(doc_events["Communication"], _event,
+                 "telephony.ticket_reopening_evidence.protect_communication_evidence_anchor")
 for _event in ("before_validate", "before_change"):
     _append_hook(doc_events["DocShare"], _event,
                  "telephony.ticket_correspondence.prevent_private_share")
     _append_hook(doc_events["DocShare"], _event,
                  "telephony.authority_state.prevent_authority_state_share")
+    _append_hook(doc_events["DocShare"], _event,
+                 "telephony.ticket_reopening_evidence.prevent_private_share")
 
 # --- DocShare debug hook (OFF by default) ---
 if TELECTRO_DEBUG:

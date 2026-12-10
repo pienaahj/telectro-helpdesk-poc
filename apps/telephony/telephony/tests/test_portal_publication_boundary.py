@@ -18,6 +18,7 @@ from werkzeug.wrappers import Response
 from telephony import customer_ticket_resolution as resolution
 from telephony import ticket_correspondence as correspondence
 from telephony import ticket_portal_correspondence as portal
+from telephony.ticket_reopening_evidence import RESOLUTION
 from telephony.tests.test_portal_customer_communication import TestPortalCustomerCommunication as Fixtures
 
 
@@ -106,6 +107,7 @@ class TestPortalPublicationBoundary(TestCase):
                 "ticket": frappe.db.get_value("HD Ticket", ticket,
                                               ["status", "resolution_details", "custom_service_area"], as_dict=True),
                 "relationship": relation,
+                "resolution_evidence": frappe.db.count(RESOLUTION, {"ticket": ticket}),
                 "audit": frappe.db.count(correspondence.AUDIT, {"correspondence": relation.name}) if relation else 0,
                 "messages": sorted(messages),
                 "files": sorted(files),
@@ -145,6 +147,7 @@ class TestPortalPublicationBoundary(TestCase):
                 frappe.db.delete(correspondence.AUDIT, {"correspondence": relation})
                 frappe.db.delete(correspondence.RELATIONSHIP, {"name": relation})
             for doctype, filters in (
+                (RESOLUTION, {"ticket": ticket}),
                 ("Communication", {"reference_doctype": "HD Ticket", "reference_name": ticket}),
                 ("Comment", {"reference_doctype": "HD Ticket", "reference_name": ticket}),
                 ("HD Ticket Activity", {"ticket": ticket}),
@@ -274,6 +277,7 @@ class TestPortalPublicationBoundary(TestCase):
         self.assertEqual(status, 200, response)
         snapshot = self._snapshot(ticket)
         self.assertEqual(snapshot["ticket"].status, "Resolved")
+        self.assertEqual(snapshot["resolution_evidence"], 1)
         self.assertEqual((snapshot["relationship"].revision, snapshot["relationship"].is_invalidated), (1, 0))
         self.assertEqual((len(snapshot["messages"]), len(snapshot["files"]), snapshot["queue"],
                           snapshot["message_queue"]), (1, 1, 0, 0))
