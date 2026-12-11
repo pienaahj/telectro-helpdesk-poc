@@ -434,6 +434,7 @@ doc_events.setdefault("DocShare", {})
 override_doctype_class = dict(globals().get("override_doctype_class") or {})
 override_doctype_class["Email Account"] = "telephony.structured_email_intake.TelectroEmailAccount"
 override_doctype_class["Email Queue"] = "telephony.managed_email_queue.TelectroEmailQueue"
+override_doctype_class["Notification Log"] = "telephony.telectro_notifications.TelectroNotificationLog"
 override_doctype_class.update({
     "Contact": "telephony.authority_mutations.AuthorityContact",
     "Customer": "telephony.authority_mutations.AuthorityCustomer",

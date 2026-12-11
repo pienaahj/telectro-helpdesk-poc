@@ -648,7 +648,10 @@ class TestCustomerTicketFollowup(TestCase):
             resolution = before["resolutions"][-1]
             self.assertEqual(len(before["resolutions"]), cycle)
             if previous_evidence is not None:
-                self.assertGreater(resolution.name, previous_evidence)
+                self.assertGreater(
+                    int(resolution.name),
+                    int(previous_evidence),
+                )
             previous_evidence = resolution.name
             self.assertEqual(resolution.accountability, "Assigned")
             self.assertEqual(resolution.resolved_by, "Administrator")
@@ -1332,3 +1335,835 @@ class TestCustomerTicketFollowup(TestCase):
                 self.assertEqual(len(after["intents"]), 1)
                 self.assertEqual(len(after["alerts"]), 1)
                 self.assertEqual(after["reopenings"][0].empty_notification_pool, int(stage == "marker"))
+
+    def _delivery_fixture(self, action="customer_reopen_pool", *, share_only=False, prepare=None):
+        ticket = self._pool_ticket()
+        coordinator = action == "customer_reopen_escalation"
+        if coordinator:
+            recipient = self._user("System User", ("Agent", "TELECTRO-POC Role - Coordinator Ops"))
+            self._share(ticket, recipient)
+            details = ()
+        else:
+            recipient = (
+                self._user("System User", ("TELECTRO-POC Role - Tech",)) if share_only else self._staff()
+            )
+            details = (self._pool_member(ticket, recipient),)
+            if share_only:
+                self._share(ticket, recipient)
+        todo = None
+        if action in {"customer_followup", "customer_reopen"}:
+            todo = self._assign_for_resolution(ticket, recipient)
+        if action != "customer_followup":
+            self._resolve_technically(ticket)
+        if prepare:
+            prepare(recipient)
+        frappe.db.commit()
+        payload = self._submission(ticket, message="Never include my private correspondence or file private.pdf")
+        self._submit_pool_followup(ticket, payload)
+        intents = self._snapshot(ticket)["intents"]
+        match, = (row for row in intents if row.recipient == recipient)
+        self.assertEqual(match.action, action)
+        return ticket, recipient, match.name, todo, details, payload
+
+    def _delivery_config(self):
+        return patch.dict(frappe.conf, {
+            "mute_emails": 0, "host_name": "https://p22b.invalid",
+            "task_notification_email": {
+                "enabled": True, "eligible_since": "2000-01-01",
+                "sender": "notifications@example.invalid", "relay_host": "test-relay.invalid",
+            },
+        })
+
+    def _run_delivery(self, expected, send=None, *, name):
+        from telephony import task_notification_email as delivery
+
+        with self._delivery_config(), patch.object(delivery, "transmit", side_effect=send) as transport:
+            result = delivery.dispatch()
+        self.assertEqual(result.get(name), expected, result)
+        return transport
+
+    def _delivery_row(self, name):
+        return frappe.get_doc(INTENT_DOCTYPE, name)
+
+    def test_delivery_all_actions_minimal_and_idempotent(self):
+        from email import policy
+        from email.parser import BytesParser
+        from hashlib import sha256
+
+        from telephony.managed_email_delivery import TransportResult
+
+        actions = ("customer_followup", "customer_reopen", "customer_reopen_pool", "customer_reopen_escalation")
+        for action in actions:
+            with self.subTest(action=action):
+                with patch(
+                    "frappe.desk.doctype.notification_log.notification_log.is_email_notifications_enabled_for_type",
+                    return_value=True,
+                ):
+                    ticket, recipient, name, _, _, payload = self._delivery_fixture(action)
+                self.assertTrue(self._submit_pool_followup(ticket, payload)["duplicate"])
+                db_queue_before = self._fresh(lambda: frappe.db.count("Email Queue"))
+
+                def accept(config, address, message_id, wire):
+                    self.assertEqual(frappe.db.sql("SELECT @@in_transaction"), ((0,),))
+                    self.assertEqual(address, recipient)
+                    msg = BytesParser(policy=policy.default).parsebytes(wire)
+                    self.assertEqual(msg["To"], recipient)
+                    self.assertEqual(msg["Message-ID"], f"<task-{name}@example.invalid>")
+                    self.assertEqual(message_id, msg["Message-ID"])
+                    self.assertIsNone(msg["Cc"])
+                    self.assertIsNone(msg["Bcc"])
+                    self.assertFalse(msg.is_multipart())
+                    self.assertIn(f"https://p22b.invalid/app/hd-ticket/{ticket}", msg.get_content())
+                    for private in (payload["message"], self.label, self.actor, "private.pdf", "/private/files/",
+                                    self.identity["customer"], "Synthetic technical resolution"):
+                        self.assertNotIn(private, str(msg))
+                    return TransportResult("Accepted", message_id, sha256(wire).hexdigest())
+
+                calls = self._run_delivery("TransportAccepted", accept, name=name)
+                calls.assert_called_once()
+                row = self._delivery_row(name)
+                self.assertEqual((row.status, row.email_status, row.attempt_count),
+                                 ("Completed", "TransportAccepted", 1))
+                self.assertTrue(row.email_transport_accepted_at)
+                self.assertEqual(row.email_message_id, f"<task-{name}@example.invalid>")
+                self.assertEqual(len(row.email_wire_sha256), 64)
+                self.assertFalse(row.email_queue)
+                self._run_delivery(None, name=name).assert_not_called()
+                self.assertEqual(self._fresh(lambda: frappe.db.count("Email Queue")), db_queue_before)
+
+    def test_delivery_recipient_loss_and_identity_substitution(self):
+        for reason in ("former owner", "permission", "team", "coverage", "disabled", "website",
+                       "customer", "partner", "mixed", "email"):
+            with self.subTest(reason=reason):
+                def coverage_prepare(recipient):
+                    if reason == "coverage":
+                        ticket = self.tickets[-1]
+                        doc = frappe.get_doc("HD Ticket", ticket)
+                        self._reopening_fixture(
+                            "TELECTRO Service Coverage", enabled=1, customer=doc.custom_customer,
+                            campus=doc.custom_site_group, service_area=doc.custom_service_area,
+                            coverage_scope="Customer/Campus" if doc.custom_site_group else "Customer",
+                            user=recipient, coverage_role="Primary",
+                        )
+
+                action = "customer_followup" if reason == "former owner" else "customer_reopen_pool"
+                ticket, user, name, todo, members, _ = self._delivery_fixture(
+                    action, share_only=reason == "permission", prepare=coverage_prepare,
+                )
+                if reason == "former owner":
+                    frappe.db.set_value("ToDo", todo, "status", "Cancelled")
+                    self._assign_for_resolution(ticket, self._staff())
+                elif reason == "permission":
+                    frappe.db.delete("DocShare", {"share_name": ticket, "user": user})
+                elif reason == "team":
+                    frappe.db.delete("HD Team Member", {"name": members[0]})
+                elif reason == "coverage":
+                    coverage = self.reopening_fixtures[-1][1]
+                    frappe.db.set_value("TELECTRO Service Coverage", coverage, "user", self._staff())
+                elif reason in ("disabled", "website", "email"):
+                    field, value = {
+                        "disabled": ("enabled", 0), "website": ("user_type", "Website User"),
+                        "email": ("email", "changed@example.invalid"),
+                    }[reason]
+                    frappe.db.set_value("User", user, field, value)
+                else:
+                    if reason != "mixed":
+                        frappe.db.delete("Has Role", {"parent": user, "role": "TELECTRO-POC Role - Tech"})
+                    role = "Customer" if reason == "customer" else "TELECTRO-POC Role - Partner"
+                    self._reopening_fixture("Has Role", parent=user, parenttype="User", parentfield="roles", role=role)
+                    frappe.clear_cache(user=user)
+                frappe.db.commit()
+                self._run_delivery("Suppressed", name=name).assert_not_called()
+                self.assertEqual(self._delivery_row(name).email_status, "Suppressed")
+                if reason == "coverage":
+                    frappe.db.set_value("TELECTRO Service Coverage", coverage, "enabled", 0)
+                    frappe.db.commit()
+
+    def test_delivery_claim_resolution_and_new_reopening_supersede_old_event(self):
+        for next_state in ("claimed", "claim retired", "resolved", "reopened again", "closed and opened"):
+            with self.subTest(next_state=next_state):
+                ticket, user, name, _, _, _ = self._delivery_fixture()
+                if next_state in {"claimed", "claim retired"}:
+                    code, body = self._request(user, "/api/method/telephony.telectro_claim.telectro_claim_ticket",
+                                               method="POST", json={"ticket": ticket})
+                    self.assertEqual(code, 200, body)
+                    self.assertEqual(frappe.db.get_value("HD Ticket", ticket, "_assign"), json.dumps([user]))
+                    if next_state == "claim retired":
+                        from telephony.telectro_assign_sync import _mirror_assign
+                        todo = frappe.db.get_value("ToDo", {"reference_name": ticket, "status": "Open"}, "name")
+                        frappe.db.set_value("ToDo", todo, "status", "Cancelled")
+                        _mirror_assign(ticket, [])
+                elif next_state == "closed and opened":
+                    doc = frappe.get_doc("HD Ticket", ticket)
+                    doc.db_set({"status": "Closed", "status_category": "Closed"})
+                    doc.db_set({"status": "Open", "status_category": "Open"})
+                else:
+                    self._resolve_technically(ticket)
+                frappe.db.commit()
+                newer = None
+                if next_state == "reopened again":
+                    event = self._submit_pool_followup(ticket)["communication"]
+                    newer = frappe.db.get_value(INTENT_DOCTYPE, {"event_id": event}, "name")
+                    self.assertNotEqual(newer, name)
+                    # Only this test's older intent is due.
+                    frappe.db.set_value(INTENT_DOCTYPE, newer, {
+                        "status": "Retry", "email_status": "Retry", "next_attempt_at": "2999-01-01",
+                    })
+                    frappe.db.commit()
+                expected = "Suppressed" if next_state in {"claimed", "claim retired"} else None
+                self._run_delivery(expected, name=name).assert_not_called()
+                self.assertEqual(self._delivery_row(name).email_status, "Suppressed")
+                if newer:
+                    self.assertEqual(self._delivery_row(newer).email_status, "Retry")
+
+    def _submit_reopening_with_controlled_identity(self, ticket, *, name, reopened_at):
+        original_db_insert = evidence.PrivateTicketEvidence.db_insert
+
+        def controlled_db_insert(document, *args, **kwargs):
+            # Frappe's autoname runs before db_insert. Set the name at the
+            # insertion boundary so normal hash naming cannot overwrite it.
+            if document.doctype == evidence.REOPENING:
+                document.name = name
+            return original_db_insert(document, *args, **kwargs)
+
+        with patch.object(
+            evidence.PrivateTicketEvidence, "db_insert", controlled_db_insert,
+        ), patch.object(evidence, "now_datetime", return_value=reopened_at):
+            return self._submit_pool_followup(ticket)["communication"]
+
+    def test_delivery_repeat_reopening_uses_chronology_not_hash_order(self):
+        from datetime import datetime
+        from hashlib import sha256
+
+        from telephony import task_notification_email_authority as authority
+        from telephony.managed_email_delivery import TransportResult
+
+        ticket = self._pool_ticket()
+        recipient = self._staff()
+        self._pool_member(ticket, recipient)
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+
+        older_name = "f" * 16 + uuid4().hex
+        newer_name = "0" * 16 + uuid4().hex
+        self.assertGreater(older_name, newer_name)
+        first_comm = self._submit_reopening_with_controlled_identity(
+            ticket, name=older_name, reopened_at=datetime(2026, 1, 1, 10, 0, 0),
+        )
+        frappe.db.commit()
+
+        self._resolve_technically(ticket)
+        frappe.db.commit()
+        second_comm = self._submit_reopening_with_controlled_identity(
+            ticket, name=newer_name, reopened_at=datetime(2026, 1, 1, 11, 0, 0),
+        )
+        frappe.db.commit()
+
+        reopenings = {
+            row.communication: row
+            for row in frappe.get_all(
+                evidence.REOPENING, filters={"ticket": ticket},
+                fields=["name", "communication", "reopened_at", "creation"],
+            )
+        }
+        older, newer = reopenings[first_comm], reopenings[second_comm]
+        self.assertEqual((older.name, newer.name), (older_name, newer_name))
+        self.assertGreater(newer.reopened_at, older.reopened_at)
+
+        older_intent = frappe.db.get_value(INTENT_DOCTYPE, {
+            "ticket": ticket, "event_id": first_comm, "recipient": recipient,
+        }, "name")
+        newer_intent = frappe.db.get_value(INTENT_DOCTYPE, {
+            "ticket": ticket, "event_id": second_comm, "recipient": recipient,
+        }, "name")
+        self.assertTrue(older_intent)
+        self.assertTrue(newer_intent)
+        self.assertNotEqual(older_intent, newer_intent)
+        self.assertEqual(self._delivery_row(older_intent).email_status, "Suppressed")
+        self.assertEqual(self._delivery_row(newer_intent).email_status, "Pending")
+        self.assertEqual(
+            json.loads(self._delivery_row(newer_intent).email_context)["reopening"],
+            newer_name,
+        )
+
+        def selected():
+            with authority_state._authority_root():
+                doc = frappe.get_doc("HD Ticket", ticket, for_update=True)
+                return authority.episode(doc)[1].name
+
+        self.assertEqual(self._fresh(selected), newer_name)
+
+        def accept(config, address, message_id, wire):
+            self.assertEqual(address, recipient)
+            return TransportResult("Accepted", message_id, sha256(wire).hexdigest())
+
+        transport = self._run_delivery("TransportAccepted", accept, name=newer_intent)
+        transport.assert_called_once()
+        self.assertEqual(self._delivery_row(newer_intent).email_status, "TransportAccepted")
+        self.assertEqual(self._delivery_row(older_intent).email_status, "Suppressed")
+
+    def test_reopening_episode_tie_breaks_on_creation(self):
+        from datetime import datetime
+
+        from telephony import task_notification_email_authority as authority
+
+        ticket = self._ticket(custom_fulfilment_party="Telectro")
+        tied_at = datetime(2026, 1, 2, 12, 0, 0)
+        older_name = "f" * 16 + uuid4().hex
+        newer_name = "0" * 16 + uuid4().hex
+        self.assertGreater(older_name, newer_name)
+        self._reopening_fixture(
+            evidence.REOPENING, name=older_name, ticket=ticket,
+            communication=f"tie-old-{uuid4().hex}", reopened_by=self.actor,
+            reopened_at=tied_at, accountability="Unknown",
+            creation=datetime(2026, 1, 1, 9, 0, 0),
+            modified=datetime(2026, 1, 1, 9, 0, 0),
+        )
+        self._reopening_fixture(
+            evidence.REOPENING, name=newer_name, ticket=ticket,
+            communication=f"tie-new-{uuid4().hex}", reopened_by=self.actor,
+            reopened_at=tied_at, accountability="Unknown",
+            creation=datetime(2026, 1, 1, 9, 0, 1),
+            modified=datetime(2026, 1, 1, 9, 0, 1),
+        )
+        frappe.db.commit()
+
+        def selected():
+            with authority_state._authority_root():
+                doc = frappe.get_doc("HD Ticket", ticket, for_update=True)
+                return authority.episode(doc)[1].name
+
+        self.assertEqual(self._fresh(selected), newer_name)
+
+    def test_delivery_escalation_requires_named_authority_and_still_empty_pool(self):
+        for change in ("eligible technician", "named share removed"):
+            with self.subTest(change=change):
+                ticket, recipient, name, _, _, _ = self._delivery_fixture("customer_reopen_escalation")
+                if change == "eligible technician":
+                    self._pool_member(ticket, self._staff())
+                else:
+                    frappe.db.delete("DocShare", {"share_name": ticket, "user": recipient})
+                frappe.db.commit()
+                self._run_delivery("Suppressed", name=name).assert_not_called()
+
+    def test_delivery_exclusive_reservation_and_unlocked_transport(self):
+        from hashlib import sha256
+
+        from telephony import task_notification_email as delivery
+        from telephony.managed_email_delivery import TransportResult
+
+        ticket, user, name, _, _, _ = self._delivery_fixture()
+        entered, release = Event(), Event()
+
+        def accept(config, address, message_id, wire):
+            entered.set()
+            self.assertTrue(release.wait(10))
+            return TransportResult("Accepted", message_id, sha256(wire).hexdigest())
+
+        def dispatch_with_double():
+            with self._delivery_config():
+                return delivery.dispatch()
+
+        with patch.object(delivery, "transmit", side_effect=accept) as transport, ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self._fresh, dispatch_with_double)
+            try:
+                self.assertTrue(entered.wait(10))
+                row = self._delivery_row(name)
+                self.assertEqual((row.status, row.email_status), ("Processing", "InFlight"))
+                self.assertIsNone(dispatch_with_double().get(name))
+                # Parent and recipient updates really commit while the transport is paused.
+                with authority_state._authority_root():
+                    frappe.get_doc("HD Ticket", ticket, for_update=True)
+                    frappe.db.set_value("User", user, "enabled", 0)
+                    frappe.db.commit()
+            finally:
+                release.set()
+            self.assertEqual(future.result(12)[name], "TransportAccepted")
+            transport.assert_called_once()
+        self.assertEqual(self._delivery_row(name).attempt_count, 1)
+
+    def test_delivery_definite_failure_bounded_retry_and_stable_message_id(self):
+        from telephony.managed_email_delivery import TransportResult
+
+        _, _, name, _, _, _ = self._delivery_fixture()
+        message_id = None
+        for attempt in range(1, 4):
+            expected = "Retry" if attempt < 3 else "Failed"
+            call = self._run_delivery(expected, lambda *_: TransportResult("Failed"), name=name)
+            call.assert_called_once()
+            row = self._delivery_row(name)
+            message_id = message_id or row.email_message_id
+            self.assertEqual((row.attempt_count, row.email_message_id), (attempt, message_id))
+            self.assertEqual(row.email_status, expected)
+            self._run_delivery(None, name=name).assert_not_called()
+            if attempt < 3:
+                self.assertGreater(row.next_attempt_at, now_datetime())
+                frappe.db.set_value(INTENT_DOCTYPE, name, "next_attempt_at", "2000-01-01")
+                frappe.db.commit()
+
+    def test_delivery_interrupted_reservation_recovers_but_stale_token_cannot_send(self):
+        from telephony import task_notification_email as delivery
+
+        ticket, user, name, _, _, _ = self._delivery_fixture()
+        with self._delivery_config():
+            config = delivery._config()
+        reservation, state = delivery._reserve(name, config["since"])
+        self.assertEqual(state, "Reserved")
+        competing = self._fresh(lambda: delivery._reserve(name, config["since"]))
+        self.assertEqual(competing, (None, "Skipped"))
+        frappe.db.set_value(INTENT_DOCTYPE, name, "next_attempt_at", "2000-01-01")
+        frappe.db.commit()
+        self._run_delivery("Retry", name=name).assert_not_called()
+        self.assertEqual(delivery._prepare(name, ticket, reservation[1], config), (None, "Skipped"))
+        frappe.db.set_value(INTENT_DOCTYPE, name, "next_attempt_at", "2000-01-01")
+        frappe.db.commit()
+        # Reauthorization takes place after the reservation commits.
+        current, _ = delivery._reserve(name, config["since"])
+        frappe.db.set_value("User", user, "enabled", 0)
+        frappe.db.commit()
+        self.assertEqual(delivery._prepare(name, ticket, current[1], config), (None, "Suppressed"))
+
+    def test_delivery_ambiguity_and_interrupted_transport_require_explicit_reconciliation(self):
+        from telephony import task_notification_email as delivery
+
+        for crash in (False, True):
+            with self.subTest(crash=crash):
+                ticket, _, name, _, _, _ = self._delivery_fixture()
+                if crash:
+                    with self._delivery_config():
+                        config = delivery._config()
+                    reservation, _ = delivery._reserve(name, config["since"])
+                    self.assertEqual(delivery._prepare(name, ticket, reservation[1], config)[1], "InFlight")
+                    frappe.db.set_value(INTENT_DOCTYPE, name, "next_attempt_at", "2000-01-01")
+                    frappe.db.commit()
+                    self._run_delivery("Ambiguous", name=name).assert_not_called()
+                else:
+                    def disconnect(*_):
+                        raise TimeoutError
+
+                    self._run_delivery("Ambiguous", disconnect, name=name).assert_called_once()
+                self._run_delivery(None, name=name).assert_not_called()
+                row = self._delivery_row(name)
+                self.assertEqual(row.email_status, "Ambiguous")
+                self.assertTrue(row.email_wire_sha256)
+                frappe.set_user(self.actor)
+                try:
+                    with self.assertRaises(frappe.PermissionError):
+                        delivery.reconcile(name, row.email_attempt_token, "accepted", "relay log test")
+                finally:
+                    frappe.set_user("Administrator")
+                with self.assertRaises(frappe.ValidationError):
+                    delivery.reconcile(name, "wrong", "accepted", "relay log test")
+                self.assertEqual(
+                    delivery.reconcile(name, row.email_attempt_token, "accepted", "relay log test"),
+                    "TransportAccepted",
+                )
+                updated = self._delivery_row(name)
+                self.assertIn("relay log test", updated.email_reconciliation)
+                self.assertEqual(updated.email_status, "TransportAccepted")
+                self._run_delivery(None, name=name).assert_not_called()
+
+    def test_delivery_activation_and_server_owned_context(self):
+        from telephony import task_notification_email as delivery
+
+        _, _, name, _, _, _ = self._delivery_fixture()
+        with patch.dict(frappe.conf, {"task_notification_email": None}):
+            self.assertEqual(delivery.dispatch(), {"state": "Disabled"})
+        with self._delivery_config(), patch.dict(frappe.conf, {"mute_emails": 1}):
+            self.assertEqual(delivery.dispatch(), {"state": "Disabled"})
+        with self._delivery_config(), patch.object(
+            delivery, "transmit", side_effect=AssertionError("Draft intent ran"),
+        ) as transmit:
+            frappe.conf.task_notification_email["eligible_since"] = "2999-01-01"
+            self.assertEqual(delivery.dispatch(), {})
+            transmit.assert_not_called()
+        row = self._delivery_row(name)
+        self.assertEqual(row.attempt_count, 0)
+        with self.assertRaises(frappe.PermissionError):
+            row.db_set("recipient", self.actor)
+        with self.assertRaises(frappe.PermissionError):
+            frappe.copy_doc(row).db_insert()
+        frappe.db.rollback()
+        frappe.db.set_value(INTENT_DOCTYPE, name, "email_context", None)
+        frappe.db.commit()
+        self._run_delivery(None, name=name).assert_not_called()
+
+    def test_delivery_open_to_replied_retires_email_and_replied_cycles_do_not_rearm(self):
+        replied_category = frappe.db.get_value("HD Ticket Status", "Replied", "category")
+        self.assertTrue(replied_category)
+        for write_path in ("db_set", "db_update"):
+            for next_state in ("open", "closed_open"):
+                with self.subTest(write_path=write_path, next_state=next_state):
+                    ticket, _, name, _, _, _ = self._delivery_fixture()
+                    self.assertEqual(self._delivery_row(name).email_status, "Pending")
+                    doc = frappe.get_doc("HD Ticket", ticket)
+                    if write_path == "db_set":
+                        doc.db_set({"status": "Replied", "status_category": replied_category})
+                    else:
+                        doc.status = "Replied"
+                        doc.status_category = replied_category
+                        doc.save()
+                    frappe.db.commit()
+                    self.assertEqual(frappe.db.get_value("HD Ticket", ticket, "status"), "Replied")
+                    retired = self._delivery_row(name)
+                    self.assertEqual((retired.status, retired.email_status), ("Completed", "Suppressed"))
+                    self._run_delivery(None, name=name).assert_not_called()
+
+                    doc = frappe.get_doc("HD Ticket", ticket)
+                    if next_state == "open":
+                        doc.db_set({"status": "Open", "status_category": "Open"})
+                        frappe.db.commit()
+                        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, "status"), "Open")
+                        self.assertEqual(self._delivery_row(name).email_status, "Suppressed")
+                        self._run_delivery(None, name=name).assert_not_called()
+                    else:
+                        doc.db_set({"status": "Closed", "status_category": "Closed"})
+                        frappe.db.commit()
+                        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, "status"), "Closed")
+                        self.assertEqual(self._delivery_row(name).email_status, "Suppressed")
+                        self._run_delivery(None, name=name).assert_not_called()
+
+                        doc = frappe.get_doc("HD Ticket", ticket)
+                        doc.db_set({"status": "Open", "status_category": "Open"})
+                        frappe.db.commit()
+                        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, "status"), "Open")
+                        self.assertEqual(self._delivery_row(name).email_status, "Suppressed")
+                        self._run_delivery(None, name=name).assert_not_called()
+
+    def test_delivery_replied_followup_captures_fresh_customer_followup(self):
+        ticket, recipient, retired_name, _, _, _ = self._delivery_fixture("customer_followup")
+        self.assertEqual(self._delivery_row(retired_name).email_status, "Pending")
+        replied_category = frappe.db.get_value("HD Ticket Status", "Replied", "category")
+        self.assertTrue(replied_category)
+
+        doc = frappe.get_doc("HD Ticket", ticket)
+        doc.db_set({"status": "Replied", "status_category": replied_category})
+        frappe.db.commit()
+        self.assertEqual(self._delivery_row(retired_name).email_status, "Suppressed")
+
+        before = self._snapshot(ticket)["intents"]
+        self.assertEqual(len(before), 1)
+        self.assertEqual(before[0].name, retired_name)
+        self.assertEqual(before[0].email_status, "Suppressed")
+
+        communication = self._submit_pool_followup(ticket)["communication"]
+        # The follow-up request commits on a separate connection. Discard the
+        # main thread's pre-request repeatable-read snapshot before reading.
+        frappe.db.rollback()
+        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, "status"), "Open")
+
+        fresh = frappe.get_all(
+            INTENT_DOCTYPE, filters={"ticket": ticket, "event_id": communication},
+            fields=["name", "event_id", "recipient", "action", "status", "email_status", "email_context"],
+        )
+        self.assertEqual(len(fresh), 1)
+        intent, = fresh
+        self.assertEqual(intent.recipient, recipient)
+        self.assertEqual(intent.event_id, communication)
+        self.assertEqual(intent.action, "customer_followup")
+        self.assertEqual(intent.status, "Pending")
+        self.assertEqual(intent.email_status, "Pending")
+        self.assertTrue(intent.email_context)
+        self.assertTrue(json.loads(intent.email_context))
+        self.assertNotEqual(intent.name, retired_name)
+        self.assertEqual(self._delivery_row(retired_name).email_status, "Suppressed")
+
+    def test_delivery_reconcile_not_accepted_and_closed_unknown_do_not_resend(self):
+        from telephony import task_notification_email as delivery
+
+        for decision in ("not_accepted", "closed_unknown"):
+            with self.subTest(decision=decision):
+                _, _, name, _, _, _ = self._delivery_fixture()
+
+                def disconnect(*_):
+                    raise TimeoutError
+
+                self._run_delivery("Ambiguous", disconnect, name=name).assert_called_once()
+                ambiguous = self._delivery_row(name)
+                self.assertEqual((ambiguous.status, ambiguous.email_status), ("Failed", "Ambiguous"))
+                token = ambiguous.email_attempt_token
+                attempt_count = ambiguous.attempt_count
+                self.assertTrue(token)
+                self.assertEqual(attempt_count, 1)
+
+                reference = f"synthetic {decision} relay evidence"
+                frappe.set_user(self.actor)
+                try:
+                    with self.assertRaises(frappe.PermissionError):
+                        delivery.reconcile(name, token, decision, reference)
+                finally:
+                    frappe.set_user("Administrator")
+
+                self.assertEqual(delivery.reconcile(name, token, decision, reference), "Failed")
+                reconciled = self._delivery_row(name)
+                self.assertEqual((reconciled.status, reconciled.email_status), ("Failed", "Failed"))
+                self.assertIsNone(reconciled.next_attempt_at)
+                self.assertFalse(reconciled.email_transport_accepted_at)
+                self.assertEqual(reconciled.last_error, decision)
+                self.assertEqual(reconciled.email_attempt_token, token)
+                self.assertEqual(reconciled.attempt_count, attempt_count)
+                evidence = json.loads(reconciled.email_reconciliation)
+                self.assertEqual(evidence["attempt"], token)
+                self.assertEqual(evidence["decision"], decision)
+                self.assertEqual(evidence["reference"], reference)
+                self.assertEqual(evidence["by"], "Administrator")
+                self._run_delivery(None, name=name).assert_not_called()
+
+    def test_delivery_intent_db_update_guard_preserves_authority(self):
+        _, _, name, _, _, _ = self._delivery_fixture()
+        fields = [
+            "recipient", "action", "event_id", "status", "email_status",
+            "email_context", "email_attempt_token", "next_attempt_at",
+        ]
+        before = dict(frappe.db.get_value(INTENT_DOCTYPE, name, fields, as_dict=True))
+        row = frappe.get_doc(INTENT_DOCTYPE, name)
+        row.recipient = self.actor
+        row.action = "customer_reopen"
+        row.event_id = "forged-event"
+        row.status = "Completed"
+        row.email_status = "TransportAccepted"
+        row.email_context = '{"forged": true}'
+        row.email_attempt_token = "forged-token"
+        with self.assertRaises(frappe.PermissionError):
+            row.save(ignore_permissions=True)
+        # The controller must reject before any write. Read this before the
+        # explicit test rollback so a silent mutation cannot be mistaken for a
+        # rollback-undone write.
+        rejected = dict(frappe.db.get_value(INTENT_DOCTYPE, name, fields, as_dict=True))
+        self.assertEqual(rejected, before)
+        frappe.db.rollback()
+        after = dict(frappe.db.get_value(INTENT_DOCTYPE, name, fields, as_dict=True))
+        self.assertEqual(after, before)
+
+    def test_delivery_in_app_only_alert_realtime_contract(self):
+        from frappe.desk.doctype.notification_log.notification_log import NotificationLog as NativeNotificationLog
+        from telephony.telectro_notifications import _create_notification_log
+
+        ticket = self._ticket()
+        recipient = self._staff()
+        doc = frappe.get_doc("HD Ticket", ticket)
+        # Service-side publication contract only; this does not exercise
+        # Socket.IO delivery or framework rollback behaviour.
+        with (
+            patch("frappe.publish_realtime") as publish,
+            patch("telephony.telectro_notifications.set_notifications_as_unseen") as unseen,
+            patch("frappe.desk.doctype.notification_log.notification_log.send_notification_email") as send_email,
+            patch.object(NativeNotificationLog, "after_insert") as native_after,
+        ):
+            _create_notification_log(
+                doc=doc, for_user=recipient, actor_user=self.actor,
+                action_text="reopened", email_intro="Synthetic in-app alert",
+                in_app_only=True,
+            )
+            notifications = [
+                call for call in publish.call_args_list
+                if call.args and call.args[0] == "notification"
+            ]
+            self.assertEqual(len(notifications), 1)
+            self.assertEqual(notifications[0].args, ("notification",))
+            self.assertEqual(notifications[0].kwargs, {"after_commit": True, "user": recipient})
+            unseen.assert_called_once_with(recipient)
+            native_after.assert_not_called()
+            send_email.assert_not_called()
+
+    def test_delivery_non_in_app_alert_delegates_to_native_after_insert(self):
+        from frappe.desk.doctype.notification_log.notification_log import NotificationLog as NativeNotificationLog
+        from telephony.telectro_notifications import _create_notification_log
+
+        ticket = self._ticket()
+        recipient = self._staff()
+        doc = frappe.get_doc("HD Ticket", ticket)
+        with patch.object(NativeNotificationLog, "after_insert") as native_after:
+            _create_notification_log(
+                doc=doc, for_user=recipient, actor_user=self.actor,
+                action_text="reopened", email_intro="Synthetic native alert",
+                in_app_only=False,
+            )
+        native_after.assert_called_once()
+
+    def test_delivery_retirement_index_resolution_is_allowlisted(self):
+        from telephony import task_notification_email_authority as authority
+
+        # These mocked metadata cases lock the resolver contract only. They do
+        # not prove physical database index compatibility.
+        base = {
+            "Column_name": "ticket",
+            "Seq_in_index": 1,
+            "Non_unique": 1,
+            "Index_type": "BTREE",
+            "Sub_part": None,
+            "Ignored": "NO",
+        }
+        supported = {
+            "ticket": "FORCE INDEX (`ticket`)",
+            "ticket_index": "FORCE INDEX (`ticket_index`)",
+        }
+        for key_name, expected in supported.items():
+            with self.subTest(key_name=key_name), patch(
+                "frappe.db.get_column_index",
+                return_value=frappe._dict(Key_name=key_name, **base),
+            ) as lookup:
+                self.assertEqual(authority._ticket_index_sql(), expected)
+                lookup.assert_called_once_with(
+                    "tabTELECTRO Task Notification Intent", "ticket", unique=False,
+                )
+
+        with self.subTest(case="missing"), patch("frappe.db.get_column_index", return_value=None):
+            with self.assertRaises(frappe.ValidationError):
+                authority._ticket_index_sql()
+
+        unsuitable = (
+            {"Key_name": "ticket_other"},
+            {"Key_name": "ticket", "Column_name": "other"},
+            {"Key_name": "ticket", "Seq_in_index": 2},
+            {"Key_name": "ticket", "Index_type": "FULLTEXT"},
+            {"Key_name": "ticket", "Sub_part": 8},
+            {"Key_name": "ticket", "Ignored": "YES"},
+        )
+        for overrides in unsuitable:
+            metadata = dict(base)
+            metadata.update(overrides)
+            metadata.setdefault("Key_name", "ticket")
+            with self.subTest(unsuitable=overrides), patch(
+                "frappe.db.get_column_index",
+                return_value=frappe._dict(metadata),
+            ):
+                with self.assertRaises(frappe.ValidationError):
+                    authority._ticket_index_sql()
+
+    def test_delivery_native_portal_email_queue_containment_remains(self):
+        from frappe.email.doctype.email_queue.email_queue import EmailQueue
+
+        ticket, _, _, _, _, _ = self._delivery_fixture()
+        communication = self._snapshot(ticket)["messages"][0].name
+        for values in (
+            {"reference_doctype": "HD Ticket", "reference_name": ticket},
+            {"communication": communication},
+        ):
+            queue = frappe.get_doc({"doctype": "Email Queue", **values})
+            with self.assertRaises(frappe.PermissionError):
+                queue.validate()
+            with patch.object(EmailQueue, "send", side_effect=AssertionError("Native sender reached")) as native:
+                self.assertIsNone(queue.send(force_send=True))
+                native.assert_not_called()
+
+    def test_delivery_tls_adapter_distinguishes_rejection_disconnect_and_acceptance(self):
+        from hashlib import sha256
+        from smtplib import (
+            SMTPDataError,
+            SMTPHeloError,
+            SMTPNotSupportedError,
+            SMTPRecipientsRefused,
+            SMTPSenderRefused,
+            SMTPServerDisconnected,
+        )
+
+        from telephony import task_notification_email as delivery
+        from telephony import task_notification_email_transport as adapter
+
+        with self._delivery_config():
+            config = delivery._config()
+        wire = b"synthetic envelope"
+        message_id = "<test@example.invalid>"
+        address = "recipient@example.invalid"
+        with patch.object(adapter, "SMTP_SSL") as connection:
+            smtp = connection.return_value
+            for error, expected in (
+                (SMTPHeloError(500, b"Helo rejected"), "Failed"),
+                (SMTPNotSupportedError("SMTPUTF8 not supported"), "Failed"),
+                (SMTPSenderRefused(550, b"Sender rejected", "notifications@example.invalid"), "Failed"),
+                (SMTPRecipientsRefused({address: (550, b"Recipient rejected")}), "Failed"),
+                (SMTPDataError(451, b"Rejected"), "Failed"),
+                (SMTPServerDisconnected("Interrupted"), "Ambiguous"),
+                (OSError("Socket failed during submission"), "Ambiguous"),
+                (None, "Accepted"),
+            ):
+                smtp.sendmail.side_effect = error
+                smtp.sendmail.return_value = {}
+                result = adapter.transmit(config, address, message_id, wire)
+                self.assertEqual(result.state, expected)
+                smtp.sendmail.assert_called_with("notifications@example.invalid", [address], wire)
+            self.assertEqual((result.message_id, result.fingerprint), (message_id, sha256(wire).hexdigest()))
+            smtp.sendmail.side_effect = None
+            smtp.sendmail.return_value = {}
+            smtp.close.side_effect = RuntimeError("close failed")
+            result = adapter.transmit(config, address, message_id, wire)
+            self.assertEqual(result.state, "Accepted")
+            self.assertEqual((result.message_id, result.fingerprint), (message_id, sha256(wire).hexdigest()))
+            connection.side_effect = OSError("Connection failed")
+            self.assertEqual(adapter.transmit(config, address, message_id, wire).state, "Failed")
+
+    def test_delivery_preserves_data_request_alert_and_queue_reconciliation(self):
+        from frappe.email.doctype.email_queue.email_queue import EmailQueue
+
+        from telephony.data_request_arrival_outbox import AREA, DOCTYPE, TEAM, capture_arrival_intents
+        from telephony.data_request_notification_dispatcher import dispatch_notification_intent
+
+        if not frappe.db.exists("HD Team", TEAM):
+            self._reopening_fixture("HD Team", name=TEAM, team_name=TEAM)
+        user = self._staff()
+        ticket = self._ticket(agent_group=TEAM, custom_service_area=AREA, custom_intake_method="Manual")
+        self._pool_member(ticket, user)
+        name, = capture_arrival_intents(frappe.get_doc("HD Ticket", ticket))
+        self.reopening_fixtures.append((DOCTYPE, name))
+
+        def record_queue(**kwargs):
+            self.assertEqual(kwargs["recipients"], [user])
+            self.assertTrue(kwargs["delayed"])
+            self.assertIsNone(kwargs["communication"])
+            queue = EmailQueue.new({
+                "reference_doctype": kwargs["reference_doctype"], "reference_name": kwargs["reference_name"],
+                "recipients": [user], "sender": "data-request@example.invalid", "message": kwargs["message"],
+                "status": "Not Sent", "attachments": "[]", "add_unsubscribe_link": 0,
+            }, ignore_permissions=True)
+            self.reopening_fixtures.extend(("Email Queue Recipient", row.name) for row in queue.recipients)
+            self.reopening_fixtures.append(("Email Queue", queue.name))
+            return queue
+
+        with (
+            patch.object(frappe, "sendmail", side_effect=record_queue) as mail,
+            patch("frappe.desk.doctype.notification_log.notification_log.is_email_notifications_enabled_for_type",
+                  return_value=False) as alert_preference,
+        ):
+            queued = dispatch_notification_intent(name)
+            self.assertEqual(queued["email_state"], "Queued")
+            self.assertEqual(frappe.db.get_value("Notification Log", queued["notification_log"], "for_user"), user)
+            alert_preference.assert_called_once_with(user, "Alert")
+            frappe.db.set_value("Email Queue", queued["email_queue"], "status", "Sent")
+            sent = dispatch_notification_intent(name)
+            self.assertEqual((sent["email_state"], sent["delivery_state"]), ("Sent", "Complete"))
+            self.assertEqual(sent["email_queue"], queued["email_queue"])
+            mail.assert_called_once()
+
+    def test_delivery_concurrent_consumers_contend_for_one_reservation(self):
+        from telephony import task_notification_email as delivery
+
+        _, _, name, _, _, _ = self._delivery_fixture()
+        with self._delivery_config():
+            since = delivery._config()["since"]
+        locked, release, competing = Event(), Event(), Event()
+        update = delivery._update
+
+        def hold_first(intent, **values):
+            update(intent, **values)
+            locked.set()
+            if not release.wait(10):
+                raise AssertionError("Reservation was not released")
+
+        def reserve(*, second=False):
+            if second:
+                competing.set()
+            return delivery._reserve(name, since)
+
+        with patch.object(delivery, "_update", side_effect=hold_first), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self._fresh, reserve)
+            try:
+                self.assertTrue(locked.wait(10))
+                second = pool.submit(self._fresh, lambda: reserve(second=True))
+                self.assertTrue(competing.wait(10))
+                self.assertFalse(second.done())
+            finally:
+                release.set()
+            self.assertEqual(first.result(10)[1], "Reserved")
+            self.assertEqual(second.result(10), (None, "Skipped"))
+        self.assertEqual(self._delivery_row(name).attempt_count, 1)

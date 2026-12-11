@@ -1,6 +1,15 @@
 import frappe
 from frappe import _
+from frappe.desk.doctype.notification_log.notification_log import NotificationLog, set_notifications_as_unseen
 from frappe.utils.data import escape_html
+
+
+class TelectroNotificationLog(NotificationLog):
+    def after_insert(self):
+        if not self.flags.telectro_in_app_only:
+            return super().after_insert()
+        frappe.publish_realtime("notification", after_commit=True, user=self.for_user)
+        set_notifications_as_unseen(self.for_user)
 
 
 def notify_ticket_action_required(
@@ -88,6 +97,7 @@ def _create_notification_log(
     note: str | None = None,
     note_label: str = "Note",
     generic: bool = False,
+    in_app_only: bool = False,
 ):
     ticket_label = escape_html(doc.name)
     if generic:
@@ -125,6 +135,7 @@ def _create_notification_log(
             "email_content": email_content,
         }
     )
+    notification.flags.telectro_in_app_only = in_app_only
     notification.insert(ignore_permissions=True)
 
     return notification.name

@@ -89,10 +89,16 @@ def _can_read_pool_ticket(ticket, user, *, currently_shared):
 
 
 def _capture(ticket, communication, actor, recipients):
+    if not recipients:
+        return
+
+    from telephony.task_notification_email_authority import capture_context
+
+    email_context = capture_context(ticket)
     for recipient, action in recipients.items():
         intent = capture_task_notification_intent(
             ticket=ticket.name, action=action, event_id=communication,
-            recipient=recipient, actor_user=actor,
+            recipient=recipient, actor_user=actor, email_context=email_context,
         )
         if not intent["created"]:
             continue
@@ -115,7 +121,9 @@ def _capture(ticket, communication, actor, recipients):
                 "email_intro": "A Customer reopened your Ticket." if reopened
                 else "A Customer added information to your Ticket.",
             }
-        log = _create_notification_log(doc=ticket, for_user=recipient, actor_user=actor, **content)
+        log = _create_notification_log(
+            doc=ticket, for_user=recipient, actor_user=actor, in_app_only=True, **content,
+        )
         frappe.db.set_value(INTENT_DOCTYPE, intent["event_key"], {
             "in_app_status": "Created",
             "notification_log": log,

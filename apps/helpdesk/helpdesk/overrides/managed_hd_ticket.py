@@ -1,5 +1,6 @@
 """Keep the upstream HD Ticket lifecycle for managed email promotion."""
 
+from contextlib import nullcontext
 from contextvars import ContextVar
 from functools import partial
 
@@ -17,6 +18,7 @@ class ManagedHDTicket(HDTicket):
             return super()._save(*args, **kwargs)
 
     def db_update(self):
+        from telephony.task_notification_email_authority import retire_open_episode
         from telephony.ticket_correspondence import _protect_ticket_context
         from telephony.ticket_reopening_evidence import capture_resolution_write
 
@@ -25,10 +27,15 @@ class ManagedHDTicket(HDTicket):
         # Native save calls db_update after all validation and before its
         # post-save callbacks. Read the exact representation written by Frappe.
         values = self.get_valid_dict(convert_dates_to_str=True, ignore_virtual=True)
-        with _protect_ticket_context(self.name, values), capture_resolution_write(self.name, values):
+        with (
+            _protect_ticket_context(self.name, values),
+            capture_resolution_write(self.name, values),
+            retire_open_episode(self.name, values),
+        ):
             return super().db_update()
 
     def db_set(self, fieldname, value=None, update_modified=True, notify=False, commit=False):
+        from telephony.task_notification_email_authority import leaves_open_status, retire_open_episode
         from telephony.ticket_correspondence import _CONTEXT_FIELDS, _protect_ticket_context
 
         values = fieldname if isinstance(fieldname, dict) else {fieldname: value}
@@ -36,12 +43,17 @@ class ManagedHDTicket(HDTicket):
             from telephony.ticket_reopening_evidence import reject_direct_portal_resolution
 
             reject_direct_portal_resolution(self.name, values)
-        if not self.name or not any(field in values for field in _CONTEXT_FIELDS):
+        material = any(field in values for field in _CONTEXT_FIELDS)
+        if not self.name or not (material or leaves_open_status(values)):
             return super().db_set(fieldname, value, update_modified, notify, commit)
-        if commit:
+        if material and commit:
             raise frappe.ValidationError("Material Ticket updates require a caller-owned transaction.")
-        with _protect_ticket_context(self.name, values):
-            return super().db_set(fieldname, value, update_modified, notify, commit=False)
+        context = _protect_ticket_context(self.name, values) if material else nullcontext()
+        with context, retire_open_episode(self.name, values):
+            result = super().db_set(fieldname, value, update_modified, notify, commit=False)
+        if commit:
+            frappe.db.commit()
+        return result
 
     def check_if_latest(self):
         from telephony.managed_ticket_classification import (
