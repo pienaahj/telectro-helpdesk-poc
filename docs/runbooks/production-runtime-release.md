@@ -1788,16 +1788,22 @@ Use a disposable MariaDB site named `frontend` because the accepted
 concurrency tests open independent sessions by that name. Keep the scheduler
 paused and queue workers stopped. Isolate the container with access to only
 the test database and Redis, using synthetic accounts and no provider
-credentials. Supply the existing tests' fictional Helpdesk account, Campus
+credentials. The launcher provisions the fictional Helpdesk account, Campus
 and Customer bridge, Partner mapping, role representatives, company and
-team fixtures. The cases include commits and concurrency, so use a freshly
+team fixtures. The cases include commits and concurrency, so use a fresh
 disposable site for each full run.
 
-Mount the validator read-only and run
-`bash /tmp/telectro-semantic-validator.sh --isolated-site` in that container.
-Record the candidate image identity, embedded source SHA and the separate log.
-Require `STRUCTURED_EMAIL_INTAKE_INSTALLED_SCHEMA_AND_CONTROLLERS=PASS`,
-`STRUCTURED_EMAIL_INTAKE_SITE_TESTS=150` and
+Run `validate-isolated-site.py intake` from the host using the inspected
+disposable project described in the
+[Isolated Candidate Qualification Runbook](isolated-candidate-qualification.md).
+The launcher checks the running infrastructure before executing the
+validator from its read-only mount. Its Frappe preflight seeds the
+synthetic test fixtures after verifying the clean site. Record the candidate
+image identity, embedded source SHA and separate log. Require
+`RELEASE_ISOLATED_INFRASTRUCTURE=PASS`, `RELEASE_ISOLATED_SITE_PREFLIGHT=PASS`,
+`RELEASE_ISOLATED_SYNTHETIC_FIXTURES=PASS`,
+`STRUCTURED_EMAIL_INTAKE_INSTALLED_SCHEMA_AND_CONTROLLERS=PASS`,
+`STRUCTURED_EMAIL_INTAKE_SITE_TESTS=156` and
 `STRUCTURED_EMAIL_INTAKE_SITE_VALIDATION=PASS`. The site suite covers native
 receive and queue delegation, pending evidence privacy, exact transport recovery,
 persistent folder exclusion, current authority, delivery and reply correlation,
@@ -1811,6 +1817,117 @@ packaging register. Reporting Containment and Migration Packaging also require
 their own validators and evidence. Keep the Phase 2 approval and release order.
 Candidate site test results and clean-install and two-pass upgrade evidence are
 required before dormant deployment readiness is accepted.
+
+#### Unified Customer Correspondence release
+
+Run `bin/release-validators/validate-ucc-correspondence.sh` as its own Phase 5
+`SEMANTIC_VALIDATOR`. Use the same immutable image, versions, embedded source
+fingerprint and release identity for each required companion below. Give each
+Phase 5 invocation its own `VALIDATION_LOG` and require
+`CANDIDATE_RUNTIME_VALIDATION_OK=YES` in its result.
+
+| Companion validator | Required regression and semantic evidence |
+| --- | --- |
+| `validate-contextual-service-coverage-routing.sh` | `CONTEXTUAL_ROUTING_PINNED_TEST_INVENTORY=62`, `CONTEXTUAL_ROUTING_OBSERVED_TEST_INVENTORY=63`, `CONTEXTUAL_SERVICE_COVERAGE_ROUTING=PASS`. These are source inventory checks. |
+| `validate-assignment-policy.sh` | `ASSIGNMENT_POLICY_REGRESSION_TEST_COUNT=40`, `ASSIGNMENT_POLICY_SEMANTIC_VALIDATION=PASS`. |
+| `validate-customer-communication-privacy.sh` | The 150 Python regressions and every privacy, frontend and realtime marker in the Customer Communication Privacy release section. Retain both host-level prerequisites from that section. |
+| `validate-task-notification.sh` | The 104 core regressions and every Task Notification marker above, plus `TASK_NOTIFICATION_CLAIM_RECORDER_REGRESSION_TEST_COUNT=20` and `TASK_NOTIFICATION_CLAIM_RECORDER_REGRESSIONS=PASS`. |
+| `validate-structured-email-intake.sh` | The 65 offline regressions and the separate 156-regression migrated-site proof from the Structured Email Intake section above. |
+| `validate-data-request-release.sh` | `DATA_REQUEST_REGRESSION_TEST_COUNT=354`, `DATA_REQUEST_PYTHON_REGRESSIONS=PASS`, `DATA_REQUEST_RELEASE_SEMANTIC_VALIDATION=PASS`. |
+| `validate-phase2-time-booking.sh` | `PHASE2_TIME_BOOKING_REGRESSION_TEST_COUNT=65`, `PHASE2_TIME_BOOKING_SEMANTIC_VALIDATION=PASS`. |
+| `validate-phase2-reporting-containment.sh` | The packaged and migrated-site proofs in the Phase 2 Reporting Containment section below. |
+| `validate-phase2-migration-packaging.sh` | The prepared validator and both clean and upgrade proofs in the Phase 2 Migration Packaging section below. |
+
+The UCC Phase 5 log must contain these exact standalone markers.
+
+```text
+UCC_CORRESPONDENCE_PACKAGED_CONTRACT=PASS
+UCC_P22B_DELIVERY_INVENTORY_COUNT=42
+UCC_LIFECYCLE_INVENTORY_COUNT=189
+UCC_P22B_OFFLINE_DISCOVERED=15
+UCC_P22B_OFFLINE_EXECUTED=15
+UCC_P22B_DELIVERY_OFFLINE_VALIDATION=PASS
+UCC_PACKAGED_VALIDATION=PASS
+```
+
+The 42-site group retains the accepted 21 delivery, six lifecycle,
+six Task Notification Intent schema, six Task Notification outbox,
+two Data Request email and one Data Request dispatcher methods, in
+acceptance order. Its last 15 methods also run offline. The 189 further
+site methods cover these exact modules and counts.
+
+| Lifecycle module | Methods |
+| --- | ---: |
+| `test_customer_ticket_followup` outside the accepted 42 | 24 |
+| `test_ticket_intake_method` | 20 |
+| `test_ticket_correspondence` | 13 |
+| `test_ticket_portal_correspondence` | 14 |
+| `test_portal_publication_boundary` | 9 |
+| `test_portal_customer_communication` | 19 |
+| `test_ticket_context_protection` | 10 |
+| `test_authority_state` | 15 |
+| `test_authority_mutations` | 23 |
+| `test_authority_operation_integration` | 6 |
+| `test_managed_classification_lock` | 10 |
+| `test_claim_managed_current_read` | 5 |
+| `test_hd_ticket_assignment_authority` | 13 |
+| `test_hd_ticket_assignment_lifecycle` | 8 |
+
+The 231 UCC site identities overlap Task Notification by 12, Data Request
+by three and Structured Email Intake by 20. The last 15 of the accepted
+42 appear again in the UCC offline log. Keep these repeated executions
+visible in the evidence.
+
+Use the same immutable image on separate disposable clean-install and
+upgrade projects. Upgrade a fresh synthetic database from the reviewed
+predecessor through two successful candidate migration passes. Preserve
+pre-migration history and verify it again after each pass. Verify actual
+columns, permissions, effective controllers, Authority State root, the
+correspondence revision constraint, and the physical Task Notification
+Intent ticket index. Exercise both accepted layouts using the clean
+`ticket` and upgrade `ticket_index` proofs. If a migration yields the same
+layout in both, retain that result and qualify the other supported layout
+on a separately disposable site. Use the migration and historical-state
+checks in the isolated qualification runbook. Record the UCC validator
+result on each required layout and the Structured Email Intake result on
+a separate fresh site.
+
+Each UCC isolated-site log must contain these standalone markers and the
+observed `UCC_P22B_TICKET_INDEX=ticket` or
+`UCC_P22B_TICKET_INDEX=ticket_index`. Compare the final baseline and
+post-test containment SHA-256 records for that run.
+
+```text
+RELEASE_ISOLATED_INFRASTRUCTURE=PASS
+RELEASE_ISOLATED_SITE_PREFLIGHT=PASS
+RELEASE_ISOLATED_SYNTHETIC_FIXTURES=PASS
+UCC_INSTALLED_WIRING=PASS
+UCC_INSTALLED_SCHEMA=PASS
+UCC_CONTAINMENT_BASELINE=PASS
+UCC_P22B_SITE_DISCOVERED=42
+UCC_P22B_SITE_EXECUTED=42
+UCC_P22B_SITE_REGRESSIONS=PASS
+UCC_LIFECYCLE_SITE_DISCOVERED=189
+UCC_LIFECYCLE_SITE_EXECUTED=189
+UCC_LIFECYCLE_SITE_REGRESSIONS=PASS
+UCC_POST_TEST_CONTAINMENT=PASS
+UCC_SITE_TEST_COUNT=231
+UCC_SITE_VALIDATION=PASS
+```
+
+Retain infrastructure inspections, app and image identities, manifest
+hashes, provisioning and migration transcripts, individual test results,
+negative controls, containment evidence and cleanup inventory. Require the
+process exit status and the final mode-specific success marker. A failed
+site run can still provide containment evidence. Phase 6 requires the
+complete Phase 5 and isolated-site evidence and the existing Phase 2
+human approval.
+
+Keep affected request handling, scheduled work and workers protected
+through the runtime-to-migration interval under the existing Phase 11,
+16 and 18 controls. Reopening follows R0–R5. Dedicated email delivery and
+relay activation require the separate approval in the Operational
+Reopening section.
 
 #### Phase 2 Reporting Containment
 

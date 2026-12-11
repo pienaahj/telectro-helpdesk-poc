@@ -14,6 +14,7 @@ from pathlib import Path
 from telephony import assignment_policy
 from telephony import native_team_assignment
 from telephony import service_coverage
+from telephony import telectro_claim
 from telephony import telectro_reassign_on_update
 from telephony import telectro_round_robin
 from telephony.setup import contextual_assignment_durability
@@ -951,35 +952,47 @@ require(
     ),
 )
 
-release_source, release_tree = source_tree(
+_, release_tree = source_tree(
     telectro_reassign_on_update
     ._release_for_native_team_assignment
 )
 
+pool_delegation = function_calls(release_tree, "_normalize_to_pool")
 require(
-    '"status": ("!=", "Cancelled")'
-    in release_source,
-    (
-        "pool release must retire every "
-        "non-Cancelled ToDo"
+    len(pool_delegation) == 1
+    and ast.unparse(pool_delegation[0]) == "_normalize_to_pool(ticket, note=note)",
+    "Routing release must use ordinary pool normalization and retain the audit note",
+)
+release_assignments = {
+    ast.unparse(node) for node in ast.walk(release_tree) if isinstance(node, ast.Assign)
+}
+require(
+    {"assign_json = json.dumps([])", "doc._assign = assign_json"} <= release_assignments
+    and any(
+        ast.unparse(call) ==
+        "frappe.db.set_value('HD Ticket', ticket, '_assign', assign_json, update_modified=False)"
+        for call in function_calls(release_tree, "set_value")
     ),
+    "Routing release must clear the in-memory and persisted assignment mirrors",
 )
 
+_, pool_tree = source_tree(telectro_claim._normalize_to_pool)
+pool_writes = function_calls(pool_tree, "set_value")
+todo_writes = [call for call in pool_writes if literal_arg(call, 0) == "ToDo"]
 require(
-    'doc._assign = assign_json'
-    in release_source,
-    (
-        "pool release must clear in-memory "
-        "_assign state"
-    ),
+    len(todo_writes) == 1
+    and ast.unparse(todo_writes[0]) ==
+    "frappe.db.set_value('ToDo', {'reference_type': 'HD Ticket', 'reference_name': ticket, "
+    "'status': 'Open'}, 'status', 'Cancelled' if retire_for_release else 'Closed', update_modified=False)",
+    "Pool cleanup must affect only the current Ticket's Open ToDos and preserve historical status",
 )
-
+ticket_writes = {ast.unparse(call) for call in pool_writes if literal_arg(call, 0) == "HD Ticket"}
 require(
-    '"_assign"' in release_source,
-    (
-        "pool release must clear persisted "
-        "_assign state"
-    ),
+    ticket_writes == {
+        "frappe.db.set_value('HD Ticket', ticket, '_assign', json.dumps([]), update_modified=False)",
+        "frappe.db.set_value('HD Ticket', ticket, {'_assign': json.dumps([]), 'custom_contextual_assignment_hold': 1})",
+    },
+    "Pool cleanup must persist an empty assignment mirror and retain the explicit-release hold",
 )
 
 print(
@@ -1055,7 +1068,8 @@ expected_tests = {
     },
     "telectro_reassign_on_update": {
         "test_routing_change_without_coverage_retires_even_a_valid_team_owner",
-        "test_pool_retirement_cancels_all_linked_assignments_and_clears_mirror",
+        "test_pool_retirement_delegates_open_assignment_cleanup_and_clears_mirror",
+        "test_terminal_status_skips_routing_before_terminal_sync",
         "test_missing_coverage_retirement_ends_prior_assignment_episode",
         "test_ordinary_save_preserves_manual_pool_ownership",
         "test_contextual_coverage_preserves_current_owner_when_still_eligible",
@@ -1080,6 +1094,7 @@ expected_tests = {
 }
 
 total_tests = 0
+observed_total = 0
 
 for contract_name, path in TEST_PATHS.items():
     require(
@@ -1122,11 +1137,12 @@ for contract_name, path in TEST_PATHS.items():
     )
 
     total_tests += len(expected)
+    observed_total += len(observed)
 
 require(
-    total_tests == 61,
+    total_tests == 62,
     (
-        "expected 61 focused contextual-routing "
+        "expected 62 focused contextual-routing "
         f"regression tests, observed {total_tests}"
     ),
 )
@@ -1135,6 +1151,9 @@ print(
     "CONTEXTUAL_ROUTING_REGRESSION_TEST_COUNT=",
     total_tests,
 )
+
+print(f"CONTEXTUAL_ROUTING_PINNED_TEST_INVENTORY={total_tests}")
+print(f"CONTEXTUAL_ROUTING_OBSERVED_TEST_INVENTORY={observed_total}")
 
 print(
     "CONTEXTUAL_ROUTING_TEST_CONTRACT=PASS"

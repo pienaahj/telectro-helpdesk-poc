@@ -214,8 +214,8 @@ for name, count in expected.items():
         f"Executed test count mismatch: {name}",
     )
     require(
-        "skipped=" not in output,
-        f"Skipped tests detected: {name}",
+        re.search(r"^OK$", output, re.MULTILINE) is not None,
+        f"Expected an unqualified unittest result: {name}",
     )
 
     completed += count

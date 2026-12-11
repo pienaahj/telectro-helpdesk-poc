@@ -111,6 +111,10 @@ require(
     result.wasSuccessful(),
     "Customer Communication Privacy regressions failed",
 )
+require(
+    not (result.skipped or result.expectedFailures or result.unexpectedSuccesses),
+    "Customer Communication Privacy must execute every regression with an unqualified result",
+)
 
 require(
     result.testsRun == expected_total,

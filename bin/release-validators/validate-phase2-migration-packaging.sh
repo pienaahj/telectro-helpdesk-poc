@@ -106,6 +106,7 @@ ASSET_PATTERN = rb"(/assets/helpdesk/desk/assets/index-)[\w-]+(\.(?:js|css))"
 APPS = ["frappe", "erpnext", "helpdesk", "telephony"]
 CONTROLLERS = {
     "Email Account": ("telephony.structured_email_intake.TelectroEmailAccount",
+                      "telephony.authority_mutations.AuthorityMutationDocument",
                       "helpdesk.overrides.email_account.CustomEmailAccount", "EmailAccount"),
     "Email Queue": ("telephony.managed_email_queue.TelectroEmailQueue", "EmailQueue"),
     "HD Ticket": ("helpdesk.overrides.managed_hd_ticket.ManagedHDTicket", "HDTicket"),
@@ -130,6 +131,7 @@ UNIQUE_FIELDS = {
     "TELECTRO Managed Email Delivery": {"event_key", "queue_name", "message_id", "communication"},
 }
 SECONDARY_FIELDS = {
+    "TELECTRO Task Notification Intent": {"ticket"},
     "TELECTRO Project Booking Grant": {"project"},
     "TELECTRO Supervisor Reporting Grant": {"supervisor_user"},
     "TELECTRO Email Authority": {"address", "customer"},
@@ -241,7 +243,7 @@ def check_print_heading():
 def check_packaged_hooks(telephony, helpdesk):
     require(telephony.required_apps == ["frappe/erpnext", "frappe/helpdesk"]
             and not getattr(helpdesk, "required_apps", []), "App installation prerequisites changed")
-    require(helpdesk.override_doctype_class.get("Email Account") == CONTROLLERS["Email Account"][1],
+    require(helpdesk.override_doctype_class.get("Email Account") == CONTROLLERS["Email Account"][2],
             "Helpdesk Email Account inheritance changed")
     for name, (override, *parents) in CONTROLLERS.items():
         require(telephony.override_doctype_class.get(name) == override, f"Packaged override changed: {name}")

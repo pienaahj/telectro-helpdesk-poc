@@ -316,6 +316,92 @@ transition.
 Do not perform destructive schema manipulation in
 canonical DEV or production for negative-path testing.
 
+### 7.5 UCC and Structured Email Intake release validators
+
+Use the Phase 5 procedure in the production runbook for the offline
+candidate proofs. For the database regressions, use the established
+four-service qualification topology with service names `bench`, `db`,
+`redis-cache` and `redis-queue`. Give each attempt its own
+`ucc-qual-<unique-suffix>` project and private staging directory. Use
+the project-owned `<project>_isolated` bridge with `internal: true`,
+IPv6 disabled and `com.docker.network.bridge.gateway_mode_ipv4: isolated`.
+Use the Bench image with entrypoint `["/bin/sleep", "infinity"]`,
+working directory `/home/frappe/frappe-bench` and user `frappe`.
+Mount `bin/release-validators` read-only at
+`/qualification/release-validators`.
+
+Before creating resources, retain the reviewed, redacted Compose model,
+full local image IDs and platform. Verify the project name, every declared
+volume name and the network name are unused, and use private synthetic
+secrets. After startup and before provisioning, run the launcher with
+`--inspect-only`. It records actual container and network membership,
+image IDs, absence of published ports, the idle Bench process and exclusive
+ownership of all volume mounts. On Docker Desktop the idle-process
+check accepts the pinned executable's exact Rosetta invocation and
+verifies its PID. The launcher also resolves Docker Desktop's host-mount
+prefix before comparing bind paths. Review the remaining project-specific
+provisioning inputs and keep the Bench isolated while installing or
+migrating. Follow the existing allowlisted Role Profile recovery procedure
+if needed. Return to an idle Bench with no registered queue workers before
+the validator runs.
+
+Use a single synthetic site on each Bench. For Structured Email Intake use
+the on-disk name `frontend`, which its existing concurrency fixtures
+explicitly open. The UCC validator also supports a single `.invalid` site
+when the selected tests use the active site. In either case set
+`host_name` to `http://<project>.invalid`. Set `allow_tests=1`,
+`mute_emails=1` and `pause_scheduler=1`. Configure the observed database and
+Redis endpoints, generate a fresh site encryption key using Section 4.1,
+and leave structured and dedicated email activation disabled. The validator
+preflight cross-checks the site and configured service endpoints against
+the host inspection and the network routes in the running Bench. It
+requires an empty operational fixture baseline. The known native welcome
+Ticket, linked Helpdesk sample records and standard file folders are verified
+and preserved. The native welcome Communication is checked against its
+Ticket and the packaged sample before it enters the protected baseline.
+The launcher seeds disabled Helpdesk and Routing mailboxes on a fictional
+host, synthetic customer bridges, campuses, Partner, staff, team and
+Company, and rebuilds the disposable Location tree.
+
+After provisioning, run from the host and retain stdout, stderr and the exit
+status. Run once per fresh project and repeat with `intake` on its own
+fresh disposable site.
+
+```bash
+python3 bin/release-validators/validate-isolated-site.py ucc \
+  --project "$QUALIFICATION_PROJECT" --site frontend \
+  --runtime-id "$QUALIFICATION_RUNTIME_IMAGE_ID" \
+  --db-id "$QUALIFICATION_DB_IMAGE_ID" --redis-id "$QUALIFICATION_REDIS_IMAGE_ID" \
+  --staging "$QUALIFICATION_STAGING"
+```
+
+Use `--source-overlay` only for an explicitly identified source-overlay
+qualification. Record the pinned base image and all overlay hashes.
+For release acceptance use the immutable candidate with no app-source
+bindings. Use the production runbook for the required log markers.
+
+Qualify a clean installation and two upgrade migration passes from the
+reviewed predecessor. In the synthetic upgrade migration proof, record
+existing Intent names, business fields and their delivery states before
+upgrade and after each migration using independent committed reads.
+Include representative legacy Intents without delivery context and existing
+Data Request state. Verify history is preserved, no authority context or
+new delivery eligibility is fabricated, and effective transport remains
+disabled. Verify the required UCC physical schema and the index selected by
+the application resolver. Preserve the two migration outputs and any
+interrupted attempt. Use a separate upgrade-path site with an empty
+business baseline for the full UCC regressions when the historical
+migration proof uses retained rows.
+
+The dedicated UCC validator captures exact record identities and row hashes
+from independent read-only MariaDB connections before and after regression
+execution. It also checks public and private attachment content hashes.
+A changed row, an added row, or a missing row fails the gate, including when
+total counts agree. After a regression failure, retain the fresh
+containment output and leave the residual state available for investigation.
+A passing subset or successful containment check cannot substitute for
+the complete site result.
+
 ## 8. Evidence preservation
 
 Before destroying the isolated runtime, preserve:

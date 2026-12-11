@@ -363,8 +363,10 @@ def check_site():
     from frappe.model.base_document import get_controller
     from frappe.utils import cint
 
-    frappe.init(site="frontend", sites_path=str(Path("sites").resolve()))
+    bench = Path.cwd()
     try:
+        os.chdir("sites")
+        frappe.init(site="frontend", sites_path=".")
         require(cint(frappe.conf.get("pause_scheduler")) or cint(frappe.conf.get("disable_scheduler")),
                 "Pause the scheduler on the disposable frontend site")
         require(not frappe.conf.get(cost.PIERRE_KEY) and not cint(frappe.conf.get(cost.ADMIN_TEST_KEY)),
@@ -372,8 +374,7 @@ def check_site():
         require(frappe.conf.get("telectro_time_booking_enabled") not in (1, True, "1"),
                 "Disposable site must begin with Time Booking dormant")
         frappe.connect()
-        frappe.db.sql("SET TRANSACTION READ ONLY")
-        frappe.db.sql("START TRANSACTION")
+        frappe.db.sql("START TRANSACTION READ ONLY")
         frappe.set_user("Administrator")
         require(get_controller("Page") is cost.CommercialReportingPage and get_controller("Report") is TelectroReport,
                 "Installed Page/Report controller precedence changed")
@@ -394,6 +395,7 @@ def check_site():
         frappe.db.rollback()
     finally:
         frappe.destroy()
+        os.chdir(bench)
 
 
 frappe.local.conf = frappe._dict()
