@@ -136,12 +136,12 @@ def _is_usable_phone(value: str) -> bool:
 
 
 def _read_contact_relationships(contact: str, *, for_update=False) -> list[CustomerRelationship]:
-    get_value = partial(frappe.db.get_value, for_update=True) if for_update else frappe.db.get_value
+    get_value = partial(frappe.db.get_value, for_update=True, wait=False) if for_update else frappe.db.get_value
 
     def get_rows(doctype, filters, *, fields=None, pluck=None):
         if for_update:
             return frappe.db.get_values(
-                doctype, filters, fields or pluck, as_dict=bool(fields), pluck=bool(pluck), for_update=True,
+                doctype, filters, fields or pluck, as_dict=bool(fields), pluck=bool(pluck), for_update=True, wait=False,
             )
         if fields:
             return frappe.get_all(doctype, filters=filters, fields=fields)

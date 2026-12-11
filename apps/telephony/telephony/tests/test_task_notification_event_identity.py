@@ -51,6 +51,11 @@ class TestTaskNotificationEventIdentity(unittest.TestCase):
 
         self.assertNotEqual(assignment, handoff)
 
+        followup = self.key(action="customer_followup", event_id="COMM-001")
+        reopen = self.key(action="customer_reopen", event_id="COMM-001")
+        self.assertNotEqual(followup, reopen)
+        self.assertEqual(followup, self.key(action="customer_followup", event_id="COMM-001"))
+
     def test_missing_identity_fails_closed(self):
         for field in (
             "ticket",

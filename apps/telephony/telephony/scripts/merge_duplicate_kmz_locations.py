@@ -154,9 +154,15 @@ def _migrate_references(
     new_location: str,
     dry_run: bool = True,
 ):
-    migrated = []
+    if not dry_run and frappe.db.get_value(
+        "HD Ticket", {"custom_site_group": old_location}, "name", for_update=True, wait=False, order_by=None,
+    ):
+        raise frappe.LinkExistsError("A Campus referenced by Helpdesk Ticket context cannot be merged.")
 
+    migrated = []
     for doctype, fieldname in _location_link_fields():
+        if not dry_run and (doctype, fieldname) == ("HD Ticket", "custom_site_group"):
+            continue
         count = _reference_count(doctype, fieldname, old_location)
         if not count:
             continue

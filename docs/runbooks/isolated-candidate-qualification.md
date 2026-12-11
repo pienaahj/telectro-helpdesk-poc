@@ -1,0 +1,582 @@
+# Isolated Candidate Qualification Runbook
+
+Established: 2026-12-11
+Initial verified application: UCC P2.2B secure internal
+notification delivery.
+
+## 1. Purpose and authority
+
+Provide a repeatable procedure for qualifying application
+changes against a disposable Frappe runtime without
+modifying canonical DEV or production.
+
+The authoritative production deployment procedure remains
+`docs/runbooks/production-runtime-release.md`.
+
+Qualification is not production release approval.
+
+Preserve existing human review gates, release phase order
+and production activation controls.
+
+Application development remains container-first. Repository
+runbooks are maintained directly in the host Git repository.
+
+## 2. Non-negotiable isolation requirements
+
+- Use a unique qualification project or resource prefix.
+- Use a synthetic site, fresh database and independent
+  credentials.
+- Pin runtime, database and Redis image identities.
+- Use a dedicated internal network without external access.
+- Do not publish qualification service ports to the host.
+- Do not mount canonical DEV or production data volumes.
+- Mount candidate source read-only wherever practical.
+- Keep mail and scheduler disabled.
+- Do not enable a real SMTP relay.
+- Do not use production database dumps, secrets or keys.
+- Verify actual container mounts and network membership;
+  Compose configuration alone is insufficient.
+- Record ownership of every named and anonymous volume.
+
+## 3. Source preparation
+
+Record the exact base commit, authorized source paths,
+including new files, and complete SHA-256 manifest.
+
+Keep original, corrected and accepted snapshots separate.
+Never overwrite previously accepted evidence.
+
+The repository is an application overlay, not a complete
+upstream Frappe installation.
+
+Where the overlay requires missing package scaffolding,
+extract only the necessary files from the pinned runtime
+image and verify their identity.
+
+For P2.2B, these were:
+
+- apps/telephony/telephony/__init__.py
+- apps/telephony/telephony/ftelephony/__init__.py
+- apps/telephony/telephony/ftelephony/doctype/__init__.py
+
+Mount incomplete upstream application overlays carefully
+so that required native files are not hidden.
+
+When native framework behaviour is uncertain, inspect
+the installed runtime implementation using
+`inspect.getsource()`.
+
+Do not substitute assumptions about upstream behaviour
+for evidence from the installed version.
+
+## 4. Provisioning and preflight
+
+Before regression execution, verify:
+
+- Database and Redis readiness.
+- Synthetic site identity.
+- Mounted source hashes.
+- Effective email containment.
+- Required physical database schema.
+- Valid site encryption key.
+- Expected test fixtures and clean test baseline.
+- Absence of unintended background processing.
+
+Container startup is not application readiness.
+
+Use bounded HTTP readiness probes. Parse JSON only after
+successful HTTP retrieval. If repeated attempts fail,
+inspect logs and isolate the communication path.
+
+### 4.1 Encryption key prerequisite
+
+Symptom:
+
+    AssertionError: DEV needs its existing site encryption key
+
+A fresh disposable site may not yet have an encryption key.
+
+Before initializing one, verify the synthetic site identity,
+database isolation, muted email configuration and absence
+of existing encrypted credentials:
+
+    SELECT COUNT(*) FROM `__Auth` WHERE encrypted = 1
+
+Only when that count is zero and the site has no existing
+key, use the native Frappe helper:
+
+    from frappe.utils.password import get_encryption_key
+    from cryptography.fernet import Fernet
+
+    key = get_encryption_key()
+    Fernet(key.encode() if isinstance(key, str) else key)
+
+Verify persistence and validity in a new Frappe process.
+
+Never print the key.
+
+For canonical DEV and production, preserve the existing
+key. A missing key on an existing or restored site is a
+recovery blocker, not permission to generate a replacement.
+
+## 5. Migration and document-lock recovery
+
+Observed failure:
+
+    frappe.exceptions.DocumentLockedError
+
+During fixture synchronization, Role Profile updates can
+enqueue native `update_all_users` document actions and
+retain their document locks until workers complete them.
+
+A disposable environment without workers may therefore
+fail migration even though its application source is valid.
+
+Verified recovery:
+
+1. Inspect the isolated default queue and document locks.
+2. Verify every queued job belongs to the synthetic site.
+3. Verify the exact queued method, document type, document
+   name and action.
+4. For the observed Role Profile case, allowlist:
+   - Method: frappe.model.document.execute_action
+   - DocType: Role Profile
+   - Action: update_all_users
+5. Execute the isolated default queue in burst mode:
+
+       bench worker --queue default --burst
+
+6. Verify each expected job finished successfully.
+7. Verify the affected document locks were released.
+8. Verify the default queue is empty.
+9. Preserve unrelated queues and jobs.
+10. Resume the interrupted migration.
+
+Do not flush Redis, blindly delete document lock files or
+execute an unrestricted mixed queue.
+
+This recovery was proven with five Role Profile jobs.
+Two pending long-queue jobs were preserved during recovery.
+
+The isolated burst-worker procedure is not blanket
+authorization to drain a production queue.
+
+## 6. Physical schema and activation ordering
+
+Verify actual database columns and indexes rather than
+relying exclusively on successful migration exit codes.
+
+Frappe MariaDB schema synchronization can assign different
+physical names to the same indexed column:
+
+- Fresh table creation: `ticket`
+- Existing table alteration: `ticket_index`
+
+Both layouts were independently verified.
+
+DocType `search_index: 1` establishes indexing intent,
+not a guaranteed physical index name.
+
+Use the installed framework's column-based lookup:
+
+    frappe.db.get_column_index(
+        "tabTELECTRO Task Notification Intent",
+        "ticket",
+        unique=False,
+    )
+
+The P2.2B application accepts the two verified names and
+requires a suitable nonunique, full-column BTREE index.
+
+It uses fixed, allowlisted SQL fragments to retain
+FORCE INDEX behaviour without accepting arbitrary
+SQL identifiers.
+
+Missing or unsuitable index metadata fails closed.
+
+Do not create duplicate indexes or rename production
+indexes merely to satisfy application code.
+
+### 6.1 Scoped schema synchronization
+
+When only an existing DocType schema requires preparation,
+consider a supported scoped reload instead of a broad
+migration, subject to dependency analysis.
+
+Verified in canonical DEV for P2.2B:
+
+    bench --site frontend reload-doc \
+      ftelephony doctype telectro_task_notification_intent
+
+    bench --site frontend clear-cache
+
+With affected request and worker processing suspended,
+promote the qualified DocType JSON first.
+
+Verify physical schema compatibility before activating
+the remaining application source.
+
+If synchronization fails, retain maintenance isolation
+until partial source and schema changes are reconciled.
+
+This procedure is not a replacement for the production
+release runbook or required production migrations.
+
+## 7. Regression design and execution
+
+Record exact method selection and execution counts.
+Require an unqualified unittest OK result unless a
+different acceptance contract is explicitly authorized.
+
+Do not count expected setup failures as successful
+business-logic execution.
+
+Preserve failed attempts in separate evidence logs.
+Investigate actual failures before rerunning tests.
+
+### 7.1 Native realtime lifecycle events
+
+Notification Log insertion can generate multiple
+framework realtime publications, including:
+
+- notification
+- doc_update
+- list_update
+
+Assert exact event-specific cardinality and arguments,
+rather than the total number of publish_realtime calls.
+
+The expected native notification contract is:
+
+    frappe.publish_realtime(
+        "notification",
+        after_commit=True,
+        user=recipient,
+    )
+
+A mocked publication contract does not establish actual
+browser Socket.IO reception.
+
+### 7.2 Deterministic fixture identity
+
+Frappe autoname can overwrite a name supplied before
+document insertion.
+
+Where deterministic immutable evidence names are needed
+for regression purposes, control naming at the appropriate
+test-only insertion boundary.
+
+For reopening evidence, interception of the app-owned
+PrivateTicketEvidence.db_insert method was sufficient.
+
+Preserve real database insertion and lifecycle operations.
+Do not mutate immutable evidence after capture.
+
+Verify the resulting persisted fixture identity before
+asserting the intended business behaviour.
+
+### 7.3 Repeatable-read transaction snapshots
+
+A request executed on another database connection may
+commit successfully while the test's existing connection
+continues reading its earlier snapshot.
+
+For committed-state verification, use a fresh connection
+or explicitly discard the stale read transaction.
+
+Do not roll back uncommitted business writes merely to
+refresh a verification snapshot.
+
+Distinguish stale verification reads from actual
+persistence failures.
+
+### 7.4 Negative controls
+
+When correcting a subtle authority or chronology defect,
+prove that the regression detects the original defect.
+
+For P2.2B, the original name-descending selector was
+substituted for chronological ordering at the genuine
+database query boundary.
+
+The original selector selected the older reopening.
+The corrected selector selected the newer reopening.
+
+The expected chronology assertion failed under the
+negative control.
+
+For missing-index rollback, simulate unavailable index
+metadata through the native lookup boundary.
+
+Verify that the attempted status transition occurred,
+the application savepoint restored persisted state,
+and a subsequent caller commit did not leak the rejected
+transition.
+
+Do not perform destructive schema manipulation in
+canonical DEV or production for negative-path testing.
+
+## 8. Evidence preservation
+
+Before destroying the isolated runtime, preserve:
+
+- Exact base commit and authorized source manifest.
+- Final accepted source files.
+- Independently applicable binary-capable Git patch.
+- Regression commands, runner and qualification helpers.
+- Successful and failed regression logs.
+- Schema and migration evidence.
+- Negative-path evidence.
+- Post-test database containment results.
+- Complete evidence SHA-256 manifest.
+
+Use temporary Git indexes where appropriate to generate
+and independently verify the patch without changing
+the normal Git staging area.
+
+Keep operational evidence private.
+
+Do not publish site configuration, database credentials,
+encryption keys, raw customer data or unreviewed logs.
+
+A source patch and evidence package are not substitutes
+for committing accepted source into the repository.
+
+## 9. Isolated runtime cleanup
+
+After evidence integrity has been verified:
+
+1. Inventory exact qualification containers.
+2. Inventory their networks and mounted volumes.
+3. Verify exclusive ownership of all affected resources.
+4. Account for anonymous image-declared volumes.
+5. Remove only authorized qualification resources.
+6. Verify containers, volumes and networks are absent.
+7. Preserve cleanup evidence with its own checksum.
+
+For a verified Compose-managed qualification project,
+use its exact project-specific wrapper for:
+
+    docker compose down --volumes
+
+Do not run this against canonical DEV or production.
+
+Standalone containers created through `docker run`
+require their own exact resource cleanup procedure.
+They are not removed by unrelated Compose operations.
+
+Never use a global Docker prune as qualification cleanup.
+
+Where previous evidence preservation is uncertain,
+stop residual containers without deleting their data.
+
+Include residual qualification resource inventory in daily
+startup and end-of-slice closure.
+
+Preserve established BuildKit builder containers.
+
+## 10. Canonical DEV promotion
+
+After isolated acceptance:
+
+1. Verify host branch, base commit and clean working tree.
+2. Verify destination source compatibility.
+3. Verify email and scheduler containment.
+4. Suspend affected request and background processing.
+5. Confirm workers are idle and relevant queues are clear.
+6. Create a database backup and verify gzip integrity
+   and checksum.
+7. Prepare the required physical schema.
+8. Promote only accepted source paths into canonical DEV.
+9. Verify all promoted file hashes.
+10. Activate the backend and verify effective controllers.
+11. Verify worker source and site configuration identity.
+12. Resume authorized services.
+13. Verify worker registration and HTTP availability.
+14. Synchronize accepted source back to the host repository.
+15. Commit, push and record the remote PR checkpoint.
+
+A compressed-file integrity check is not a tested restore.
+
+Do not regenerate the existing site encryption key.
+
+Do not fabricate authority context for historical
+notification records.
+
+A disabled dedicated email dispatcher must remain
+disabled until its separate activation gate is approved.
+
+## 11. Exact-path source synchronization
+
+Prefer the established repository pull helpers for normal
+container-first development.
+
+Inspect their selection scope before using write mode.
+
+The current Telephony helper supports tracked-source
+synchronization and explicitly included new files, but
+does not restrict tracked files to an exact allowlist.
+
+If unrelated container work exists, use a reviewed
+manifest-driven synchronization:
+
+- Retrieve only approved paths from canonical DEV into
+  private temporary staging.
+- Verify every retrieved hash against accepted evidence.
+- Verify all host destinations before writing any files.
+- Copy only approved paths.
+- Verify exact tracked and untracked change scope.
+- Verify unrelated files remain unchanged.
+- Run git diff --check.
+
+This method was proven for the eleven P2.2B source files.
+
+Future tooling improvement: support an explicit
+--manifest or --only selection mode in the established
+pull helpers, retaining dependency and fixture safeguards.
+
+## 12. DEV infrastructure troubleshooting
+
+### 12.1 HTTP communication path
+
+If a healthy Docker stack returns empty HTTP replies:
+
+1. Probe the backend listener from inside its container.
+2. Probe the internal frontend HTTP endpoint.
+3. Validate Nginx configuration and inspect relevant logs.
+4. Inspect published host port ownership.
+5. Compare IPv4 and IPv6 independently.
+
+Useful Mac diagnostics:
+
+    lsof -nP -iTCP:8080 -sTCP:LISTEN
+
+    curl --noproxy '*' -4 -fsS \
+      http://localhost:8080/api/method/ping
+
+    curl --noproxy '*' -6 -fsS \
+      http://localhost:8080/api/method/ping
+
+A VSCode Dev Containers port-forwarding listener can
+compete with Docker Desktop's published host port.
+
+Inspect the VSCode Ports panel before changing Docker
+networking or restarting Docker Desktop.
+
+### 12.2 Full Compose recreation
+
+The established DEV workflow may require a complete
+Compose down/up cycle to restore consistent runtime state.
+
+Before recreation:
+
+- Synchronize and preserve accepted application source.
+- Identify unrelated container-only development changes.
+- Verify persistent database and application storage.
+- Review startup hooks and service dependencies.
+- Preserve mail and scheduler isolation.
+- Do not use down --volumes.
+
+Do not assume an unrestricted up -d preserves stopped
+services or existing email containment.
+
+After recreation, verify source identity, service state,
+schema compatibility, worker registration and HTTP access.
+
+### 12.3 Shell diagnostic searches
+
+With set -e enabled, grep returning no matches terminates
+a script unless the return status is handled.
+
+Distinguish optional diagnostic searches from mandatory
+acceptance assertions.
+
+Do not suppress actual mandatory validation failures.
+
+## 13. Production safeguards
+
+Applicable lessons must be incorporated into the existing
+production release procedure through reviewed changes.
+
+In particular:
+
+- Verify preservation of the existing encryption key.
+- Verify physical schema and application activation order.
+- Assess migration-related document locks and queued jobs.
+- Verify actual runtime source and image identity.
+- Keep production data and historical authority intact.
+- Do not create synthetic production Tickets.
+- Preserve all existing release validators and review gates.
+- Keep real relay activation separate from source rollout.
+
+No isolated recovery procedure authorizes production
+mutation by itself.
+
+## 14. Initial acceptance record: UCC P2.2B
+
+Date: 2026-12-11
+
+Base commit:
+e111e55b7544e96a864272e9f428a183a66d2bfa
+
+Qualification runtime image:
+telectro/erpnext-runtime:prod-20261207-a1206c1
+
+Framework versions:
+
+- Frappe 15.96.0
+- ERPNext 15.94.1
+- Helpdesk 1.18.1
+- Telephony 0.0.1
+- MariaDB 10.6.24
+
+Accepted results:
+
+- Original candidate regressions: 33/33 PASS.
+- Final consolidated regressions: 42/42 PASS.
+- Upgrade-style index regressions: 5/5 PASS.
+- Missing-index transaction rollback: 2/2 PASS.
+- Chronology negative control: PASS.
+- Final isolated database containment: PASS.
+- Accepted source identity: 11/11 PASS.
+- Independently applied patch identity: PASS.
+- Private acceptance package: 51 artifacts verified.
+- Isolated containers removed: 4/4.
+- Isolated volumes removed: 6/6.
+- Isolated network removed: PASS.
+- Canonical DEV scoped schema preparation: PASS.
+- Canonical DEV source identity: 11/11 PASS.
+- Effective controller resolution: 3/3 PASS.
+- Worker source identity: 11/11 each.
+- Worker registration: 2/2 PASS.
+- Historical Intent count preserved: 9/9.
+- Host repository source synchronization: 11/11 PASS.
+
+Outstanding at this documentation checkpoint:
+
+- Actual browser lifecycle and Socket.IO acceptance.
+- Actual SMTP relay, TLS and mailbox delivery acceptance.
+- Mac IPv4 HTTP access: blocked by a competing listener.
+- Full Compose recreation: not yet executed.
+- Production release and relay activation: not started.
+
+Two older standalone qualification environments were
+identified and stopped, eight containers in total.
+Their final deletion remains subject to evidence review.
+
+Stopping those containers did not resolve the IPv4
+HTTP failure.
+
+Internal backend, internal frontend and host IPv6 HTTP
+probes returned HTTP 200 and pong.
+
+VSCode Code Helper was observed listening on IPv4
+127.0.0.1:8080, while Docker Desktop served IPv6.
+Removal of that forwarding conflict remains unverified.
+
+The private acceptance package and separate cleanup
+checksum are retained locally. They are not committed
+wholesale to the repository.
+
+Do not repeat accepted qualification proofs without
+a concrete defect, source change or release requirement.

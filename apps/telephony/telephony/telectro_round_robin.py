@@ -1,6 +1,7 @@
 import frappe
 import json
 
+from telephony.telectro_assign_sync import TERMINAL_TICKET_STATUSES
 from telephony.partner_identity import resolve_partner_dispatch_user
 from telephony.telectro_routing_policy import resolve_ticket_routing_policy
 from telephony.service_coverage import (
@@ -121,6 +122,9 @@ def _open_todos_for_ticket(ticket: str):
     )
 
 def assign_after_insert(doc, method=None):
+    if doc.get("status") in TERMINAL_TICKET_STATUSES:
+        return
+
     from telephony.managed_ticket_promotion import is_managed_ticket
 
     if is_managed_ticket(doc):

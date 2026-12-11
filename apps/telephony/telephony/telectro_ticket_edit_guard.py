@@ -28,13 +28,15 @@ def _parse_assign_users(assign_val) -> list[str]:
     return []
 
 
-def validate_ticket_edit_rights(doc, method=None):
+def validate_ticket_edit_rights(doc, method=None, *, roles=None):
     user = frappe.session.user
 
     if user == "Administrator":
         return
 
-    roles = set(frappe.get_roles(user) or [])
+    roles = set(
+        roles if roles is not None else (frappe.get_roles(user) or [])
+    )
 
     # Preserve Coordinator, Supervisor and other explicitly
     # privileged internal users' intervention rights.

@@ -340,6 +340,10 @@ import os
 # Restore and verify controlled Workspace visibility after migrations.
 after_migrate = list(globals().get("after_migrate") or [])
 
+authority_state_after_migrate = "telephony.authority_state.install_authority_root"
+if authority_state_after_migrate not in after_migrate:
+    after_migrate.append(authority_state_after_migrate)
+
 managed_imap_capture_after_migrate = "telephony.managed_imap_capture.install_capture_table"
 if managed_imap_capture_after_migrate not in after_migrate:
     after_migrate.append(managed_imap_capture_after_migrate)
@@ -430,6 +434,13 @@ doc_events.setdefault("DocShare", {})
 override_doctype_class = dict(globals().get("override_doctype_class") or {})
 override_doctype_class["Email Account"] = "telephony.structured_email_intake.TelectroEmailAccount"
 override_doctype_class["Email Queue"] = "telephony.managed_email_queue.TelectroEmailQueue"
+override_doctype_class["Notification Log"] = "telephony.telectro_notifications.TelectroNotificationLog"
+override_doctype_class.update({
+    "Contact": "telephony.authority_mutations.AuthorityContact",
+    "Customer": "telephony.authority_mutations.AuthorityCustomer",
+    "HD Customer": "telephony.authority_mutations.AuthorityHDCustomer",
+    "Location": "telephony.authority_mutations.AuthorityLocation",
+})
 override_doctype_class.setdefault(
     "Timesheet", "telephony.time_booking_timesheet_controller.TelectroBookingTimesheet"
 )
@@ -497,6 +508,7 @@ _report_override = "telephony.supervisor_report_runtime.TelectroReport"
 if "Report" in override_doctype_class and override_doctype_class["Report"] != _report_override:
     raise RuntimeError(f"Conflicting Telephony Report override: {override_doctype_class['Report']!r}")
 override_doctype_class["HD Ticket"] = "helpdesk.overrides.managed_hd_ticket.ManagedHDTicket"
+override_doctype_class["ToDo"] = "telephony.overrides.hd_ticket_todo.HDTicketToDo"
 override_doctype_class["Report"] = _report_override
 override_doctype_class["Page"] = "telephony.commercial_reporting.CommercialReportingPage"
 _append_hook(
@@ -514,6 +526,7 @@ _append_hook(
 # --- Partner Permissions ---
 permission_query_conditions = {
     "Page": "telephony.commercial_reporting.page_query_condition",
+    "TELECTRO Authority State": "telephony.authority_state.authority_state_query",
     "HD Ticket": "telephony.permissions.hd_ticket_query_conditions",
 }
 
@@ -543,6 +556,8 @@ _append_hook(
 # --- HD Ticket hooks ---
 _append_hook(doc_events["HD Ticket"], "before_validate",
              "telephony.ticket_intake_method.enforce_method")
+_append_hook(doc_events["HD Ticket"], "before_save",
+             "telephony.ticket_intake_method.validate_portal_creation")
 _append_hook(doc_events["HD Ticket"], "before_change",
              "telephony.ticket_intake_method.protect_direct_change")
 _append_hook(doc_events["HD Ticket"], "before_validate",
@@ -580,9 +595,35 @@ doc_events["HD Ticket"]["validate"] = [
     "telephony.data_request_completion.capture_first_completion",
 ]
 
+_append_hook(doc_events["HD Ticket"], "before_validate",
+             "telephony.monkey_patches.hd_ticket_assignment.install")
+_append_hook(doc_events.setdefault("ToDo", {}), "before_insert",
+             "telephony.monkey_patches.hd_ticket_assignment.lock_assignment_parent_before_insert")
+
 _append_hook(doc_events["HD Ticket"], "on_update", "telephony.telectro_reassign_on_update.reassign_if_routing_changed")
 _append_hook(doc_events["HD Ticket"], "on_update", "telephony.telectro_assign_sync.sync_ticket_assignments")
 _append_hook(doc_events["HD Ticket"], "on_update", "telephony.docshare_guard.hd_ticket_on_update")
+
+# Preserve private correspondence evidence on framework lifecycle operations.
+_append_hook(doc_events["HD Ticket"], "on_trash",
+             "telephony.ticket_correspondence.prevent_ticket_deletion")
+_append_hook(doc_events["HD Ticket"], "before_rename",
+             "telephony.ticket_correspondence.prevent_ticket_rename")
+for _event in ("on_trash", "before_rename"):
+    _append_hook(doc_events["HD Ticket"], _event,
+                 "telephony.overrides.hd_ticket_todo.protect_ticket_assignment_history")
+for _event in ("on_trash", "before_rename"):
+    _append_hook(doc_events["HD Ticket"], _event,
+                 "telephony.ticket_reopening_evidence.protect_ticket_evidence_anchor")
+    _append_hook(doc_events["Communication"], _event,
+                 "telephony.ticket_reopening_evidence.protect_communication_evidence_anchor")
+for _event in ("before_validate", "before_change"):
+    _append_hook(doc_events["DocShare"], _event,
+                 "telephony.ticket_correspondence.prevent_private_share")
+    _append_hook(doc_events["DocShare"], _event,
+                 "telephony.authority_state.prevent_authority_state_share")
+    _append_hook(doc_events["DocShare"], _event,
+                 "telephony.ticket_reopening_evidence.prevent_private_share")
 
 # --- DocShare debug hook (OFF by default) ---
 if TELECTRO_DEBUG:
@@ -624,7 +665,7 @@ for p in [
     "/assets/telephony/js/partner_acceptance_review.js?v=2026-05-13-3",
     "/assets/telephony/js/partner_route_guard.js?v=2026-08-24-1",
     "/assets/telephony/js/telectro_handoff_action.js?v=2026-06-09-1",
-     "/assets/telephony/js/customer_resolution_action.js?v=2026-06-04-1",
+     "/assets/telephony/js/customer_resolution_action.js?v=2026-12-09-1",
     "/assets/telephony/js/telectro_location_map_zoom.js?v=2026-05-29-1",
 ]:
     if p not in app_include_js:
@@ -634,6 +675,7 @@ for p in [
 before_request = list(globals().get("before_request") or [])
 for fn in [
     "telephony.monkey_patches.notification_log_guard.apply",
+    "telephony.monkey_patches.hd_ticket_assignment.install",
 ]:
     if fn not in before_request:
         before_request.append(fn)
@@ -641,6 +683,8 @@ for fn in [
 before_job = list(globals().get("before_job") or [])
 for fn in [
     "telephony.monkey_patches.notification_log_guard.apply",
+    "telephony.monkey_patches.hd_ticket_assignment.reject_legacy_ticket_assignment_job",
+    "telephony.monkey_patches.hd_ticket_assignment.install",
 ]:
     if fn not in before_job:
         before_job.append(fn)
@@ -658,12 +702,35 @@ if TELECTRO_RULE_DEBUG_COMMENTS:
         if fn not in before_job:
             before_job.append(fn)
 
+auth_hooks = list(globals().get("auth_hooks") or [])
+auth_hooks.append("telephony.authority_mutations.lock_rest_authority_write")
+auth_hooks.append("telephony.overrides.hd_ticket_todo.prepare_rest_todo_update")
+
+for _authority_doctype in ("TELECTRO Email Authority", "Contact", "Customer", "HD Customer", "Location", "Email Account"):
+    _authority_events = doc_events.setdefault(_authority_doctype, {})
+    for _event, _handler in (
+        ("before_rename", "telephony.authority_mutations.before_authority_rename"),
+        ("after_rename", "telephony.authority_mutations.after_authority_rename"),
+        ("after_delete", "telephony.authority_mutations.after_authority_delete"),
+    ):
+        _handlers = _authority_events.get(_event, [])
+        if isinstance(_handlers, str):
+            _handlers = [_handlers]
+        _authority_events[_event] = [*_handlers, _handler]
+
 # ✅ Whitelisted method overrides (must exist at module level)
 override_whitelisted_methods = dict(globals().get("override_whitelisted_methods") or {})
 override_whitelisted_methods.update({
+    "frappe.client.delete": "telephony.authority_mutations.delete",
+    "frappe.client.rename_doc": "telephony.authority_mutations.rename_doc",
+    "frappe.model.rename_doc.update_document_title": "telephony.authority_mutations.update_document_title",
+    "erpnext.utilities.doctype.rename_tool.rename_tool.upload": "telephony.authority_mutations.rename_tool_upload",
+    "frappe.desk.reportview.delete_items": "telephony.authority_mutations.delete_items",
     "frappe.email.doctype.email_queue.email_queue.bulk_retry": "telephony.managed_email_queue.bulk_retry",
     "frappe.desk.desktop.get_desktop_page": "telephony.commercial_reporting.get_desktop_page",
 
+    "frappe.automation.doctype.assignment_rule.assignment_rule.bulk_apply":
+        "telephony.monkey_patches.hd_ticket_assignment.bulk_apply",
     "frappe.desk.form.assign_to.add": "telephony.overrides.assign_to.add",
     "frappe.desk.form.assign_to.remove": "telephony.overrides.assign_to.remove",
     "frappe.desk.form.assign_to.remove_multiple": "telephony.overrides.assign_to.remove_multiple",

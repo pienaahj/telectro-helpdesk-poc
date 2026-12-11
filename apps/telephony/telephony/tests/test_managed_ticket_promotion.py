@@ -26,6 +26,7 @@ from pymysql.err import IntegrityError
 from werkzeug.exceptions import Forbidden
 from werkzeug.http import parse_options_header
 
+from telephony.authority_state import _authority_root
 from telephony.email_authority import RULE, SenderAuthentication, current_authority
 from telephony.email01_validation import ServiceEntitlement, VerifiedSender
 from telephony.email02_clarification import INTENT_DOCTYPE
@@ -36,7 +37,7 @@ from telephony import customer_ticket_api_guard, structured_email_intake
 from telephony import managed_email_delivery as delivery, managed_imap_capture as imap_capture
 from telephony.managed_email_queue import bulk_retry
 from telephony.jobs import pull_pilot_inboxes
-from telephony.managed_ticket_classification import eligible_destination
+from telephony.managed_ticket_classification import _classification_preflight, eligible_destination
 from telephony.managed_ticket_evidence import download_submission_attachment
 from telephony.realtime_ticket_authorization import require_ticket_realtime_access
 from telephony.telectro_claim import telectro_claim_ticket, telectro_handoff_ticket
@@ -404,16 +405,22 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         self.assertFalse(protected.promoted_ticket)
         self.assertFalse(frappe.db.exists(INTENT_DOCTYPE, {"pending_intake": protected.name}))
 
-        # Once a technician investigates the uncertainty, classification
-        # still needs the area's actual entitlement and an owned Campus.
+        # Classification still needs the area's actual entitlement and an owned Campus.
+        def destination(campus):
+            proposed = frappe.get_doc("HD Ticket", ticket.name)
+            proposed.custom_site_group = campus
+            route = ("CCTV", proposed.agent_group, proposed.custom_site_group)
+            with _classification_preflight(ticket, ready.name, route, document=proposed):
+                current = frappe.get_doc("HD Ticket", ticket.name, for_update=True)
+                return eligible_destination(proposed, "CCTV", "fictional@example.invalid", previous=current)
+
         with patch("telephony.managed_ticket_classification.technician_eligible", return_value=True):
-            self.assertIsNone(eligible_destination(ticket, "CCTV", "fictional@example.invalid"))
+            self.assertIsNone(destination(None))
             self._authority_rule("Service", area="CCTV")
             campus = self._authority_campus("Classification")
-            ticket.custom_site_group = "Pilot Sites"
-            self.assertIsNone(eligible_destination(ticket, "CCTV", "fictional@example.invalid"))
-            ticket.custom_site_group = campus.name
-            self.assertEqual(eligible_destination(ticket, "CCTV", "fictional@example.invalid"), "CCTV")
+            self.assertIsNone(destination("Pilot Sites"))
+            frappe.db.rollback()
+            self.assertEqual(destination(campus.name), "CCTV")
 
     def test_email_authority_representation_revoked_between_submission_and_promotion(self):
         self._start_email_authority()
@@ -496,7 +503,8 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         with ThreadPoolExecutor(max_workers=1) as pool:
             pool.submit(revoke).result(timeout=15)
         self.assertEqual(frappe.db.get_value(RULE, grant.name, "decision"), "Allow")
-        self.assertFalse(current_authority(delegate).relationship)
+        with _authority_root():
+            self.assertFalse(current_authority(delegate).relationship)
         frappe.db.rollback()
 
     def test_email_authority_authorized_partial_promotes_and_reply_uses_current_grant(self):

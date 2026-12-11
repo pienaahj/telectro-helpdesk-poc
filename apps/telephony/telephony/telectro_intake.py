@@ -356,12 +356,13 @@ def populate_ticket_from_communication(comm, method=None):
 
         cache = frappe.cache()
 
-        # Get current ticket values (avoid full save)
+        # Hold the Ticket while deciding which fields are still empty.
         tvals = frappe.db.get_value(
             "HD Ticket",
             ticket_id,
             ["custom_site", "custom_equipment_ref", "custom_customer", "email_account"],
             as_dict=True,
+            for_update=True,
         )
         if not tvals:
             return
@@ -449,68 +450,85 @@ def populate_ticket_from_communication(comm, method=None):
             cache.set_value("telephony:stage_a:last_custom_customer", cust or "")
             cache.set_value("telephony:stage_a:last_customer_map_reason", reason)
 
-        if updates:
+    except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+        raise
+    except Exception:
+        frappe.log_error(title="Stage A v2 intake parsing failed", message=frappe.get_traceback())
+        return
+
+    if not updates:
+        return
+
+    # Do not catch database or correspondence failures here. The helper
+    # rolls back these writes together and the intake owner decides recovery.
+    if "custom_customer" in updates:
+        from telephony.ticket_correspondence import _protect_ticket_context
+
+        with _protect_ticket_context(ticket_id, updates):
             frappe.db.set_value("HD Ticket", ticket_id, updates, update_modified=False)
+    else:
+        frappe.db.set_value("HD Ticket", ticket_id, updates, update_modified=False)
 
-            cache.set_value("telephony:stage_a:last_ticket", ticket_id)
-            cache.set_value("telephony:stage_a:last_updates", list(updates.keys()))
-            cache.set_value("telephony:stage_a:last_ok", str(frappe.utils.now_datetime()))
+    try:
+        cache.set_value("telephony:stage_a:last_ticket", ticket_id)
+        cache.set_value("telephony:stage_a:last_updates", list(updates.keys()))
+        cache.set_value("telephony:stage_a:last_ok", str(frappe.utils.now_datetime()))
 
-            # E2: deterministic links (no sending yet)
-            base_url = (frappe.utils.get_url() or "").rstrip("/")
-            ticket_link = f"{base_url}/app/hd-ticket/{ticket_id}"
-            cache.set_value("telephony:stage_a:last_ticket_link", ticket_link)
+        # E2: deterministic links (no sending yet)
+        base_url = (frappe.utils.get_url() or "").rstrip("/")
+        ticket_link = f"{base_url}/app/hd-ticket/{ticket_id}"
+        cache.set_value("telephony:stage_a:last_ticket_link", ticket_link)
 
-            cust = (updates.get("custom_customer") or tvals.get("custom_customer") or "").strip()
-            if cust:
-                cust_q = frappe.utils.quote(cust)
-                confirm_link = f"{base_url}/customer/{cust_q}/tickets/{ticket_id}/confirm"
-                cache.set_value("telephony:stage_a:last_customer_confirm_link", confirm_link)
-            else:
-                confirm_link = ""
-                cache.set_value("telephony:stage_a:last_customer_confirm_link", "")
+        cust = (updates.get("custom_customer") or tvals.get("custom_customer") or "").strip()
+        if cust:
+            cust_q = frappe.utils.quote(cust)
+            confirm_link = f"{base_url}/customer/{cust_q}/tickets/{ticket_id}/confirm"
+            cache.set_value("telephony:stage_a:last_customer_confirm_link", confirm_link)
+        else:
+            confirm_link = ""
+            cache.set_value("telephony:stage_a:last_customer_confirm_link", "")
 
-            # F1: draft
-            to_email = (comm.get("sender") or "").strip().lower()
-            cache.set_value("telephony:stage_a:last_autoreply_to", to_email)
+        # F1: draft
+        to_email = (comm.get("sender") or "").strip().lower()
+        cache.set_value("telephony:stage_a:last_autoreply_to", to_email)
 
-            subject = f"Ticket {ticket_id} received"
-            if confirm_link:
-                body = (
-                    f"Hi,\n\n"
-                    f"We created Ticket {ticket_id}.\n\n"
-                    f"Please confirm the details here:\n{confirm_link}\n\n"
-                    f"You can view the ticket here:\n{ticket_link}\n\n"
-                    f"Thanks."
-                )
-            else:
-                body = (
-                    f"Hi,\n\n"
-                    f"We created Ticket {ticket_id}.\n\n"
-                    f"You can view the ticket here:\n{ticket_link}\n\n"
-                    f"Thanks."
-                )
-
-            cache.set_value("telephony:stage_a:last_autoreply_subject", subject)
-            cache.set_value("telephony:stage_a:last_autoreply_body", body)
-
-            inbox = (tvals.get("email_account") or "").strip()
-
-            _maybe_send_autoreply(
-                comm=comm,
-                ticket_id=ticket_id,
-                cache=cache,
-                to_email=to_email,
-                subject=subject,
-                body=body,
-                inbox=inbox,
-                confirm_link=confirm_link,
+        subject = f"Ticket {ticket_id} received"
+        if confirm_link:
+            body = (
+                f"Hi,\n\n"
+                f"We created Ticket {ticket_id}.\n\n"
+                f"Please confirm the details here:\n{confirm_link}\n\n"
+                f"You can view the ticket here:\n{ticket_link}\n\n"
+                f"Thanks."
+            )
+        else:
+            body = (
+                f"Hi,\n\n"
+                f"We created Ticket {ticket_id}.\n\n"
+                f"You can view the ticket here:\n{ticket_link}\n\n"
+                f"Thanks."
             )
 
+        cache.set_value("telephony:stage_a:last_autoreply_subject", subject)
+        cache.set_value("telephony:stage_a:last_autoreply_body", body)
+
+        inbox = (tvals.get("email_account") or "").strip()
+
+        _maybe_send_autoreply(
+            comm=comm,
+            ticket_id=ticket_id,
+            cache=cache,
+            to_email=to_email,
+            subject=subject,
+            body=body,
+            inbox=inbox,
+            confirm_link=confirm_link,
+        )
+
     except Exception:
-        # Do not break inbound processing on parsing issues
-        frappe.log_error(title="Stage A v2 intake failed", message=frappe.get_traceback())
-        
+        frappe.log_error(title="Stage A v2 intake diagnostics failed", message=frappe.get_traceback())
+
+
 def _conf_bool(key: str, default: int = 0) -> bool:
     try:
         v = frappe.conf.get(key)

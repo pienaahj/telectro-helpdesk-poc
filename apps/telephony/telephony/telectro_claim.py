@@ -135,7 +135,7 @@ def _record_assignment_end(ticket, user, episode, actor, source, reason, event_i
 
 
 def _normalize_assignment(ticket: str, owner_email: str, note: str | None = None,
-                          *, comment_name: str | None = None):
+                          *, comment_name: str | None = None, locked_todos=None):
     """
     Enforce pilot invariant:
       - HD Ticket._assign = JSON list with exactly one user
@@ -158,19 +158,20 @@ def _normalize_assignment(ticket: str, owner_email: str, note: str | None = None
         (assign_json, ticket),
     )
 
-    todos = frappe.get_all(
-        "ToDo",
-        filters={
-            "reference_type": "HD Ticket",
-            "reference_name": ticket,
-            "status": "Open",
-        },
-        fields=["name", "allocated_to", "creation"],
-        order_by="creation asc",
-        ignore_permissions=True,
-        limit_page_length=200,
-    )
-
+    todos = locked_todos
+    if todos is None:
+        todos = frappe.get_all(
+            "ToDo",
+            filters={
+                "reference_type": "HD Ticket",
+                "reference_name": ticket,
+                "status": "Open",
+            },
+            fields=["name", "allocated_to", "creation"],
+            order_by="creation asc",
+            ignore_permissions=True,
+            limit_page_length=200,
+        )
     kept_open = 0
 
     for t in todos:
@@ -225,20 +226,14 @@ def _normalize_to_pool(ticket: str, note: str | None = None, *, retire_for_relea
     if not ticket:
         return
 
+    frappe.db.set_value(
+        "ToDo",
+        {"reference_type": "HD Ticket", "reference_name": ticket, "status": "Open"},
+        "status",
+        "Cancelled" if retire_for_release else "Closed",
+        update_modified=False,
+    )
     if retire_for_release:
-        # Native Assignment Rules can reopen any Closed ToDo on this ticket,
-        # including rows from earlier assignments, even when the hold is set.
-        frappe.db.set_value(
-            "ToDo",
-            {
-                "reference_type": "HD Ticket",
-                "reference_name": ticket,
-                "status": ("!=", "Cancelled"),
-            },
-            "status",
-            "Cancelled",
-            update_modified=False,
-        )
         # Advance the ticket version so a pre-Release document cannot save
         # its stale hold or ownership after waiting for the Release lock.
         frappe.db.set_value(
@@ -247,22 +242,6 @@ def _normalize_to_pool(ticket: str, note: str | None = None, *, retire_for_relea
             {"_assign": json.dumps([]), "custom_contextual_assignment_hold": 1},
         )
     else:
-        todos = frappe.get_all(
-            "ToDo",
-            filters={
-                "reference_type": "HD Ticket",
-                "reference_name": ticket,
-                "status": "Open",
-            },
-            fields=["name"],
-            order_by="creation asc",
-            ignore_permissions=True,
-            limit_page_length=200,
-        )
-
-        for t in todos:
-            frappe.db.set_value("ToDo", t["name"], "status", "Closed", update_modified=False)
-
         frappe.db.set_value("HD Ticket", ticket, "_assign", json.dumps([]), update_modified=False)
 
     if note:
@@ -279,13 +258,33 @@ def _normalize_to_pool(ticket: str, note: str | None = None, *, retire_for_relea
         return comment.name
 
 
-def _require_claim_authorization(ticket, user, *, for_update=False):
+def _lock_claim_pending(preliminary):
+    """Lock the discovered promotion by name before any Claim Ticket lock."""
+    pending_name = preliminary["pending_name"]
+    if not pending_name:
+        return True
+
+    from telephony.managed_ticket_promotion import PENDING_INTAKE
+
+    pending = frappe.db.get_value(
+        PENDING_INTAKE, pending_name, ["name", "promoted_ticket", "processing_state"],
+        as_dict=True, for_update=True,
+    )
+    return bool(
+        pending
+        and pending.get("name") == pending_name
+        and pending.get("processing_state") == "Promoted"
+        and str(pending.get("promoted_ticket")) == preliminary["ticket_identity"][0]
+    )
+
+
+def _require_claim_authorization(ticket, user, *, for_update=False, preliminary=None):
     """Check Claim eligibility, using current reads for the locked decision."""
     user = str(user or "").strip()
     if not user or user == "Guest":
         return None
 
-    fields = ["name", "status", "agent_group", "custom_fulfilment_party"]
+    fields = ["name", "creation", "status", "agent_group", "custom_fulfilment_party"]
     if for_update:
         # In REPEATABLE READ a regular SELECT after taking the Ticket lock can
         # still see the preliminary snapshot. Read the current row first and
@@ -330,6 +329,9 @@ def _require_claim_authorization(ticket, user, *, for_update=False):
         row = frappe.db.get_value("HD Ticket", ticket, fields, as_dict=True)
     if not row:
         return None
+    ticket_identity = (str(row.get("name")), row.get("creation"))
+    if for_update and (not preliminary or ticket_identity != preliminary["ticket_identity"]):
+        return None
     team = str(row.get("agent_group") or "").strip()
     if row.get("status") != "Open" or row.get("custom_fulfilment_party") != "Telectro":
         return None
@@ -356,9 +358,20 @@ def _require_claim_authorization(ticket, user, *, for_update=False):
     }):
         return None
 
-    from telephony.managed_ticket_promotion import promoted_pending
+    if for_update:
+        # A discovered Pending row was checked and locked before the Ticket.
+        # No Pending row lock (including a missing-key lock) is taken here.
+        pending_name = preliminary["pending_name"]
+    else:
+        from telephony.managed_ticket_promotion import promoted_pending
 
-    managed = bool(promoted_pending(ticket, for_update=for_update))
+        # Read the Ticket before its association. Managed promotion inserts a
+        # new Ticket and its unique, immutable link in one transaction. A
+        # snapshot that already sees this Ticket cannot miss a later link to
+        # that same Ticket through the protected promotion path.
+        pending_name = promoted_pending(ticket_identity[0])
+
+    managed = bool(pending_name)
     # Supply the current document to the native permission hooks rather than
     # making them load the Ticket again from the preliminary snapshot.
     doc = frappe.get_doc("HD Ticket", ticket, for_update=True) if for_update else ticket
@@ -373,7 +386,10 @@ def _require_claim_authorization(ticket, user, *, for_update=False):
         if not technician_eligible(doc, user, for_update=for_update):
             return None
 
-    return {"agent_group": team, "privileged": privileged}
+    return {
+        "agent_group": team, "privileged": privileged,
+        "ticket_identity": ticket_identity, "pending_name": pending_name,
+    }
 
 
 def _atomic_claim(ticket, user, eligibility):
@@ -446,7 +462,8 @@ def _claim_with_assignment_capture(ticket):
     from telephony.time_booking_cooption import _require_recipient_identity
 
     user = frappe.session.user
-    if _require_claim_authorization(ticket, user) is None:
+    preliminary = _require_claim_authorization(ticket, user)
+    if preliminary is None:
         return {"ok": 0, "reason": "not_authorized"}
     if not frappe.db.table_exists("TELECTRO Task Notification Intent", cached=False):
         return {"ok": 0, "ticket": ticket, "reason": "notification_schema_unavailable"}
@@ -454,7 +471,9 @@ def _claim_with_assignment_capture(ticket):
 
     def authorize(locked_ticket, actor):
         nonlocal eligibility
-        eligibility = _require_claim_authorization(locked_ticket, actor, for_update=True)
+        eligibility = _require_claim_authorization(
+            locked_ticket, actor, for_update=True, preliminary=preliminary,
+        )
         if eligibility is None:
             raise _ClaimCaptureRejected({"ok": 0, "reason": "not_authorized"})
         return True
@@ -472,6 +491,8 @@ def _claim_with_assignment_capture(ticket):
         return todos, rows[0].get("_assign") or ""
 
     try:
+        if not _lock_claim_pending(preliminary):
+            return {"ok": 0, "reason": "not_authorized"}
         with _assignment_capture_operation(ticket=ticket, authorize=authorize) as operation:
             event_id = uuid4().hex
             at = now_datetime()
@@ -517,7 +538,8 @@ def telectro_claim_ticket(ticket: str):
         return _claim_with_assignment_capture(ticket)
 
     user = frappe.session.user
-    if _require_claim_authorization(ticket, user) is None:
+    preliminary = _require_claim_authorization(ticket, user)
+    if preliminary is None:
         return {"ok": 0, "reason": "not_authorized"}
 
     # The new runtime can become active before site migration.
@@ -536,7 +558,9 @@ def telectro_claim_ticket(ticket: str):
             "reason": "notification_schema_unavailable",
         }
 
-    eligibility = _require_claim_authorization(ticket, user, for_update=True)
+    if not _lock_claim_pending(preliminary):
+        return {"ok": 0, "reason": "not_authorized"}
+    eligibility = _require_claim_authorization(ticket, user, for_update=True, preliminary=preliminary)
     if eligibility is None:
         return {"ok": 0, "reason": "not_authorized"}
 
@@ -676,19 +700,32 @@ def telectro_handoff_ticket(ticket: str, to_user: str, reason: str = "", service
 
     from telephony.managed_ticket_promotion import promoted_pending
 
-    managed = bool(promoted_pending(ticket))
-    if service_area is not None and not managed:
+    if service_area is None:
+        return _handoff(ticket, to_user, reason, user, bool(promoted_pending(ticket)))
+
+    from telephony.managed_ticket_classification import _classification_preflight
+
+    previous = frappe.get_doc("HD Ticket", ticket)
+    pending_name = promoted_pending(previous.name)
+    if not pending_name:
         return {"ok": 0, "reason": "classification_requires_managed_ticket"}
+
+    service_area = service_area.strip()
+    route = (service_area, previous.agent_group, previous.custom_site_group)
+    with _classification_preflight(previous, pending_name, route):
+        return _handoff(ticket, to_user, reason, user, True, service_area)
+
+
+def _handoff(ticket, to_user, reason, user, managed, service_area=None):
     doc = frappe.get_doc("HD Ticket", ticket, for_update=True) if managed else frappe.get_doc("HD Ticket", ticket)
     if managed:
         from telephony.managed_ticket_access import technician_eligible
-        from telephony.managed_ticket_classification import eligible_destination
+        from telephony.managed_ticket_classification import _authorize_handoff_classification
 
         if service_area is None:
             eligible = technician_eligible(doc, to_user)
         else:
-            service_area = service_area.strip()
-            eligible = bool(eligible_destination(doc, service_area, to_user))
+            eligible = _authorize_handoff_classification(doc, service_area, to_user)
         if not eligible:
             return {"ok": 0, "reason": "destination_not_eligible"}
 
@@ -712,8 +749,20 @@ def telectro_handoff_ticket(ticket: str, to_user: str, reason: str = "", service
     if history_enabled:
         from telephony.time_booking_assignment_history import _lock_ticket
         _lock_ticket(ticket)
-    current = frappe.db.get_value("HD Ticket", ticket, "_assign") or ""
+    locked_todos = None
+    if service_area is not None:
+        from telephony.managed_ticket_classification import _current_open_todos
+
+        current = doc.get("_assign") or ""
+        locked_todos = _current_open_todos(ticket)
+    else:
+        current = frappe.db.get_value("HD Ticket", ticket, "_assign") or ""
     from_user = _first_assignee(current)
+    if locked_todos is not None and (
+        [row.allocated_to for row in locked_todos] != ([from_user] if from_user else [])
+        or current not in (("", "[]") if not from_user else (json.dumps([from_user]),))
+    ):
+        return {"ok": 0, "reason": "ownership_changed"}
 
     if from_user == to_user:
         return {
@@ -730,22 +779,23 @@ def telectro_handoff_ticket(ticket: str, to_user: str, reason: str = "", service
         user,
     )
 
+    assignment_options = {"locked_todos": locked_todos} if locked_todos is not None else {}
     try:
         if history_enabled:
             from frappe.utils import now_datetime
             episode = _history_active_episode(ticket, from_user) if from_user else None
             at = now_datetime()
-            transition_id = _normalize_assignment(ticket, to_user, note=msg)
+            transition_id = _normalize_assignment(ticket, to_user, note=msg, **assignment_options)
             if from_user:
                 _record_assignment_end(ticket, from_user, episode, user,
                                        "Controlled Handoff", reason, transition_id, at)
             _record_assignment_start(ticket, to_user, user,
                                      "Controlled Handoff", reason, transition_id, at)
         else:
-            _normalize_assignment(ticket, to_user, note=msg)
+            _normalize_assignment(ticket, to_user, note=msg, **assignment_options)
 
         if service_area is not None:
-            doc.reload()
+            doc._assign = frappe.db.get_value("HD Ticket", ticket, "_assign", for_update=True)
             doc.custom_service_area = service_area
             doc.save(ignore_permissions=True)
 

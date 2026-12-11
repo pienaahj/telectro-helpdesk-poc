@@ -6,7 +6,9 @@ from dataclasses import dataclass
 
 import frappe
 from helpdesk.helpdesk.doctype.hd_ticket.api import new as native_create
-from helpdesk.utils import is_agent
+from helpdesk.utils import get_customer, is_agent
+
+from telephony.customer_communication_privacy import classify_actor_roles, current_roles
 
 FIELD = "custom_intake_method"
 
@@ -15,6 +17,7 @@ FIELD = "custom_intake_method"
 class _CreationIntent:
     method: str
     ticket: object | None
+    portal_identity: dict | None = None
     active: bool = True
     consumed: bool = False
 
@@ -23,15 +26,18 @@ _intent = ContextVar("telectro_ticket_intake_method", default=None)
 
 
 @contextmanager
-def ticket_creation(method, ticket=None):
+def ticket_creation(method, ticket=None, *, portal_identity=None):
     """Limit provenance to one Ticket and revoke it on every exit path."""
-    intent = _CreationIntent(method, ticket)
+    if method == "Portal" and portal_identity is None:
+        frappe.throw("Customer Portal creation requires an authorized identity.", frappe.PermissionError)
+    intent = _CreationIntent(method, ticket, portal_identity)
     token = _intent.set(intent)
     try:
         yield
     finally:
         intent.active = False
         intent.ticket = None
+        intent.portal_identity = None
         _intent.reset(token)
 
 
@@ -59,6 +65,28 @@ def enforce_method(ticket, method=None):
     if previous is None:
         frappe.throw("Could not verify Ticket Intake Method.", frappe.ValidationError)
     ticket.set(FIELD, previous.get(FIELD))
+
+
+def validate_portal_creation(ticket, method=None):
+    """Verify the bound identity after native Ticket validation and before the write."""
+    intent = _intent.get()
+    if (
+        intent is None
+        or not intent.active
+        or intent.ticket is not ticket
+        or intent.portal_identity is None
+    ):
+        return
+    identity = intent.portal_identity
+    if (
+        not intent.consumed
+        or ticket.get(FIELD) != "Portal"
+        or ticket.get("via_customer_portal") != 1
+        or frappe.session.user != identity["raised_by"]
+        or ticket.owner != identity["raised_by"]
+        or any((ticket.get(field) or "") != value for field, value in identity.items())
+    ):
+        frappe.throw("Ticket identity does not match the authorized Customer Portal context.", frappe.PermissionError)
 
 
 def protect_direct_change(ticket, method=None):
@@ -101,11 +129,91 @@ def create_agent_ticket(doc, attachments=None):
         return native_create(doc, [] if attachments is None else attachments)
 
 
+def _portal_customers(user, *, for_update=False):
+    """Resolve the HD Customer links with an optional current locking read."""
+    if not for_update:
+        return get_customer(user)
+    return frappe.db.sql("""
+        SELECT link.link_name
+        FROM `tabDynamic Link` link
+        JOIN `tabContact` contact ON contact.name = link.parent
+        WHERE link.parentfield = 'links'
+          AND link.parenttype = 'Contact'
+          AND link.link_doctype = 'HD Customer'
+          AND (link.parent = %s OR contact.email_id = %s)
+        FOR UPDATE
+    """, (user, user), pluck=True)
+
+
+def _is_agent(user, roles, *, for_update=False):
+    if user == "Administrator" or roles.intersection({"Agent", "Agent Manager"}):
+        return True
+    return bool(frappe.db.get_value(
+        "HD Agent", user, "name", for_update=for_update,
+    ))
+
+
+def customer_portal_identity(user, *, for_update=False):
+    """Resolve one existing, enabled Customer Portal identity for an exact user.
+
+    This is the same identity model used for Portal creation. It is also used
+    when establishing correspondence for an already-recorded Portal Ticket.
+    Locking reads defeat an older REPEATABLE READ snapshot at the decision point.
+    """
+    user = str(user or "").strip()
+    account = frappe.db.get_value(
+        "User", user, ["enabled", "user_type"], as_dict=True, for_update=for_update,
+    )
+    roles = current_roles(user, for_update=for_update)
+    if (
+        user == "Administrator"
+        or not account
+        or not account.enabled
+        or account.user_type != "Website User"
+        or not roles
+        or _is_agent(user, roles, for_update=for_update)
+    ):
+        frappe.throw("Customer Portal Ticket creation requires an enabled Customer Portal account.", frappe.PermissionError)
+
+    customers = _portal_customers(user, for_update=for_update)
+    if len(customers) != 1 or classify_actor_roles(roles, linked_hd_customers=customers) != "customer":
+        frappe.throw("Customer Portal Ticket creation requires a single authorized Customer.", frappe.PermissionError)
+
+    customer = customers[0]
+    erp_customer = frappe.db.get_value(
+        "HD Customer", customer, "custom_erp_customer", for_update=for_update,
+    )
+    contacts = frappe.db.get_values(
+        "Contact", {"email_id": user}, "name", pluck=True, limit=2, for_update=for_update,
+    )
+    if (
+        not erp_customer
+        or len(contacts) > 1
+        or (contacts and _portal_customers(contacts[0], for_update=for_update) != customers)
+    ):
+        frappe.throw("Could not establish the Customer Portal Ticket identity.", frappe.PermissionError)
+
+    return {
+        "raised_by": user,
+        "contact": contacts[0] if contacts else "",
+        "customer": customer,
+        "custom_customer": erp_customer,
+    }
+
+
+def _require_customer_portal_identity():
+    return customer_portal_identity(frappe.session.user)
+
+
 @frappe.whitelist(methods=["POST"])
 def create_portal_ticket(doc, attachments=None):
-    # The public Helpdesk route requires login. Native insert then enforces
-    # Ticket create permission and applies the existing Portal validation.
     _require_authenticated_user()
     _deny_partner_ticket_creation()
-    with ticket_creation("Portal"):
-        return native_create(doc, [] if attachments is None else attachments)
+    identity = _require_customer_portal_identity()
+    for field, value in identity.items():
+        if doc.get(field) not in (None, "", value):
+            frappe.throw("Ticket identity does not match the authorized Customer Portal context.", frappe.PermissionError)
+
+    # Native insertion still checks Ticket create permission and runs Portal validation.
+    with ticket_creation("Portal", portal_identity=identity):
+        return native_create({**doc, **identity}, [] if attachments is None else attachments)

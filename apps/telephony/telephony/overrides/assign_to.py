@@ -3,6 +3,10 @@ import json
 import frappe
 from frappe.desk.form import assign_to as core_assign_to
 
+from telephony.telectro_assign_sync import (
+    TERMINAL_TICKET_STATUSES, _close_todo, _mirror_assign, _open_todos,
+)
+
 
 POOL_USER = "helpdesk@local.test"
 
@@ -75,7 +79,7 @@ def _is_regular_agent_user(user: str) -> bool:
 
 
 def _get_hd_ticket_assignment_state(name: str) -> dict:
-    doc = frappe.get_doc("HD Ticket", name)
+    doc = frappe.get_doc("HD Ticket", name, for_update=True)
 
     raw_assign = doc.get("_assign")
     if isinstance(raw_assign, str):
@@ -96,18 +100,10 @@ def _get_hd_ticket_assignment_state(name: str) -> dict:
     else:
         assign_users = []
 
-    open_todo_users = frappe.get_all(
-        "ToDo",
-        filters={
-            "reference_type": "HD Ticket",
-            "reference_name": name,
-            "status": "Open",
-        },
-        pluck="allocated_to",
-        ignore_permissions=True,
-        limit_page_length=200,
-    )
-    open_todo_users = sorted({(u or "").strip() for u in (open_todo_users or []) if (u or "").strip()})
+    open_todo_users = sorted({
+        user for row in _open_todos(name)
+        if (user := (row.allocated_to or "").strip())
+    })
 
     fulfilment_party = (doc.get("custom_fulfilment_party") or "").strip()
 
@@ -172,11 +168,16 @@ def _block_if_needed(d, action: str):
 
     from telephony.managed_ticket_promotion import promoted_pending
 
+    # A snapshot that sees a Ticket also sees its immutable promotion link.
+    # Establish that sighting before a locking read can see a newer Ticket.
+    previous = frappe.get_doc("HD Ticket", name)
     if promoted_pending(name):
         frappe.throw("Use Claim, Release or Controlled Handoff on this managed Ticket.", frappe.PermissionError)
 
     current_user = getattr(getattr(frappe, "session", None), "user", None) or ""
     state = _get_hd_ticket_assignment_state(name)
+    if state["doc"].creation != previous.creation:
+        frappe.throw("Ticket identity changed. Refresh and retry.", frappe.ValidationError)
     effective_users = state["effective_users"]
 
     _dbg(
@@ -403,102 +404,22 @@ def _as_assign_list(value):
     return [value]
 
 
-def _cancel_closed_todos_for_ticket(name: str):
-    """
-    Keep only open ownership ToDos meaningful for the ticket.
-    Older closed/cancelled duplicates are not needed for active ownership state.
-    """
-    todos = frappe.get_all(
-        "ToDo",
-        filters={
-            "reference_type": "HD Ticket",
-            "reference_name": name,
-        },
-        fields=["name", "status", "allocated_to", "creation"],
-        order_by="creation desc",
-        ignore_permissions=True,
-        limit_page_length=500,
-    )
-
-    seen_open = set()
-
-    for td in todos:
-        allocated_to = (td.get("allocated_to") or "").strip()
-        status = (td.get("status") or "").strip()
-
-        if status == "Open":
-            if allocated_to in seen_open:
-                frappe.db.set_value("ToDo", td["name"], "status", "Cancelled", update_modified=False)
-            else:
-                seen_open.add(allocated_to)
-
-
 def _sync_ticket_assign_from_open_todos(name: str):
-    open_todos = frappe.get_all(
-        "ToDo",
-        filters={
-            "reference_type": "HD Ticket",
-            "reference_name": name,
-            "status": "Open",
-        },
-        fields=["name", "allocated_to", "creation"],
-        order_by="creation desc",
-        ignore_permissions=True,
-        limit_page_length=200,
-    )
-
     owner = ""
-    keep_todo = None
-
-    for td in open_todos:
-        user = (td.get("allocated_to") or "").strip()
-
-        if not user:
-            frappe.db.set_value(
-                "ToDo",
-                td["name"],
-                "status",
-                "Cancelled",
-                update_modified=False,
-            )
-            continue
-
-        if not owner:
+    for todo in _open_todos(name):
+        user = (todo.get("allocated_to") or "").strip()
+        if user and not owner:
             owner = user
-            keep_todo = td["name"]
-            continue
-
-        frappe.db.set_value(
-            "ToDo",
-            td["name"],
-            "status",
-            "Cancelled",
-            update_modified=False,
-        )
-
-    frappe.db.set_value(
-        "HD Ticket",
-        name,
-        "_assign",
-        json.dumps([owner] if owner else []),
-        update_modified=False,
-    )
+        else:
+            _close_todo(todo.name)
+    _mirror_assign(name, [owner] if owner else [])
 
 
 def _close_open_todos_for_ticket(name: str):
-    open_todos = frappe.get_all(
-        "ToDo",
-        filters={
-            "reference_type": "HD Ticket",
-            "reference_name": name,
-            "status": "Open",
-        },
-        fields=["name"],
-        ignore_permissions=True,
-        limit_page_length=200,
+    frappe.db.set_value(
+        "ToDo", {"reference_type": "HD Ticket", "reference_name": name, "status": "Open"},
+        "status", "Cancelled", update_modified=False,
     )
-    for td in open_todos:
-        frappe.db.set_value("ToDo", td["name"], "status", "Cancelled", update_modified=False)
 
 
 def _delete_pool_docshare(name: str):
@@ -531,6 +452,11 @@ def add(*args, **kwargs):
         users = payload["assign_to"]
 
         _dbg("add:parsed_users", {"assign_to_raw": d.get("assign_to"), "users": users})
+
+        ticket_status = (
+            frappe.db.get_value("HD Ticket", name, "status", for_update=True)
+            if doctype == "HD Ticket" and name else None
+        )
 
         # True pool short-circuit for HD Ticket.
         # At this point regular agents have already been blocked above.
@@ -574,6 +500,10 @@ def add(*args, **kwargs):
                 )
                 return []
 
+        if ticket_status in TERMINAL_TICKET_STATUSES:
+            frappe.get_doc("HD Ticket", name).check_permission()
+            raise frappe.ValidationError("A terminal Ticket cannot acquire an Open assignment.")
+
         # HD Ticket hardened path.
         # Pilot rule: one accountable owner only.
         seen = set()
@@ -597,88 +527,30 @@ def add(*args, **kwargs):
         target_user = uniq_users[0]
 
         # Cancel every currently-open ToDo that is not the target owner.
-        open_todos = frappe.get_all(
-            "ToDo",
-            filters={
-                "reference_type": "HD Ticket",
-                "reference_name": name,
-                "status": "Open",
-            },
-            fields=["name", "allocated_to", "creation"],
-            order_by="creation desc",
-            ignore_permissions=True,
-            limit_page_length=200,
-        )
-
         target_open = None
 
-        for td in open_todos:
+        for td in _open_todos(name):
             allocated = (td.get("allocated_to") or "").strip()
 
             if allocated == target_user and not target_open:
                 target_open = td["name"]
                 continue
 
-            frappe.db.set_value(
-                "ToDo",
-                td["name"],
-                "status",
-                "Cancelled",
-                update_modified=False,
-            )
+            _close_todo(td.name)
 
         if not target_open:
-            todos = frappe.get_all(
-                "ToDo",
-                filters={
-                    "reference_type": "HD Ticket",
-                    "reference_name": name,
-                    "allocated_to": target_user,
-                },
-                fields=["name", "status", "creation"],
-                order_by="creation desc",
-                ignore_permissions=True,
-                limit_page_length=50,
-            )
-
-            if todos:
-                newest = todos[0]["name"]
-                frappe.db.set_value(
-                    "ToDo",
-                    newest,
-                    "status",
-                    "Open",
-                    update_modified=False,
+            one_payload = dict(payload)
+            one_payload["assign_to"] = [target_user]
+            try:
+                core_assign_to.add(one_payload)
+            except Exception as e:
+                _log_assign_error(
+                    "assign_to.add:core_add_hd_ticket_failed",
+                    one_payload,
+                    e,
+                    extra={"snap_before": snap_before},
                 )
-
-                for td in todos[1:]:
-                    if (td.get("status") or "") != "Cancelled":
-                        frappe.db.set_value(
-                            "ToDo",
-                            td["name"],
-                            "status",
-                            "Cancelled",
-                            update_modified=False,
-                        )
-            else:
-                one_payload = dict(payload)
-                one_payload["assign_to"] = [target_user]
-
-                try:
-                    core_assign_to.add(one_payload)
-                except Exception as e:
-                    _log_assign_error(
-                        "assign_to.add:core_add_hd_ticket_failed",
-                        one_payload,
-                        e,
-                        extra={"snap_before": snap_before},
-                    )
-                    raise
-
-        try:
-            _cancel_closed_todos_for_ticket(name)
-        except Exception:
-            pass
+                raise
 
         try:
             _sync_ticket_assign_from_open_todos(name)
@@ -762,11 +634,6 @@ def remove(*args, **kwargs):
             raise
 
         if doctype == "HD Ticket" and name:
-            try:
-                _cancel_closed_todos_for_ticket(name)
-            except Exception:
-                pass
-
             try:
                 _sync_ticket_assign_from_open_todos(name)
             except Exception:

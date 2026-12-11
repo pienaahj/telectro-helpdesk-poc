@@ -23,7 +23,12 @@
     "last_attempt_at",
     "next_attempt_at",
     "email_transport_accepted_at",
-    "last_error"
+    "last_error",
+    "email_context",
+    "email_attempt_token",
+    "email_message_id",
+    "email_wire_sha256",
+    "email_reconciliation"
   ],
   "fields": [
     {
@@ -40,6 +45,7 @@
       "fieldtype": "Link",
       "label": "HD Ticket",
       "options": "HD Ticket",
+      "search_index": 1,
       "reqd": 1,
       "read_only": 1,
       "in_list_view": 1
@@ -48,7 +54,7 @@
       "fieldname": "action",
       "fieldtype": "Select",
       "label": "Action",
-      "options": "assignment\nclaim\nhandoff\nshare_context",
+      "options": "assignment\nclaim\nhandoff\nshare_context\ncustomer_followup\ncustomer_reopen\ncustomer_reopen_pool\ncustomer_reopen_escalation",
       "reqd": 1,
       "read_only": 1,
       "in_list_view": 1
@@ -109,7 +115,7 @@
       "fieldname": "email_status",
       "fieldtype": "Select",
       "label": "Email Status",
-      "options": "Pending\nQueued\nTransportAccepted\nRetry\nFailed",
+      "options": "Pending\nQueued\nTransportAccepted\nRetry\nFailed\nInFlight\nAmbiguous\nSuppressed",
       "default": "Pending",
       "reqd": 1,
       "description": "Queued means submitted to the mail queue. TransportAccepted means accepted by the outbound mail transport, not confirmed inbox delivery."
@@ -145,6 +151,38 @@
       "fieldname": "last_error",
       "fieldtype": "Long Text",
       "label": "Last Error"
+    },
+    {
+      "fieldname": "email_context",
+      "fieldtype": "Long Text",
+      "label": "Email Event Context",
+      "read_only": 1
+    },
+    {
+      "fieldname": "email_attempt_token",
+      "fieldtype": "Data",
+      "label": "Email Attempt Token",
+      "read_only": 1
+    },
+    {
+      "fieldname": "email_message_id",
+      "fieldtype": "Data",
+      "label": "Email Message ID",
+      "length": 254,
+      "read_only": 1
+    },
+    {
+      "fieldname": "email_wire_sha256",
+      "fieldtype": "Data",
+      "label": "Email Wire SHA-256",
+      "length": 64,
+      "read_only": 1
+    },
+    {
+      "fieldname": "email_reconciliation",
+      "fieldtype": "Long Text",
+      "label": "Email Reconciliation Evidence",
+      "read_only": 1
     }
   ],
   "index_web_pages_for_search": 0,

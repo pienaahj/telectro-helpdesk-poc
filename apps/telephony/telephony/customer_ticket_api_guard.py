@@ -158,6 +158,9 @@ def get_one(name: str, is_customer_portal=False):
         viewer_email=frappe.session.user,
     )
 
+    from telephony.customer_ticket_followup import customer_followup_availability
+
+    result["portal_followup"] = customer_followup_availability(frappe.get_doc("HD Ticket", name))
     result.update(get_ticket_activities(name))
 
     return result
