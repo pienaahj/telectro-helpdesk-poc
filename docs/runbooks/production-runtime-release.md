@@ -94,6 +94,11 @@ Urgent live-source corrections are treated as an exception and are described onl
   - canonical documentation map;
   - document ownership and navigation.
 
+- `docs/runbooks/isolated-candidate-qualification.md`
+  - isolated runtime qualification and evidence preservation;
+  - schema compatibility and migration recovery lessons;
+  - controlled source promotion and resource cleanup.
+
 ## Production deployment model
 
 ### Source of truth
@@ -1106,6 +1111,37 @@ and [Data Request SMTP and notification delivery readiness](data-request-smtp-re
 during this human review gate. Record the operational impact and whether
 scheduler activation is authorized or deferred. The linked procedure does
 not replace any release phase or approval requirement.
+
+### Schema-dependent runtime activation
+
+When candidate application code depends on new physical
+database fields, indexes or DocType metadata, explicitly
+classify the compatibility risk between Phase 12 runtime
+recreation and Phase 16 migration.
+
+Determine which request handlers, document lifecycle hooks,
+background jobs, startup routines and migration hooks may
+access the new schema before it exists.
+
+Record whether the existing maintenance, scheduler and RQ
+execution boundaries provide sufficient protection.
+
+Maintenance mode and RQ suspension alone must not be
+assumed to prevent every possible database access path.
+
+If compatibility cannot be established, stop at this human
+review gate and approve a release-specific activation plan
+before proceeding.
+
+Do not silently reorder release phases or substitute a DEV
+scoped DocType reload for the production migration.
+
+Review the applicable lessons in
+[Isolated Candidate Qualification](isolated-candidate-qualification.md).
+
+For UCC internal notification delivery, distinguish source
+deployment from authorization to activate the dedicated
+email transport. Record the activation decision separately.
 
 Compare the previous deployed commit with the candidate commit.
 
@@ -2612,6 +2648,28 @@ PRODUCTION_BACKUP_ARTIFACT_HASHES_OK
 PRODUCTION_PRE_RELEASE_BACKUP_OK
 ```
 
+### Existing site encryption-key preservation
+
+Verify that the existing site's encryption key is present
+and valid, and that the corresponding protected site
+configuration is retained with the rollback artifacts.
+
+Verify preservation of the existing key without printing
+its value or exposing site configuration secrets in logs.
+
+Where the database backup is compressed, verify its archive
+integrity in addition to its recorded SHA-256.
+
+Archive integrity does not constitute a tested restoration.
+
+A missing encryption key on an existing or restored site
+is a recovery blocker. Do not generate a replacement key
+merely to make application validation pass.
+
+The fresh synthetic-site initialization procedure in the
+isolated qualification runbook does not apply to an
+existing production site.
+
 ## Phase 10 — update `.env.production` and prove Compose intent
 
 **Execution context:** production VM.
@@ -2949,6 +3007,23 @@ CONTEXTUAL_CCTV_PRE_RUNTIME_SAFETY_GATE_OK
 ```
 
 Do not proceed to Phase 12 without the final safety marker for a release to which this gate applies.
+
+### Schema-dependent processing protection
+
+For releases classified in Phase 2 as schema-dependent,
+verify the approved execution boundary before recreating
+the candidate runtime.
+
+Identify and contain affected request, lifecycle, queue,
+scheduler and independent dispatcher execution paths until
+their required database schema has been established.
+
+Verify that runtime startup, health checks and migration
+hooks are compatible with the pre-migration database.
+
+If these protections are insufficient, stop before runtime
+recreation and obtain approval for the release-specific
+compatibility procedure.
 
 ## Phase 12 — recreate only the five runtime services
 
@@ -3655,6 +3730,38 @@ must be treated as a post-migration state until proven otherwise.
 
 Do not automatically switch back to the previous image without evaluating database compatibility.
 
+### Document-lock failures during fixture synchronization
+
+Isolated qualification on 11 December 2026 demonstrated
+that Role Profile fixture synchronization can enqueue native
+update_all_users document actions and retain document locks
+until those actions complete.
+
+A subsequent migration attempt may encounter:
+
+    frappe.exceptions.DocumentLockedError
+
+If this occurs in production:
+
+1. Preserve the complete migration failure evidence.
+2. Identify the exact failed document and fixture stage.
+3. Inspect the corresponding document locks and queued jobs.
+4. Establish migration and transaction completion state.
+5. Preserve maintenance, scheduler and RQ protection.
+6. Obtain explicit approval for a narrowly scoped recovery.
+
+Do not flush Redis, delete locks blindly, resume unrestricted
+RQ processing or bypass the replay-protected migration
+wrapper.
+
+The isolated default-queue burst-worker recovery described
+in the qualification runbook is not authorization to drain
+a production queue.
+
+Any production recovery must account for unsupported
+RediSearch jobs, legitimate notification obligations and
+other queued business operations.
+
 ### Mandatory post-migration RQ hold
 
 After migration completes, preserve RQ execution protection.
@@ -3853,6 +3960,54 @@ permissions or roles where applicable
 schema fields exist
 stale records are absent when removal was intended
 ```
+
+### Physical database schema compatibility
+
+For schema-dependent releases, inspect actual physical
+database columns and indexes, rather than relying solely
+on DocType metadata or successful migration exit status.
+
+Frappe MariaDB fresh-table creation and existing-table
+alteration can produce different physical index names.
+
+For the UCC internal notification delivery implementation,
+the verified ticket index names are:
+
+- ticket
+- ticket_index
+
+Use the installed framework's column-based index lookup
+and verify suitability of the returned physical index.
+
+Do not rename an otherwise suitable production index or
+create duplicate indexes to satisfy an assumed name.
+
+#### UCC internal notification delivery prerequisites
+
+When the release includes P2.2B, verify the physical schema
+of TELECTRO Task Notification Intent, including:
+
+- email_context
+- email_attempt_token
+- email_message_id
+- email_wire_sha256
+- email_reconciliation
+
+Verify the supported delivery states against the accepted
+candidate DocType definition.
+
+Verify that the application resolves a suitable nonunique,
+full-column BTREE ticket index using its accepted allowlist.
+
+Verify historical Intent preservation and containment.
+Do not fabricate missing email authority context or reset
+existing delivery and reconciliation states.
+
+These are read-only acceptance checks. Do not create
+synthetic production Tickets or notification obligations.
+
+Missing or incompatible schema requires investigation
+before the affected processing paths can be reopened.
 
 ### Release-specific database prerequisite — contextual CCTV assignment
 
@@ -4993,6 +5148,34 @@ Before R0:
 
 Any failed prerequisite requires investigation or an explicitly recorded
 human acceptance decision where the existing release runbook permits it.
+
+### Independent notification transport activation
+
+For releases containing UCC internal notification delivery,
+record the approved dedicated dispatcher and relay state
+before operational reopening.
+
+Verify that historical notification obligations remain
+preserved and that records without sufficient authority
+context cannot become newly eligible for dedicated delivery.
+
+Source deployment, schema synchronization, RQ resumption
+and scheduler resumption do not independently authorize
+activation of the dedicated email transport.
+
+Where transport activation is deferred, verify that its
+disabled configuration remains effective.
+
+Where activation is proposed, require a separate reviewed
+procedure covering relay connectivity, TLS, recipient
+authority, delivery acceptance, ambiguous outcomes and
+operator reconciliation.
+
+Transport-double qualification does not establish actual
+SMTP relay or mailbox delivery acceptance.
+
+Do not automatically retry an ambiguous transport outcome
+or assume SMTP acceptance proves mailbox delivery.
 
 ### Mandatory execution order
 
