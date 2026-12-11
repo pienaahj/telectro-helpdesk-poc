@@ -23,6 +23,17 @@ class TestAuthorityMutations(TestCase):
         self.connection = frappe.db.sql("SELECT CONNECTION_ID()")[0][0]
         self.tag = f"ucc-g1b-{uuid4().hex[:14]}"
         self.documents = []
+        from frappe.model import delete_doc as native_delete
+
+        insert_feed = native_delete.insert_feed
+
+        def fixture_feed(doc):
+            # The bulk worker commits. Its anonymous deletion-feed comments
+            # cannot be identified by reference name after that commit.
+            if (doc.doctype, doc.name) not in self.documents:
+                insert_feed(doc)
+
+        self.enterContext(patch.object(native_delete, "insert_feed", side_effect=fixture_feed))
         self.addCleanup(self._cleanup)
         gravatar = patch("frappe.contacts.doctype.contact.contact.has_gravatar", return_value=None)
         gravatar.start()
@@ -34,6 +45,7 @@ class TestAuthorityMutations(TestCase):
             if frappe.db.exists(doctype, name):
                 frappe.get_doc(doctype, name).delete(ignore_permissions=True, delete_permanently=True)
             frappe.db.delete("Deleted Document", {"deleted_doctype": doctype, "deleted_name": name})
+            frappe.db.delete("Version", {"ref_doctype": doctype, "docname": name})
         with state._authority_root():
             scopes = frappe.db.get_values(
                 state.DOCTYPE, {"scope_key": ("like", f"%{self.tag}%")}, "name",

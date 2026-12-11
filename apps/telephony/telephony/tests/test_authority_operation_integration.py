@@ -9,6 +9,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import frappe
+from frappe.model.base_document import BaseDocument
 
 from telephony import authority_state, email_authority, managed_email_delivery as delivery
 from telephony import managed_folder_reservation as reservation, managed_imap_capture as capture, structured_email_intake as inbound
@@ -109,7 +110,17 @@ class TestAuthorityOperationIntegration(TestCase):
                 identity, mid, raw = self._stage_capture()
                 held, release = Event(), Event()
                 currency = inbound.current_authority
+                root = inbound._authority_root
                 conflicts = []
+
+                @contextmanager
+                def observe_root():
+                    try:
+                        with root():
+                            yield
+                    except authority_state.AuthorityRootBusy as exc:
+                        conflicts.append(("root", exc.__cause__.__cause__.args[0]))
+                        raise
 
                 def worker():
                     mutate()
@@ -121,7 +132,7 @@ class TestAuthorityOperationIntegration(TestCase):
                     try:
                         return currency(address)
                     except frappe.QueryTimeoutError as exc:
-                        conflicts.append(exc.__cause__.args[0])
+                        conflicts.append(("row", exc.__cause__.args[0]))
                         raise
 
                 with ThreadPoolExecutor(max_workers=1) as pool:
@@ -129,17 +140,19 @@ class TestAuthorityOperationIntegration(TestCase):
                     try:
                         self.assertTrue(held.wait(15))
                         with (
+                            patch.object(inbound, "_authority_root", observe_root),
                             patch.object(inbound, "current_authority", side_effect=observe),
                             self.assertRaisesRegex(capture.ManagedIMAPError, "mailbox state was preserved"),
                         ):
                             self._poll()
-                        self.assertEqual(conflicts, [1205])
+                        self.assertEqual(conflicts, [("root" if label == "Contact" else "row", 1205)])
                         self._assert_unprocessed(identity, mid)
-                        # The receive owner released its transaction even while
-                        # the other connection still owns its writer lock.
-                        with authority_state._authority_root():
-                            pass
-                        frappe.db.rollback()
+                        if label == "Campus":
+                            # A row-only writer still owns its lock, while the
+                            # failed receive has released the shared root.
+                            with authority_state._authority_root():
+                                pass
+                            frappe.db.rollback()
                     finally:
                         release.set()
                     future.result(timeout=20)
@@ -159,7 +172,8 @@ class TestAuthorityOperationIntegration(TestCase):
                 self.assertEqual(frappe.db.get_value(PENDING_INTAKE, receipt.pending_intake, "promoted_ticket"), ticket)
                 self.assertEqual(set(self.fixture._ticket_names()), before_tickets | {str(ticket)})
                 self.assertFalse(self.fixture.authority_server.seen)
-                print(f"MariaDB {label}: NOWAIT 1205, retained capture, whole rollback, one submission and deduplicated replay.")
+                print(f"MariaDB {label}: {conflicts[0][0]} NOWAIT 1205, retained capture, "
+                      "whole rollback, one submission and deduplicated replay.")
 
     def test_reply_root_conflict_keeps_anchor_and_capture_for_a_fresh_transaction(self):
         original, pending, _ = self.fixture._authorized_message()
@@ -220,10 +234,19 @@ class TestAuthorityOperationIntegration(TestCase):
 
                 def insert():
                     frappe.db.sql("SET SESSION innodb_lock_wait_timeout = 0")
-                    with self.assertRaises(frappe.QueryTimeoutError) as conflict:
+                    with self.assertRaises(authority_state.AuthorityRootBusy) as root_conflict:
                         frappe.get_doc(fields).insert()
-                    self.assertEqual(conflict.exception.__cause__.args[0], 1205)
+                    self.assertEqual(root_conflict.exception.__cause__.__cause__.args[0], 1205)
                     frappe.db.rollback()
+                    # Probe the protected range independently of the native
+                    # root preflight. This synthetic row can never commit.
+                    probe = frappe.get_doc({**fields, "name": f"range-probe-{self.fixture.key}"})
+                    try:
+                        with self.assertRaises(frappe.QueryTimeoutError) as range_conflict:
+                            BaseDocument.db_insert(probe)
+                        self.assertEqual(range_conflict.exception.__cause__.args[0], 1205)
+                    finally:
+                        frappe.db.rollback()
                     blocked.set()
                     self.assertTrue(release.wait(15))
                     doc = frappe.get_doc(fields).insert()
@@ -254,7 +277,8 @@ class TestAuthorityOperationIntegration(TestCase):
                         rules = email_authority.current_service_entitlements(self.customer, None)
                         self.assertTrue(any(rule.service_area == value and rule.allowed for rule in rules))
                 frappe.db.rollback()
-                print(f"MariaDB {purpose}: native INSERT blocked by a negative authority range, then succeeded after release.")
+                print(f"MariaDB {purpose}: authority root blocked native INSERT, the range probe "
+                      "hit 1205, and native INSERT succeeded after release.")
 
     def test_opposite_participant_order_and_delivery_transport_release(self):
         delegate = f"delegate-{self.fixture.key}@intake.example.invalid"

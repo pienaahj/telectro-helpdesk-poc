@@ -184,6 +184,15 @@ class TestCustomerTicketFollowup(TestCase):
     def _cleanup(self):
         frappe.db.rollback()
         frappe.set_user("Administrator")
+        with authority_state._authority_root():
+            self._cleanup_fixture()
+            if self.users:
+                frappe.db.delete(authority_state.DOCTYPE, {
+                    "scope_kind": "Participant Address", "scope_key": ("in", sorted(self.users)),
+                })
+        frappe.db.commit()
+
+    def _cleanup_fixture(self):
         for ticket in self.tickets:
             messages = frappe.get_all("Communication", filters={
                 "reference_doctype": "HD Ticket", "reference_name": ticket,
@@ -194,6 +203,9 @@ class TestCustomerTicketFollowup(TestCase):
                         "attached_to_doctype": doctype, "attached_to_name": ("in", references),
                     }, pluck="name"):
                         frappe.delete_doc("File", file, force=True, ignore_permissions=True, delete_permanently=True)
+            if messages:
+                frappe.db.delete("Comment", {"reference_doctype": "Communication",
+                                            "reference_name": ("in", messages)})
             relation = frappe.db.get_value(ticket_correspondence.RELATIONSHIP, {"ticket": ticket})
             if relation:
                 frappe.db.delete(ticket_correspondence.AUDIT, {"correspondence": relation})
@@ -226,7 +238,6 @@ class TestCustomerTicketFollowup(TestCase):
             frappe.db.delete("User", {"name": user})
             frappe.db.sql("DELETE FROM `__Auth` WHERE doctype = 'User' AND name = %s", user)
             frappe.clear_cache(user=user)
-        frappe.db.commit()
 
     def _staff(self):
         return self._user("System User", ("Agent", "TELECTRO-POC Role - Tech"))

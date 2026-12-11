@@ -142,6 +142,9 @@ class TestPortalPublicationBoundary(TestCase):
                     filters = {"attached_to_doctype": doctype, "attached_to_name": ("in", names)}
                     for name in frappe.get_all("File", filters, pluck="name"):
                         frappe.delete_doc("File", name, force=True, ignore_permissions=True, delete_permanently=True)
+            if messages:
+                frappe.db.delete("Comment", {"reference_doctype": "Communication",
+                                            "reference_name": ("in", messages)})
             relation = frappe.db.get_value(correspondence.RELATIONSHIP, {"ticket": ticket})
             if relation:
                 frappe.db.delete(correspondence.AUDIT, {"correspondence": relation})
@@ -151,6 +154,7 @@ class TestPortalPublicationBoundary(TestCase):
                 ("Communication", {"reference_doctype": "HD Ticket", "reference_name": ticket}),
                 ("Comment", {"reference_doctype": "HD Ticket", "reference_name": ticket}),
                 ("HD Ticket Activity", {"ticket": ticket}),
+                ("Version", {"ref_doctype": "HD Ticket", "docname": ticket}),
                 ("HD Ticket", {"name": ticket, "subject": ("like", f"{self.label}%")}),
             ):
                 frappe.db.delete(doctype, filters)

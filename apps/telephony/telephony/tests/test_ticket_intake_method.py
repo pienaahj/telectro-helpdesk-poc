@@ -116,12 +116,16 @@ class TestTicketIntakeMethod(TestCase):
 
     def test_staff_desk_first_save_stamps_manual_and_keeps_authorization_marker(self):
         self.use_user("Agent", lambda user: hd_ticket_manual_origin._is_internal_staff())
-        hd_ticket_manual_origin.create({
-            **self.payload("staff", custom_intake_method="Portal", custom_telectro_manual_origin=0),
-            "doctype": "HD Ticket", "name": "new-hd-ticket-origin", "__islocal": 1,
-        })
+        response = frappe._dict(docs=[])
+        with patch.object(frappe.local, "response", response, create=True):
+            hd_ticket_manual_origin.create({
+                **self.payload("staff", custom_intake_method="Portal", custom_telectro_manual_origin=0),
+                "doctype": "HD Ticket", "name": "new-hd-ticket-origin", "__islocal": 1,
+            })
         name, = self.ticket_names()
         self.reload_ticket(name, "Manual", manual_origin=1)
+        self.assertTrue(any(row.get("doctype") == "HD Ticket" and str(row.get("name")) == str(name)
+                            for row in response.docs))
 
     def test_agent_creation_keeps_manual_provenance_and_cannot_claim_portal(self):
         self.use_user("Agent", lambda user: is_agent() and frappe.has_permission("HD Ticket", "create"))

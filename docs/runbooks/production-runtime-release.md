@@ -1943,9 +1943,13 @@ with `PHASE2_REPORTING_CONTAINMENT_PACKAGED_CONTRACT=PASS`,
 After the separately approved isolated installation and migration, run the
 same validator with `--isolated-site` in that candidate image. Use a disposable
 MariaDB site named `frontend`, with workers stopped, scheduler paused, Time
-Booking dormant and commercial activation settings unset or off. The accepted
+Booking dormant and commercial activation settings unset or off. The
 native cases require fictional Technician and Supervisor identities, a
-fictional `Boschendal` HD Customer and an unused eligible grant scope. Retain
+fictional `Boschendal` HD Customer and an unused eligible grant scope.
+Use the packaged Agent, Support Team and Supervisor Governance roles
+for the synthetic Supervisor. Verify that this user can read the
+synthetic HD Customer and has no Timesheet read access before the
+parity test. Retain
 `PHASE2_REPORTING_CONTAINMENT_INSTALLED_CONTRACT=PASS`,
 `PHASE2_REPORTING_CONTAINMENT_SITE_TESTS=2` and
 `PHASE2_REPORTING_CONTAINMENT_SITE_VALIDATION=PASS`. These cases exercise the

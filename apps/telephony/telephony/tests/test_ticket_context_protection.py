@@ -46,6 +46,7 @@ class TestTicketContextProtection(TestCase):
             if relation:
                 frappe.db.delete(correspondence.AUDIT, {"correspondence": relation})
                 frappe.db.delete(correspondence.RELATIONSHIP, {"name": relation})
+            frappe.db.delete("Version", {"ref_doctype": "HD Ticket", "docname": name})
             frappe.db.delete("HD Ticket", {"name": name, "subject": self.key})
         frappe.db.commit()
         for name in self.tickets:
@@ -329,24 +330,16 @@ class TestTicketContextIntegratedPaths(TestCase):
                         frappe.db.delete(correspondence.AUDIT, {"correspondence": relation})
                         frappe.db.delete(correspondence.RELATIONSHIP, {"name": relation})
                 self.commit()
-                documents = self.fixture_documents
-                self.fixture_documents = [(dt, name) for dt, name in documents if dt not in authority_mutations._DOCTYPES]
-                try:
-                    super()._cleanup_committed()
-                finally:
-                    self.fixture_documents = documents
-                for doctype, name in documents:
-                    if doctype in authority_mutations._DOCTYPES and frappe.db.exists(doctype, name):
-                        authority_mutations.delete_authority_doc(
-                            doctype, name, ignore_permissions=True, delete_permanently=True,
-                        )
+                super()._cleanup_committed()
                 # ERPNext User and Employee fixture workflows can leave their
                 # generated Contacts behind after unlinking the deleted users.
-                for name in frappe.get_all("Contact", {"first_name": ("like", f"%{self.key}%")}, pluck="name"):
-                    authority_mutations.delete_authority_doc(
-                        "Contact", name, ignore_permissions=True, delete_permanently=True,
-                    )
-                frappe.db.delete(authority_state.DOCTYPE, {"scope_key": ("like", f"%{self.key}%")})
+                with patch("frappe.model.delete_doc.insert_feed"):
+                    for name in frappe.get_all("Contact", {"first_name": ("like", f"%{self.key}%")}, pluck="name"):
+                        authority_mutations.delete_authority_doc(
+                            "Contact", name, ignore_permissions=True, delete_permanently=True,
+                        )
+                with authority_state._authority_root():
+                    frappe.db.delete(authority_state.DOCTYPE, {"scope_key": ("like", f"%{self.key}%")})
                 frappe.db.delete("Deleted Document", {"data": ("like", f"%{self.key}%")})
                 self.commit()
 

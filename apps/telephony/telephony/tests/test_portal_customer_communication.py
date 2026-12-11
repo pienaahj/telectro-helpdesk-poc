@@ -70,8 +70,6 @@ class TestPortalCustomerCommunication(TestCase):
             pluck="parent",
             limit_page_length=0,
         ))):
-            if user == self.identity["raised_by"]:
-                continue
             account = frappe.db.get_value("User", user, ["enabled", "user_type"], as_dict=True)
             if not account or not account.enabled or account.user_type != "Website User":
                 continue
@@ -144,35 +142,25 @@ class TestPortalCustomerCommunication(TestCase):
             "parentfield": "roles",
             "role": role,
         }
-        index = frappe.db.get_value("Has Role", filters, "idx")
-
         def revoke():
-            frappe.db.delete("Has Role", filters)
+            row, = frappe.get_all("Has Role", filters=filters, fields=["*"])
+            frappe.db.delete("Has Role", {"name": row.name})
             frappe.db.commit()
+            return row
 
-        self._independent(revoke)
-        return index
+        return self._independent(revoke)
 
-    def _restore_role(self, user, role, index):
+    def _restore_role(self, row):
+        from frappe.model.base_document import BaseDocument
+
         frappe.set_user("Administrator")
         frappe.db.rollback()
-        filters = {
-            "parent": user,
-            "parenttype": "User",
-            "parentfield": "roles",
-            "role": role,
-        }
-        if not frappe.db.exists("Has Role", filters):
-            frappe.db.sql("""
-                INSERT INTO `tabHas Role`
-                    (name, parent, parenttype, parentfield, role, idx,
-                     creation, modified, owner, modified_by, docstatus)
-                VALUES (%s, %s, 'User', 'roles', %s, %s,
-                        NOW(), NOW(), 'Administrator', 'Administrator', 0)
-            """, (frappe.generate_hash(length=10), user, role, index or 0))
+        self.assertFalse(frappe.db.exists("Has Role", row.name))
+        BaseDocument.db_insert(frappe.get_doc({"doctype": "Has Role", **row}))
         frappe.db.commit()
-        frappe.clear_cache(user=user)
-        self.assertTrue(frappe.db.exists("Has Role", filters))
+        frappe.clear_cache(user=row.parent)
+        restored, = frappe.get_all("Has Role", filters={"name": row.name}, fields=["*"])
+        self.assertEqual(restored, row)
 
     def _relationship(self, ticket):
         name = frappe.db.get_value(RELATIONSHIP, {"ticket": ticket}, "name")
@@ -382,7 +370,7 @@ class TestPortalCustomerCommunication(TestCase):
         frappe.set_user(self.tech)
         self.assertIn("TELECTRO-POC Role - Tech", frappe.get_roles(self.tech))
 
-        index = self._revoke_role(self.tech, "TELECTRO-POC Role - Tech")
+        role_row = self._revoke_role(self.tech, "TELECTRO-POC Role - Tech")
         try:
             self.assertIn("TELECTRO-POC Role - Tech", frappe.get_roles(self.tech))
 
@@ -391,7 +379,7 @@ class TestPortalCustomerCommunication(TestCase):
 
             self._assert_no_publication(ticket)
         finally:
-            self._restore_role(self.tech, "TELECTRO-POC Role - Tech", index)
+            self._restore_role(role_row)
 
     def test_committed_requester_role_revocation_cannot_use_stale_cache(self):
         ticket = self._ticket("committed requester revocation")
@@ -400,7 +388,7 @@ class TestPortalCustomerCommunication(TestCase):
         self.assertIn("Customer", frappe.get_roles(requester))
         frappe.set_user(self.tech)
 
-        index = self._revoke_role(requester, "Customer")
+        role_row = self._revoke_role(requester, "Customer")
         try:
             self.assertIn("Customer", frappe.get_roles(requester))
 
@@ -409,7 +397,7 @@ class TestPortalCustomerCommunication(TestCase):
 
             self._assert_no_publication(ticket)
         finally:
-            self._restore_role(requester, "Customer", index)
+            self._restore_role(role_row)
 
     def test_authority_root_is_held_through_the_communication_write(self):
         ticket = self._ticket("root through publication")

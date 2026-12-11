@@ -5,11 +5,20 @@ from telephony.customer_communication_privacy import (
     classify_actor_roles,
 )
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import frappe
 
 class TestCustomerCommunicationPrivacy(unittest.TestCase):
+
+    def setUp(self):
+        # These cases exercise the native Email path, outside Portal publication.
+        def get_value(doctype, name, field):
+            self.assertEqual((doctype, field), ("HD Ticket", "custom_intake_method"))
+            self.assertIn(name, {"902", "941"})
+            return "Email"
+
+        self.enterContext(patch.object(frappe, "db", Mock(get_value=get_value)))
 
     def test_customer_requires_one_verified_relationship(self):
         self.assertEqual(

@@ -335,10 +335,9 @@ def prepare_fixtures(frappe):
     if not frappe.db.exists("Gender", {}):
         insert("Gender", "Synthetic", gender="Synthetic")
     insert("Company", "UCC Synthetic Company", company_name="UCC Synthetic Company", abbr="UCCS")
-    insert("Email Account", "Helpdesk", email_account_name="Helpdesk", email_id="helpdesk@example.invalid",
-           email_server="mail.example.invalid", enable_incoming=0, enable_outgoing=0, append_to="HD Ticket")
-    insert("Email Account", "Routing", email_account_name="Routing", email_id="routing@example.invalid",
-           email_server="mail.example.invalid", enable_incoming=0, enable_outgoing=0, append_to="HD Ticket")
+    for mailbox in ("Helpdesk", "Routing", "PABX"):
+        insert("Email Account", mailbox, email_account_name=mailbox, email_id=f"{mailbox.lower()}@example.invalid",
+               email_server="mail.example.invalid", enable_incoming=0, enable_outgoing=0, append_to="HD Ticket")
     for label in ("A", "B"):
         org = f"UCC Synthetic Customer {label}"
         email = f"ucc-customer-{label.lower()}@example.invalid"

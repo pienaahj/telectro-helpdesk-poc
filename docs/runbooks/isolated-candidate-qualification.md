@@ -359,8 +359,8 @@ requires an empty operational fixture baseline. The known native welcome
 Ticket, linked Helpdesk sample records and standard file folders are verified
 and preserved. The native welcome Communication is checked against its
 Ticket and the packaged sample before it enters the protected baseline.
-The launcher seeds disabled Helpdesk and Routing mailboxes on a fictional
-host, synthetic customer bridges, campuses, Partner, staff, team and
+The launcher seeds disabled Helpdesk, Routing and PABX mailboxes on a
+fictional host, synthetic customer bridges, campuses, Partner, staff, team and
 Company, and rebuilds the disposable Location tree.
 
 After provisioning, run from the host and retain stdout, stderr and the exit
