@@ -38,6 +38,7 @@ from telephony import managed_email_delivery as delivery, managed_imap_capture a
 from telephony.managed_email_queue import bulk_retry
 from telephony.jobs import pull_pilot_inboxes
 from telephony.managed_ticket_classification import _classification_preflight, eligible_destination
+from telephony.managed_ticket_access import search_legacy_helpdesk
 from telephony.managed_ticket_evidence import download_submission_attachment
 from telephony.realtime_ticket_authorization import require_ticket_realtime_access
 from telephony.telectro_claim import telectro_claim_ticket, telectro_handoff_ticket
@@ -1786,45 +1787,107 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         comm = self._receive(raw)
         return frappe.get_doc(PENDING_INTAKE, comm.reference_name).promoted_ticket
 
+    def _assert_managed_read(self, ticket):
+        self.assertEqual([str(name) for name in frappe.get_list(
+            "HD Ticket", filters={"name": ticket}, pluck="name",
+        )], [str(ticket)])
+        self.assertTrue(frappe.has_permission("HD Ticket", "read", doc=ticket))
+        self.assertEqual(str(customer_ticket_api_guard.get_one(ticket)["name"]), str(ticket))
+
+    def _assert_managed_search(self, ticket, users):
+        with TemporaryDirectory() as directory:
+            index = HelpdeskSearch()
+            index.db_path = str(Path(directory) / "helpdesk.db")
+            index._ensure_fts_table()
+            _index_documents(index, [index.prepare_document(frappe.get_doc("HD Ticket", ticket))])
+            with patch("helpdesk.search_sqlite.HelpdeskSearch", return_value=index):
+                for user, allowed in users:
+                    with self.subTest(search_user=user):
+                        frappe.set_user(user)
+                        result = helpdesk_search_api.search("recording")
+                        self.assertEqual(any(str(row["name"]) == str(ticket) for row in result["results"]), allowed)
+                        legacy = [{"title": "Tickets", "items": [{"name": ticket}]}]
+                        with patch("helpdesk.search.search", return_value=legacy):
+                            self.assertEqual(bool(search_legacy_helpdesk("recording")[0]["items"]), allowed)
+
+    def _assert_cannot_work_managed_ticket(self, ticket, user, eligible):
+        frappe.set_user(user)
+        self.assertEqual(telectro_claim_ticket(ticket), {"ok": 0, "reason": "not_authorized"})
+        self.assertFalse(frappe.has_permission("HD Ticket", "write", doc=ticket))
+        original, = frappe.get_all("HD Ticket", filters={"name": ticket}, fields=[
+            "subject", "agent_group", "custom_service_area", "_assign",
+        ])
+        for change in (
+            {"subject": "Unauthorized mutation"},
+            {"custom_service_area": "Routing", "agent_group": "Routing"},
+            {"_assign": json.dumps([user])},
+        ):
+            with self.subTest(change=change), self.assertRaises(frappe.PermissionError):
+                frappe.get_doc("HD Ticket", ticket).update(change).save()
+        self.assertEqual(telectro_handoff_ticket(ticket, eligible, "Unauthorized handoff"),
+                         {"ok": 0, "reason": "not_permitted"})
+        frappe.set_user("Administrator")
+        self.assertEqual(telectro_handoff_ticket(ticket, user, "Ineligible destination"),
+                         {"ok": 0, "reason": "destination_not_eligible"})
+        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, tuple(original), as_dict=True), original)
+        self.assertFalse(frappe.db.exists("ToDo", {
+            "reference_type": "HD Ticket", "reference_name": ticket, "status": "Open",
+        }))
+
     def test_fallback_list_and_detail_are_scoped_to_non_privileged_team_members(self):
+        """Both Technicians can read. The existing team restriction governs ownership."""
         eligible = self._technician("eligible", "Helpdesk Team")
         unrelated = self._technician("unrelated", "CCTV")
-        ticket = self._fallback_message()
+        ticket = str(self._fallback_message())
         self.assertEqual(frappe.db.get_value("HD Ticket", ticket, (
             "agent_group", "custom_service_area", "custom_contextual_assignment_hold",
         )), ("Helpdesk Team", "", 1))
-        for user, permitted in ((eligible, True), (unrelated, False)):
+        for user in (eligible, unrelated):
             with self.subTest(user=user):
                 frappe.set_user(user)
-                self.assertEqual(bool(frappe.get_list("HD Ticket", filters={"name": ticket}, pluck="name")), permitted)
-                self.assertEqual(frappe.has_permission("HD Ticket", "read", doc=ticket), permitted)
-                if permitted:
-                    self.assertEqual(str(customer_ticket_api_guard.get_one(ticket)["name"]), str(ticket))
-                else:
-                    with self.assertRaises(frappe.PermissionError):
-                        customer_ticket_api_guard.get_one(ticket)
+                self._assert_managed_read(ticket)
+        self._assert_managed_search(ticket, ((eligible, True), (unrelated, True)))
+        self._assert_cannot_work_managed_ticket(ticket, unrelated, eligible)
+
+        get_value = frappe.db.get_single_value
+
+        def restrict_native_team(doctype, fieldname, *args, **kwargs):
+            if (doctype, fieldname) == ("HD Settings", "restrict_tickets_by_agent_group"):
+                return 1
+            return get_value(doctype, fieldname, *args, **kwargs)
+
+        # The Managed Promotion hook must defer even when native policy denies.
+        frappe.set_user(unrelated)
+        with patch.object(frappe.db, "get_single_value", side_effect=restrict_native_team):
+            self.assertFalse(frappe.get_list("HD Ticket", filters={"name": ticket}, pluck="name"))
+            self.assertFalse(frappe.has_permission("HD Ticket", "read", doc=ticket))
+            with self.assertRaises(frappe.PermissionError):
+                customer_ticket_api_guard.get_one(ticket)
+
+    def _cover_cctv(self, technician):
+        coverage = frappe.get_doc({
+            "doctype": "TELECTRO Service Coverage", "enabled": 1, "coverage_scope": "Customer",
+            "customer": self.relationship.erp_customer, "service_area": "CCTV", "user": technician,
+            "coverage_role": "Eligible",
+        }).insert()
+        self.fixture_documents.insert(0, (coverage.doctype, coverage.name))
 
     def test_classified_coverage_restricts_team_members_consistently(self):
         eligible = self._technician("covered", "CCTV")
         other = self._technician("not-covered", "CCTV")
-        coverage = frappe.get_doc({
-            "doctype": "TELECTRO Service Coverage", "enabled": 1, "coverage_scope": "Customer",
-            "customer": self.relationship.erp_customer, "service_area": "CCTV", "user": eligible,
-            "coverage_role": "Eligible",
-        }).insert()
-        self.fixture_documents.insert(0, (coverage.doctype, coverage.name))
+        self._cover_cctv(eligible)
         _, raw = self._message()
         name = self._receive(raw).reference_name
-        ticket = frappe.db.get_value(PENDING_INTAKE, name, "promoted_ticket")
-        for user, permitted in ((eligible, True), (other, False)):
+        ticket = str(frappe.db.get_value(PENDING_INTAKE, name, "promoted_ticket"))
+        for user in (eligible, other):
             frappe.set_user(user)
-            self.assertEqual(bool(frappe.get_list("HD Ticket", filters={"name": ticket}, pluck="name")), permitted)
-            self.assertEqual(frappe.has_permission("HD Ticket", "read", doc=ticket), permitted)
+            self._assert_managed_read(ticket)
+        self._assert_managed_search(ticket, ((eligible, True), (other, True)))
+        self._assert_cannot_work_managed_ticket(ticket, other, eligible)
         with (
             patch.dict(frappe.conf, {"telectro_assignment_history_capture": 0}),
             patch.object(frappe.db, "commit") as completion,
         ):
-            self.assertEqual(telectro_claim_ticket(ticket), {"ok": 0, "reason": "not_authorized"})
             frappe.set_user(eligible)
             self.assertEqual(telectro_claim_ticket(ticket)["assigned_to"], eligible)
             completion.assert_called_once()
@@ -2209,6 +2272,8 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
     def test_ticket_activity_and_download_scope_preserve_private_original_evidence(self):
         authorized = self._technician("evidence", "CCTV")
         unrelated = self._technician("no-evidence", "Helpdesk Team")
+        uncovered = self._technician("no-coverage-evidence", "CCTV")
+        self._cover_cctv(authorized)
         customer = self._external_user("Customer", self.sender)
         partner = self._external_user("TELECTRO-POC Role - Partner", f"partner-{self.sender}")
         contact = frappe.get_doc("Contact", self.relationship.contact)
@@ -2275,28 +2340,44 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             with self.assertRaises(frappe.PermissionError):
                 download_submission_attachment(ticket, disallowed_file.name)
 
-        for outsider in (unrelated, customer, partner, "Guest"):
-            frappe.set_user(outsider)
-            with self.assertRaises(frappe.PermissionError):
-                download_submission_attachment(ticket, files[0].name)
-            with self.assertRaises(frappe.PermissionError):
-                require_ticket_realtime_access(ticket, "native_doc")
-            if outsider == customer:
-                self.assertTrue(require_ticket_realtime_access(ticket, "helpdesk_ticket"))
-                detail = customer_ticket_api_guard.get_one(ticket, is_customer_portal=True)
-                self.assertNotIn("managed_submission", detail)
-                activities = customer_ticket_api_guard.get_ticket_activities(ticket)
-                self.assertNotIn("managed_submission", activities)
-                self.assertEqual([row["name"] for row in activities["communications"]], [customer_message.name])
-            else:
+        for outsider in (unrelated, uncovered, customer, partner, "Guest"):
+            with self.subTest(outsider=outsider):
+                frappe.set_user(outsider)
                 with self.assertRaises(frappe.PermissionError):
-                    require_ticket_realtime_access(ticket, "helpdesk_ticket")
+                    download_submission_attachment(ticket, files[0].name)
+                if outsider in (unrelated, uncovered, customer):
+                    self.assertTrue(require_ticket_realtime_access(ticket, "helpdesk_ticket"))
+                    detail = customer_ticket_api_guard.get_one(ticket)
+                    self.assertNotIn("managed_submission", detail)
+                    activities = customer_ticket_api_guard.get_ticket_activities(ticket)
+                    self.assertNotIn("managed_submission", activities)
+                    self.assertNotIn(original.name, [row["name"] for row in activities["communications"]])
+                else:
+                    with self.assertRaises(frappe.PermissionError):
+                        require_ticket_realtime_access(ticket, "helpdesk_ticket")
+                if outsider in (unrelated, uncovered):
+                    self.assertTrue(require_ticket_realtime_access(ticket, "native_doc"))
+                    for doctype, name in (
+                        (PENDING_INTAKE, pending.name), (RECEIPT, receipt),
+                        ("Communication", original.name), ("File", files[0].name),
+                    ):
+                        self.assertFalse(frappe.has_permission(doctype, "read", doc=name))
+                else:
+                    with self.assertRaises(frappe.PermissionError):
+                        require_ticket_realtime_access(ticket, "native_doc")
+                if outsider == customer:
+                    self.assertEqual([row["name"] for row in activities["communications"]], [customer_message.name])
         self.assertEqual(frappe.db.get_value("Communication", original.name, "reference_name"), pending.name)
         self.assertEqual(frappe.db.get_value("File", files[0].name, "attached_to_name"), original.name)
 
     def test_historical_anchors_current_authority_and_managed_search(self):
         owner = self._technician("reply-owner", "CCTV")
         unrelated = self._technician("reply-unrelated", "Helpdesk Team")
+        disabled = self._technician("reply-disabled", "CCTV")
+        mixed = self._technician("reply-mixed", "CCTV")
+        frappe.db.set_value("User", disabled, "enabled", 0)
+        frappe.get_doc("User", mixed).append("roles", {"role": "TELECTRO-POC Role - Partner"}).db_insert()
+        frappe.clear_cache(user=mixed)
         ticket, pending, original, correction, original_id, correction_id = self._evidence_ticket()
         frappe.set_user(owner)
         with patch.object(frappe.db, "commit"):
@@ -2352,17 +2433,13 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         self.assertNotEqual(denied.reference_name, pending.name)
         self.assertEqual(self._assert_transfer_state(ticket, owner, "CCTV", "CCTV"), before)
 
-        with TemporaryDirectory() as directory:
-            index = HelpdeskSearch()
-            index.db_path = str(Path(directory) / "helpdesk.db")
-            index._ensure_fts_table()
-            self.assertIsNone(index.prepare_document(frappe.get_doc("Communication", first.name)))
-            _index_documents(index, [index.prepare_document(frappe.get_doc("HD Ticket", ticket))])
-            with patch("helpdesk.search_sqlite.HelpdeskSearch", return_value=index):
-                for user, allowed in ((owner, True), (unrelated, False)):
-                    frappe.set_user(user)
-                    result = helpdesk_search_api.search("recording")
-                    self.assertEqual(any(str(row["name"]) == ticket for row in result["results"]), allowed)
+        index = HelpdeskSearch()
+        self.assertIsNone(index.prepare_document(frappe.get_doc("Communication", first.name)))
+        self._assert_managed_search(ticket, ((owner, True), (unrelated, True), (disabled, False), (mixed, False)))
+        for user in (disabled, mixed):
+            frappe.set_user(user)
+            self.assertFalse(frappe.get_list("HD Ticket", filters={"name": ticket}, pluck="name"))
+            self.assertFalse(frappe.has_permission("HD Ticket", "read", doc=ticket))
 
 
     def test_managed_reply_rejects_wrong_parent_type_identity_and_conflicting_anchors(self):

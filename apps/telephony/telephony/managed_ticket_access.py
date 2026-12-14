@@ -1,4 +1,4 @@
-"""Team and contextual coverage for promoted structured-email Tickets."""
+"""Read and operational access for promoted structured-email Tickets."""
 
 import frappe
 
@@ -37,57 +37,37 @@ def technician_eligible(ticket, user, *, for_update=False):
     return not coverage or any(row.user == user for row in coverage)
 
 
+def _has_managed_working_scope(ticket, user, actor=None):
+    if actor is None:
+        actor = _actor(user)
+    return actor == "intervention" or (
+        actor == "technician" and technician_eligible(ticket, user)
+    )
+
+
 def managed_ticket_has_permission(doc, ptype=None, user=None, debug=False):
     """Additional denial only. Helpdesk and DocPerm retain their existing checks."""
     if not is_managed_ticket(doc):
         return None
     user = user or frappe.session.user
     actor = _actor(user)
-    if actor in {"intervention", "customer"}:
+    if actor == "customer" or (actor == "technician" and ptype == "read"):
         return None
-    if actor == "technician" and technician_eligible(doc, user):
+    if _has_managed_working_scope(doc, user, actor):
         return None
     return False
 
 
 def managed_ticket_query(user=None):
     user = user or frappe.session.user
-    actor = _actor(user)
-    if actor in {"intervention", "customer"}:
+    if _actor(user) in {"intervention", "customer", "technician"}:
         return None
-    ticket = "`tabHD Ticket`"
-    unmanaged = f"""NOT EXISTS (
+    return """NOT EXISTS (
         SELECT 1 FROM `tabTELECTRO Pending Email Intake` p
-        WHERE p.promoted_ticket = CAST({ticket}.name AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci
+        WHERE p.promoted_ticket = CAST(`tabHD Ticket`.name AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci
             AND p.processing_state = 'Promoted'
     )"""
-    if actor != "technician":
-        return unmanaged
-    employee = frappe.db.escape(user)
-    return f"""({unmanaged} OR (
-        EXISTS (
-            SELECT 1 FROM `tabHD Team Member` member
-            WHERE member.parent = {ticket}.agent_group
-              AND member.parenttype = 'HD Team' AND member.user = {employee}
-        )
-        AND COALESCE((
-            SELECT coverage.user = {employee}
-            FROM `tabTELECTRO Service Coverage` coverage
-            WHERE coverage.enabled = 1
-              AND coverage.service_area = {ticket}.custom_service_area
-              AND COALESCE({ticket}.custom_service_area, '') != ''
-              AND (
-                    (coverage.coverage_scope = 'Customer/Campus'
-                        AND coverage.customer = {ticket}.custom_customer AND coverage.campus = {ticket}.custom_site_group)
-                 OR (coverage.coverage_scope = 'Campus' AND coverage.campus = {ticket}.custom_site_group)
-                 OR (coverage.coverage_scope = 'Customer' AND coverage.customer = {ticket}.custom_customer)
-                 OR coverage.coverage_scope = 'Default'
-              )
-            ORDER BY FIELD(coverage.coverage_scope, 'Customer/Campus', 'Campus', 'Customer', 'Default'),
-                     (coverage.user = {employee}) DESC
-            LIMIT 1
-        ), 1)
-    ))"""
+
 
 @frappe.whitelist()
 def search_legacy_helpdesk(query, only_articles=False, qtype="and"):
