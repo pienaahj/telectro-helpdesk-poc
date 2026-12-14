@@ -1,6 +1,7 @@
 """Authenticated follow-up integration against synthetic, isolated DEV records."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -1342,6 +1343,21 @@ class TestCustomerTicketFollowup(TestCase):
         tech_columns, tech_row = self._war_room_exception(ticket, wrong_team)
         self.assertNotIn("reopening_exception", tech_columns)
         self.assertNotIn("reopening_exception", tech_row)
+
+        # Ticket timestamps use the Frappe site-local clock.
+        # Exercise actual report SQL at the urgency boundaries.
+        for minutes in (0, 59, 60, 239, 240):
+            with self.subTest(idle_minutes=minutes):
+                report_now = tech_row.modified + timedelta(minutes=minutes)
+
+                with patch.object(
+                    war_room, "now_datetime", return_value=report_now,
+                ) as clock:
+                    _, row = self._war_room_exception(ticket, wrong_team)
+
+                clock.assert_called_once_with()
+                self.assertIsNotNone(row)
+                self.assertEqual(row.idle_minutes, minutes)
 
     def test_reopening_empty_pool_marker_without_escalation_is_immutable(self):
         ticket = self._pool_ticket()

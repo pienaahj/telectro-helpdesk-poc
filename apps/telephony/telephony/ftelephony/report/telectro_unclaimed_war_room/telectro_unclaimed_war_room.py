@@ -1,6 +1,7 @@
 import frappe
 from frappe import _
 from frappe.permissions import has_permission
+from frappe.utils import now_datetime
 
 from telephony.customer_communication_privacy import (
     classify_actor_roles,
@@ -129,7 +130,7 @@ def execute(filters=None):
             TIMESTAMPDIFF(
                 MINUTE,
                 ticket.modified,
-                NOW()
+                %s
             ) AS idle_minutes,
             ticket.modified,
             ticket.creation,
@@ -157,13 +158,9 @@ def execute(filters=None):
                 AND assignment.reference_name = ticket.name
                 AND assignment.status = 'Open'
           )
-        ORDER BY TIMESTAMPDIFF(
-            MINUTE,
-            ticket.modified,
-            NOW()
-        ) DESC
+        ORDER BY idle_minutes DESC
         """,
-        (int(can_review_exceptions),),
+        (now_datetime(), int(can_review_exceptions)),
         as_dict=True,
     )
 
