@@ -11,6 +11,7 @@ HELPER="${ROOT_DIR}/bin/release-runtime-validate.sh"
 
 KNOWN_RELEASE_ID="20260814-b946cbf"
 KNOWN_IMAGE_TAG="telectro/erpnext-runtime:prod-${KNOWN_RELEASE_ID}"
+KNOWN_IMAGE_ID="sha256:c405f1267b71728891810722d627c7e6cf14126609b44f5285fb729161f1c3aa"
 
 KNOWN_EMBEDDED_PATH="apps/telephony/telephony/telectro_assign_sync.py"
 KNOWN_EMBEDDED_SHA256="146ebd7b061d5a2b6436c31deb9283048b28128857cf7288bbb23d7d9b5300d6"
@@ -164,6 +165,9 @@ printf 'KNOWN_GOOD_IDENTITY_STATUS=%s\n' "$STATUS"
 
 [ "$STATUS" -eq 0 ] ||
   fail "known-good candidate identity returned ${STATUS}"
+
+cmp -s "${VALIDATION_LOG}.transcript" <(printf '%s\n' "$OUTPUT") ||
+  fail "complete helper output was not retained beside the semantic log"
 
 grep -F \
   "IMAGE_TAG=${KNOWN_IMAGE_TAG}" \
@@ -735,16 +739,24 @@ test -f "$MOCK_RUN_ARGS" ||
   fail "isolated candidate container was not invoked"
 
 grep -F \
-  'run --rm --platform linux/amd64 --entrypoint bash' \
+  'run --rm --platform linux/amd64 --network none --pull never --entrypoint bash' \
   "$MOCK_RUN_ARGS" \
   >/dev/null ||
   fail "candidate validation did not use isolated linux/amd64 container"
 
 grep -F \
-  "$KNOWN_IMAGE_TAG" \
+  " $KNOWN_IMAGE_ID -s" \
   "$MOCK_RUN_ARGS" \
   >/dev/null ||
-  fail "candidate validation container did not use expected image"
+  fail "candidate validation container did not use the inspected image ID"
+
+if grep -Fq "$KNOWN_IMAGE_TAG" "$MOCK_RUN_ARGS"
+then
+  fail "candidate validation container used the descriptive image tag"
+fi
+
+cmp -s "${SEMANTIC_FAILURE_LOG}.transcript" <(printf '%s\n' "$SEMANTIC_FAILURE_OUTPUT") ||
+  fail "complete failure transcript was not retained beside the semantic log"
 
 printf '%s\n' 'WRONG_CANDIDATE_OS_REJECTED=PASS'
 printf '%s\n' 'WRONG_OS_PLATFORM_MARKER_SUPPRESSED=PASS'

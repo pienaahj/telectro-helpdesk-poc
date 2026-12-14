@@ -20,6 +20,29 @@ SEMANTIC_VALIDATOR="${SEMANTIC_VALIDATOR:-}"
 [ -n "$RELEASE_ID" ] ||
   fail "RELEASE_ID is required"
 
+case "$RELEASE_ID" in
+  [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+    ;;
+  *)
+    fail "RELEASE_ID must use YYYYMMDD-<7 lowercase hex> format"
+    ;;
+esac
+
+VALIDATION_LOG="${VALIDATION_LOG:-/tmp/telectro-runtime-validation-${RELEASE_ID}.log}"
+VALIDATION_TRANSCRIPT="${VALIDATION_LOG}.transcript"
+
+[ -d "$(dirname "$VALIDATION_LOG")" ] ||
+  fail "VALIDATION_LOG parent does not exist: $(dirname "$VALIDATION_LOG")"
+
+[ ! -e "$VALIDATION_LOG" ] ||
+  fail "VALIDATION_LOG already exists: $VALIDATION_LOG"
+
+(umask 077; set -o noclobber; : >"$VALIDATION_TRANSCRIPT") ||
+  fail "could not create validation transcript: $VALIDATION_TRANSCRIPT"
+
+(
+printf 'VALIDATION_TRANSCRIPT=%s\n' "$VALIDATION_TRANSCRIPT"
+
 [ -n "$EXPECTED_FRAPPE_VERSION" ] ||
   fail "EXPECTED_FRAPPE_VERSION is required"
 
@@ -88,14 +111,6 @@ SEMANTIC_VALIDATOR_DIR="$(
 SEMANTIC_VALIDATOR_ABS="${SEMANTIC_VALIDATOR_DIR}/$(basename "$SEMANTIC_VALIDATOR")"
 SEMANTIC_VALIDATOR_CONTAINER='/tmp/telectro-semantic-validator.sh'
 
-case "$RELEASE_ID" in
-  [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
-    ;;
-  *)
-    fail "RELEASE_ID must use YYYYMMDD-<7 lowercase hex> format"
-    ;;
-esac
-
 if [ -x "$DOCKER_BIN" ]; then
   :
 elif command -v "$DOCKER_BIN" >/dev/null 2>&1; then
@@ -105,7 +120,6 @@ else
 fi
 
 IMAGE_TAG="telectro/erpnext-runtime:prod-${RELEASE_ID}"
-VALIDATION_LOG="${VALIDATION_LOG:-/tmp/telectro-runtime-validation-${RELEASE_ID}.log}"
 
 printf '%s\n' '=== Phase 5 — candidate image identity ==='
 
@@ -152,23 +166,17 @@ printf 'VALIDATION_LOG=%s\n' "$VALIDATION_LOG"
 
 printf '%s\n' 'CANDIDATE_RUNTIME_PLATFORM_OK=YES'
 
-VALIDATION_LOG_DIR="$(dirname "$VALIDATION_LOG")"
-
-[ -d "$VALIDATION_LOG_DIR" ] ||
-  fail "VALIDATION_LOG parent does not exist: $VALIDATION_LOG_DIR"
-
-[ ! -e "$VALIDATION_LOG" ] ||
-  fail "VALIDATION_LOG already exists: $VALIDATION_LOG"
-
 run_candidate_runtime_validation() {
   "$DOCKER_BIN" run \
     --rm \
     --platform linux/amd64 \
+    --network none \
+    --pull never \
     --entrypoint bash \
     --interactive \
     --env "EMBEDDED_CHANGE_PATH=$EMBEDDED_CHANGE_PATH" \
     --volume "${SEMANTIC_VALIDATOR_ABS}:${SEMANTIC_VALIDATOR_CONTAINER}:ro" \
-    "$IMAGE_TAG" \
+    "$IMAGE_ID" \
     -s <<'COMMAND'
 set -euo pipefail
 
@@ -335,3 +343,4 @@ printf 'EMBEDDED_SOURCE_SHA256=%s\n' "$EMBEDDED_SOURCE_SHA256"
 printf '%s\n' 'CANDIDATE_EMBEDDED_CHANGE_OK=YES'
 printf '%s\n' 'CANDIDATE_SEMANTIC_VALIDATION_OK=YES'
 printf '%s\n' 'CANDIDATE_RUNTIME_VALIDATION_OK=YES'
+) 2>&1 | tee -a "$VALIDATION_TRANSCRIPT"

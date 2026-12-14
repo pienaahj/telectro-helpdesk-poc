@@ -316,7 +316,7 @@ transition.
 Do not perform destructive schema manipulation in
 canonical DEV or production for negative-path testing.
 
-### 7.5 UCC and Structured Email Intake release validators
+### 7.5 UCC, Structured Email Intake and Reporting release validators
 
 Use the Phase 5 procedure in the production runbook for the offline
 candidate proofs. For the database regressions, use the established
@@ -379,6 +379,44 @@ Use `--source-overlay` only for an explicitly identified source-overlay
 qualification. Record the pinned base image and all overlay hashes.
 For release acceptance use the immutable candidate with no app-source
 bindings. Use the production runbook for the required log markers.
+
+For Reporting, provision a separate fresh migrated `frontend` site using the
+same infrastructure and immutable image ID. Keep Time Booking dormant and
+commercial activation settings unset or off. Before any seed mutation, the
+launcher checks ownership and isolation and the validator checks the site
+configuration, installed Reporting contract and dormant access. Run from
+the host and retain the transcript and exit status:
+
+```bash
+python3 bin/release-validators/validate-isolated-site.py reporting \
+  --project "$QUALIFICATION_PROJECT" --site frontend \
+  --runtime-id "$QUALIFICATION_RUNTIME_IMAGE_ID" \
+  --db-id "$QUALIFICATION_DB_IMAGE_ID" --redis-id "$QUALIFICATION_REDIS_IMAGE_ID" \
+  --staging "$QUALIFICATION_STAGING"
+```
+
+The shared seed creates `ucc-technician@example.invalid` and `UCC Synthetic
+Company`. The Reporting seed adds the linked active Employee, `UCC Reporting
+Technician`, and the fictional `Boschendal` HD Customer. It adds
+`ucc-reporting-supervisor@example.invalid` with the packaged Agent, Support
+Team and Supervisor Governance roles. It verifies the Technician identity,
+unused grant scope, Supervisor HD Customer read and Timesheet read denial
+before committing the seed for the two test processes.
+
+Require zero exit status,
+`PHASE2_REPORTING_CONTAINMENT_PACKAGED_CONTRACT=PASS`,
+`PHASE2_REPORTING_CONTAINMENT_ACCESS_PATHS=PASS`,
+`PHASE2_REPORTING_CONTAINMENT_OFFLINE_TESTS=57`, and
+`PHASE2_REPORTING_CONTAINMENT_SEMANTIC_VALIDATION=PASS`. Also require
+`RELEASE_ISOLATED_INFRASTRUCTURE=PASS`,
+`RELEASE_ISOLATED_SITE_PREFLIGHT=PASS`,
+`PHASE2_REPORTING_CONTAINMENT_INSTALLED_CONTRACT=PASS`,
+`RELEASE_ISOLATED_SYNTHETIC_FIXTURES=PASS`,
+`REPORTING_SYNTHETIC_READER_WITHOUT_TIMESHEET_ACCESS=PASS`,
+`PHASE2_REPORTING_CONTAINMENT_SITE_TESTS=2` and
+`PHASE2_REPORTING_CONTAINMENT_SITE_VALIDATION=PASS`. Keep the separate
+Phase 5 offline invocation and its evidence. Follow Section 9 for
+owned-resource cleanup after evidence capture.
 
 Qualify a clean installation and two upgrade migration passes from the
 reviewed predecessor. In the synthetic upgrade migration proof, record

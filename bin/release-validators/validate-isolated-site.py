@@ -25,6 +25,7 @@ DATA_VOLUMES = {
 VALIDATORS = {
     "ucc": "validate-ucc-correspondence.sh",
     "intake": "validate-structured-email-intake.sh",
+    "reporting": "validate-phase2-reporting-containment.sh",
 }
 
 
@@ -136,6 +137,7 @@ def inspect_resources(args):
     return {
         "project": project,
         "site": args.site,
+        "validator": args.validator,
         "hostname": bench["Config"]["Hostname"],
         "site_host": f"{project}.invalid",
         "network": network["Id"],
@@ -145,11 +147,13 @@ def inspect_resources(args):
     }
 
 
-def check_site_configuration(frappe, site):
+def check_site_configuration(frappe, site, *, validator=None):
     """Reconcile Docker observations with the site before connecting to MariaDB."""
     evidence = json.loads(os.environ.get(EVIDENCE, "{}"))
     require(evidence.get("hostname") == socket.gethostname() and evidence.get("site") == site,
             "Run through the host Docker inspection helper for this container and site")
+    if validator is not None:
+        require(evidence.get("validator") == validator, f"Expected isolated {validator} launcher evidence")
     require(site == "frontend" or re.fullmatch(r"[a-z0-9][a-z0-9-]*\.invalid", site),
             "Expected frontend or a synthetic .invalid site")
     site_dirs = sorted(path.parent.name for path in Path(".").glob("*/site_config.json")
@@ -292,7 +296,7 @@ def check_install_fixture_baseline(frappe):
                     f"Unexpected baseline {doctype}")
 
 
-def prepare_fixtures(frappe):
+def prepare_fixtures(frappe, *, reporting=False):
     """Seed synthetic fixture identities once, after preflight, on a fresh site."""
     from frappe.model.base_document import BaseDocument
     from frappe.utils.nestedset import rebuild_tree
@@ -330,6 +334,15 @@ def prepare_fixtures(frappe):
             insert("Has Role", f"{email}/{role}", parent=email, parenttype="User",
                    parentfield="roles", role=role)
 
+    def commit_and_verify():
+        frappe.db.commit()
+        for doctype, name, fields in seeded:
+            record = frappe.db.get_value(doctype, name, list(fields), as_dict=True)
+            require(record and all(record[key] == val for key, val in fields.items()),
+                    f"Synthetic fixture failed its committed readback: {doctype} {name}")
+        frappe.db.rollback()
+        seeded.clear()
+
     seed_or_verify("Location", "Pilot Sites", location_name="Pilot Sites", is_group=1)
     seed_or_verify("HD Team", "CCTV", team_name="CCTV")
     if not frappe.db.exists("Gender", {}):
@@ -364,13 +377,35 @@ def prepare_fixtures(frappe):
     insert("TELECTRO Partner Member", "ucc-synthetic-member", parent=partner, parenttype="TELECTRO Partner",
            parentfield="members", user=creator, enabled=1)
     rebuild_tree("Location", "parent_location")
-    frappe.db.commit()
-    for doctype, name, fields in seeded:
-        record = frappe.db.get_value(doctype, name, list(fields), as_dict=True)
-        require(record and all(record[key] == val for key, val in fields.items()),
-                f"Synthetic fixture failed its committed readback: {doctype} {name}")
-    frappe.db.rollback()
+    commit_and_verify()
     print("RELEASE_ISOLATED_SYNTHETIC_FIXTURES=PASS", flush=True)
+
+    if reporting:
+        from telephony import supervisor_reporting_grant as grants
+
+        supervisor = "ucc-reporting-supervisor@example.invalid"
+        employee = "UCC Reporting Technician"
+        company = "UCC Synthetic Company"
+        customer = "Boschendal"
+        user(supervisor, "Synthetic Reporting Supervisor", "System User",
+             "Agent", "Support Team", grants.SUPERVISOR_ROLE)
+        insert("Employee", employee, employee_name="Synthetic Reporting Technician",
+               status="Active", user_id=tech, company=company)
+        insert("HD Customer", customer, customer_name=customer)
+        frappe.clear_cache(user=supervisor)
+        grants._require_supervisor(supervisor)
+        identity = grants._resolve_technician_identity(tech)
+        require((identity.user, identity.employee, identity.company) == (tech, employee, company),
+                "Synthetic Reporting Technician identity did not resolve")
+        require(not frappe.db.exists(grants.DOCTYPE, {
+            "supervisor_user": supervisor, "employee": employee, "company": company,
+        }), "Synthetic Reporting grant scope must be unused")
+        require(frappe.has_permission("HD Customer", "read", doc=customer, user=supervisor),
+                "Synthetic Reporting Supervisor must be able to read the HD Customer")
+        require(not frappe.has_permission("Timesheet", "read", user=supervisor),
+                "Synthetic Reporting Supervisor must not have Timesheet read access")
+        commit_and_verify()
+        print("REPORTING_SYNTHETIC_READER_WITHOUT_TIMESHEET_ACCESS=PASS", flush=True)
 
 
 def main():

@@ -1582,7 +1582,7 @@ EXPECTED_EMBEDDED_SHA256
 SEMANTIC_VALIDATOR
 ```
 
-The helper derives the immutable image tag:
+The helper derives the release image tag:
 
 ```text
 telectro/erpnext-runtime:prod-<release-id>
@@ -1940,21 +1940,37 @@ with `PHASE2_REPORTING_CONTAINMENT_PACKAGED_CONTRACT=PASS`,
 `PHASE2_REPORTING_CONTAINMENT_SEMANTIC_VALIDATION=PASS` and
 `CANDIDATE_RUNTIME_VALIDATION_OK=YES`.
 
-After the separately approved isolated installation and migration, run the
-same validator with `--isolated-site` in that candidate image. Use a disposable
-MariaDB site named `frontend`, with workers stopped, scheduler paused, Time
-Booking dormant and commercial activation settings unset or off. The
-native cases require fictional Technician and Supervisor identities, a
-fictional `Boschendal` HD Customer and an unused eligible grant scope.
-Use the packaged Agent, Support Team and Supervisor Governance roles
-for the synthetic Supervisor. Verify that this user can read the
-synthetic HD Customer and has no Timesheet read access before the
-parity test. Retain
-`PHASE2_REPORTING_CONTAINMENT_INSTALLED_CONTRACT=PASS`,
-`PHASE2_REPORTING_CONTAINMENT_SITE_TESTS=2` and
-`PHASE2_REPORTING_CONTAINMENT_SITE_VALIDATION=PASS`. These cases exercise the
-native Report and CSV/XLSX paths, saved variants, prepared-report prevention
-and concurrent grant uniqueness. Any skipped case blocks site validation.
+After the separately approved isolated installation and migration, run
+`validate-isolated-site.py reporting` on a fresh disposable MariaDB site named
+`frontend`, using the same immutable image ID as Phase 5. Follow the pinned
+project setup and exact launcher invocation in the
+[Isolated Candidate Qualification Runbook](isolated-candidate-qualification.md#75-ucc-structured-email-intake-and-reporting-release-validators).
+Keep workers stopped, the scheduler paused, email muted, Time Booking dormant,
+and commercial activation settings unset or off.
+
+After the launcher verifies isolation and the validator checks installed
+state, the shared fixture and Reporting seed create the fictional Technician,
+Employee, Supervisor and `Boschendal` HD Customer. The Supervisor uses the
+packaged Agent, Support Team and Supervisor Governance roles. The seed checks
+the Technician identity, an unused grant scope, native HD Customer read
+and Timesheet read denial before the native tests.
+
+Require zero exit status, the Reporting offline markers above except for the
+Phase 5 aggregate, and these standalone site markers:
+
+```text
+RELEASE_ISOLATED_INFRASTRUCTURE=PASS
+RELEASE_ISOLATED_SITE_PREFLIGHT=PASS
+PHASE2_REPORTING_CONTAINMENT_INSTALLED_CONTRACT=PASS
+RELEASE_ISOLATED_SYNTHETIC_FIXTURES=PASS
+REPORTING_SYNTHETIC_READER_WITHOUT_TIMESHEET_ACCESS=PASS
+PHASE2_REPORTING_CONTAINMENT_SITE_TESTS=2
+PHASE2_REPORTING_CONTAINMENT_SITE_VALIDATION=PASS
+```
+
+These cases exercise native Report and CSV/XLSX paths, saved variants,
+prepared-report prevention and concurrent grant uniqueness. Any skipped case
+blocks site validation.
 
 Keep the Phase 5 site and image logs with the candidate evidence. The
 production runbook's site-aware and browser gates and the separately governed
@@ -2011,7 +2027,7 @@ By default the helper writes:
 
 `VALIDATION_LOG` may be supplied explicitly when a unique retained log path is required.
 
-The helper rejects reuse of an existing validation log.
+The helper retains its full stdout and stderr in `${VALIDATION_LOG}.transcript` alongside the container log. Keep both files for each invocation. The helper rejects reuse of either file.
 
 A failed candidate-container validation retains its log and reports the container exit status. Success markers must not be inferred merely from evidence text that was emitted before a later failure.
 
@@ -2040,11 +2056,15 @@ Platform rejection occurs before candidate runtime validation and must not creat
 
 ### Isolated candidate-container proof
 
-Runtime validation executes in an isolated disposable container using:
+Runtime validation executes the inspected local image ID in a disposable
+container. The tag is retained in the transcript as release evidence. The
+offline container uses:
 
 ```text
 --rm
 --platform linux/amd64
+--network none
+--pull never
 ```
 
 The validation proves:
