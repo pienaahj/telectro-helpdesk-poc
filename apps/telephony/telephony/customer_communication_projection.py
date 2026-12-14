@@ -18,6 +18,8 @@ PUBLIC_COMMUNICATION_FIELDS = (
 def project_customer_activities(
     activities,
     visible_communication_names,
+    *,
+    attachment_routes=None,
 ):
     """Return only approved Customer conversation information."""
 
@@ -53,8 +55,7 @@ def project_customer_activities(
         # Native Helpdesk retrieves attachments associated with
         # each Communication from the File table.
         #
-        # Expose only identifiers and display names. Never expose
-        # private storage URLs or other internal File metadata.
+        # Project only the server-selected download route and safe display metadata.
         safe_attachments = []
 
         for attachment in original.get("attachments") or []:
@@ -72,12 +73,13 @@ def project_customer_activities(
             ):
                 continue
 
-            safe_attachments.append(
-                {
-                    "file_id": file_id,
-                    "file_name": file_name,
-                }
-            )
+            item = {"file_id": file_id, "file_name": file_name}
+            if attachment_routes is not None:
+                url = attachment_routes.get((name, file_id))
+                if not url:
+                    continue
+                item["download_url"] = url
+            safe_attachments.append(item)
 
         public["attachments"] = safe_attachments
 

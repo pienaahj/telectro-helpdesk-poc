@@ -505,7 +505,13 @@ class TestPortalCustomerCommunication(TestCase):
         self.assertEqual([row["file_name"] for row in attachments], [selected.file_name])
 
         frappe.local.response = frappe._dict()
-        resolution.download_customer_completion_evidence(ticket, file_id=linked.name)
+        from urllib.parse import parse_qs, urlsplit
+
+        projected = urlsplit(attachments[0]["download_url"])
+        self.assertEqual(projected.path, "/api/method/telephony.customer_ticket_resolution.download_customer_completion_evidence")
+        parameters = {key: values[0] for key, values in parse_qs(projected.query).items()}
+        self.assertEqual(parameters, {"ticket_name": ticket, "file_id": linked.name})
+        frappe.get_attr(projected.path.rsplit("/", 1)[1])(**parameters)
         self.assertEqual(frappe.local.response.filecontent, "Synthetic selected evidence")
 
         with self.assertRaises((frappe.PermissionError, frappe.ValidationError)):

@@ -268,6 +268,11 @@ def classify_new_customer_communication(doc, method=None):
     from the authenticated session and saved ticket identity.
     """
 
+    from telephony.customer_ticket_followup import ATTACHMENT_MANIFEST_FIELD, classify_followup_communication
+
+    if doc.get(ATTACHMENT_MANIFEST_FIELD) is not None:
+        frappe.throw("Customer follow-up attachment evidence cannot be supplied directly.", frappe.PermissionError)
+
     supplied_audience = str(
         doc.get("custom_telectro_audience") or ""
     ).strip()
@@ -311,8 +316,6 @@ def classify_new_customer_communication(doc, method=None):
 
         doc.custom_telectro_audience = "Customer"
         return
-
-    from telephony.customer_ticket_followup import classify_followup_communication
 
     if classify_followup_communication(doc):
         return
@@ -419,10 +422,15 @@ def validate_communication_audience_integrity(doc, method=None):
     explicitly authorised workflow.
     """
 
+    from telephony.customer_ticket_followup import ATTACHMENT_MANIFEST_FIELD
+
     previous = doc.get_doc_before_save()
 
     if previous is None:
         return
+
+    if doc.get(ATTACHMENT_MANIFEST_FIELD) != previous.get(ATTACHMENT_MANIFEST_FIELD):
+        frappe.throw("Customer follow-up attachment evidence cannot be changed.", frappe.PermissionError)
 
     if _portal_communication_reference(doc) or _portal_communication_reference(previous):
         if any(

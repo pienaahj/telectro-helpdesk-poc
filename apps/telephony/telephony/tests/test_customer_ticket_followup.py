@@ -1,12 +1,13 @@
 """Authenticated follow-up integration against synthetic, isolated DEV records."""
 
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from io import BytesIO
 import json
 from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from uuid import uuid4
 
 import frappe
@@ -96,16 +97,35 @@ class TestCustomerTicketFollowup(TestCase):
         self.tickets.append(ticket)
         return ticket
 
-    def _request_here(self, user, path, **kwargs):
+    def _request_here(self, user, path, *, raw=False, **kwargs):
         headers = {"X-Frappe-Site-Name": self.site}
         if user:
             headers["Authorization"] = self.credentials[user]
         response = Client(application, Response).open(path, headers=headers, **kwargs)
-        return response.status_code, response.get_json()
+        return response if raw else (response.status_code, response.get_json())
 
     def _request(self, user, path, **kwargs):
         with ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(self._request_here, user, path, **kwargs).result(20)
+
+    def _projected_attachments(self, ticket):
+        code, result = self._request(
+            self.peer, "/api/method/helpdesk.helpdesk.doctype.hd_ticket.api.get_one",
+            query_string={"name": ticket, "is_customer_portal": 1},
+        )
+        self.assertEqual(code, 200, result)
+        self.assertNotIn(customer_ticket_followup.ATTACHMENT_MANIFEST_FIELD, json.dumps(result))
+        return {
+            attachment["file_id"]: attachment
+            for row in result["message"]["communications"] for attachment in row["attachments"]
+        }
+
+    def _assert_download(self, attachment, user, expected):
+        self.assertNotIn("file_url", attachment)
+        result = self._request(user, attachment["download_url"], raw=True)
+        self.assertEqual(result.status_code, 200, result.get_json(silent=True))
+        self.assertEqual(result.data, expected)
+        self.assertIn(attachment["file_name"], result.headers["Content-Disposition"])
 
     def _submission(self, ticket, **values):
         return {
@@ -327,6 +347,9 @@ class TestCustomerTicketFollowup(TestCase):
 
         def fail_after_native(ticket_doc, _comm, _actor, *, reopened):
             self.assertEqual(frappe.db.get_value("File", entry["name"], "attached_to_doctype"), "Communication")
+            self.assertTrue(frappe.db.get_value(
+                "Communication", _comm, customer_ticket_followup.ATTACHMENT_MANIFEST_FIELD,
+            ))
             frappe.db.after_rollback.add(rolled_back.set)
             raise frappe.ValidationError("Synthetic post-relink failure")
 
@@ -344,14 +367,28 @@ class TestCustomerTicketFollowup(TestCase):
         self.assertNotEqual(after["files"][0].name, entry["name"])
         self.assertTrue(after["files"][0].is_private)
         self.assertEqual(after["files"][0].file_name, entry["file_name"])
-        code, body = self._request(
-            self.peer, "/api/method/helpdesk.helpdesk.doctype.hd_ticket.api.get_ticket_activities",
-            method="GET", query_string={"ticket": ticket},
-        )
-        self.assertEqual(code, 200, body)
-        self.assertEqual(body["message"]["communications"][0]["attachments"], [{
-            "file_id": entry["name"], "file_name": entry["file_name"],
-        }])
+        attachments = self._projected_attachments(ticket)
+        self.assertEqual(list(attachments), [entry["name"]])
+        attachment = attachments[entry["name"]]
+        self._assert_download(attachment, self.peer, b"approved evidence")
+
+        manifest_field = customer_ticket_followup.ATTACHMENT_MANIFEST_FIELD
+        communication = body["message"]["communication"]
+
+        def replace_manifest(value):
+            frappe.db.set_value("Communication", communication, manifest_field, value)
+            frappe.db.commit()
+
+        # A supported synthetic historical submission retains its protected v2 fingerprint.
+        self._fresh(lambda: replace_manifest(None))
+        code, retry = self._request(self.actor, FOLLOWUP, method="POST", json=payload)
+        self.assertEqual(code, 200, retry)
+        self.assertEqual(retry["message"], {"communication": communication, "duplicate": True})
+        self.assertIsNone(self._fresh(lambda: frappe.db.get_value("Communication", communication, manifest_field)))
+        self._assert_download(self._projected_attachments(ticket)[entry["name"]], self.peer, b"approved evidence")
+        self._fresh(lambda: replace_manifest("invalid manifest"))
+        self.assertNotIn(entry["name"], self._projected_attachments(ticket))
+        self.assertEqual(self._request(self.peer, attachment["download_url"], raw=True).status_code, 403)
 
     def test_identical_retry_returns_original_communication_after_relink(self):
         ticket = self._ticket()
@@ -364,13 +401,27 @@ class TestCustomerTicketFollowup(TestCase):
             self.assertEqual(code, 200, body)
             attachments.append(body["message"])
 
-        payload = self._submission(ticket, message="<p>Synthetic retry</p>", attachments=attachments)
+        payload = self._submission(ticket, message="<p><strong>Synthetic retry</strong><br/>Two files</p>",
+                                   attachments=attachments)
         code, body = self._request(self.actor, FOLLOWUP, method="POST", json=payload)
         self.assertEqual(code, 200, body)
         original = body["message"]["communication"]
         self.assertFalse(body["message"]["duplicate"])
         saved = self._snapshot(ticket)
         self.assertEqual({file.name for file in saved["linked"]}, {file["name"] for file in attachments})
+        manifest_field = customer_ticket_followup.ATTACHMENT_MANIFEST_FIELD
+        record = self._fresh(lambda: frappe.get_doc("Communication", original))
+        manifest = record.get(manifest_field)
+        expected = {file["name"]: sha256(value).hexdigest()
+                    for file, value in zip(attachments, (b"first", b"second"), strict=True)}
+        self.assertNotEqual(record.content, payload["message"])
+        self.assertEqual(customer_ticket_followup._attachment_manifest_digests(record), expected)
+
+        projected = self._projected_attachments(ticket)
+        self.assertEqual(set(projected), set(expected))
+        with patch.object(customer_ticket_followup, "_upload_receipt", side_effect=AssertionError("upload key read")):
+            for file, value in zip(attachments, (b"first", b"second"), strict=True):
+                self._assert_download(projected[file["name"]], self.peer, value)
 
         for retry in (
             payload,
@@ -383,6 +434,106 @@ class TestCustomerTicketFollowup(TestCase):
             self.assertEqual(code, 200, body)
             self.assertEqual(body["message"], {"communication": original, "duplicate": True})
             self.assertEqual(self._snapshot(ticket), saved)
+            self.assertEqual(self._fresh(lambda: frappe.db.get_value("Communication", original, manifest_field)), manifest)
+
+        selected = attachments[0]["name"]
+        url = projected[selected]["download_url"]
+        method = urlsplit(url).path
+        query = {key: values[0] for key, values in parse_qs(urlsplit(url).query).items()}
+
+        other = self._ticket()
+        frappe.db.commit()
+        for user, overrides in (
+            (None, {}), (self.foreign, {}), (self.peer, {"ticket_name": other}),
+            (self.peer, {"file_id": saved["files"][0].name}),
+            (self.peer, {"file_id": uuid4().hex}),
+            (self.peer, {"file_id": None, "file_url": attachments[0]["file_url"]}),
+        ):
+            changed = {key: value for key, value in (query | overrides).items() if value is not None}
+            response = self._request(user, method + "?" + urlencode(changed), raw=True)
+            self.assertEqual(response.status_code, 403, response.get_json(silent=True))
+
+        def check_document_protection():
+            doc = frappe.get_doc("Communication", original)
+            copied = frappe.copy_doc(doc, ignore_no_copy=False)
+            self.assertIsNone(copied.get(manifest_field))
+            forced_copy = frappe.copy_doc(doc, ignore_no_copy=True)
+            with self.assertRaises(frappe.PermissionError):
+                forced_copy.insert(ignore_permissions=True)
+            forged = frappe.get_doc({"doctype": "Communication", "subject": "Synthetic forged manifest",
+                                     "content": "Synthetic", manifest_field: manifest})
+            with self.assertRaises(frappe.PermissionError):
+                forged.insert(ignore_permissions=True)
+            doc.set(manifest_field, "modified manifest")
+            with self.assertRaises(frappe.PermissionError):
+                doc.save(ignore_permissions=True)
+
+        self._fresh(check_document_protection)
+
+        def set_manifest(value):
+            frappe.db.set_value("Communication", original, manifest_field, value)
+            frappe.db.commit()
+
+        # The formatted input cannot be recovered from sanitized content even with the exact File set.
+        self._fresh(lambda: set_manifest(None))
+        self.assertEqual(self._request(self.peer, url, raw=True).status_code, 403)
+        self._fresh(lambda: set_manifest(manifest))
+
+        # Rows created by the fixture below are deliberately outside the accepted selection.
+        def write_negative_rows():
+            comms = {}
+            for audience in ("Internal", "Customer"):
+                doc = frappe.get_doc({
+                    "doctype": "Communication", "name": uuid4().hex, "reference_doctype": "HD Ticket",
+                    "reference_name": ticket, "custom_telectro_audience": audience,
+                    "sent_or_received": "Received", "communication_type": "Communication",
+                    "communication_medium": "Email", "sender": self.actor, "content": "Synthetic negative",
+                })
+                BaseDocument.db_insert(doc)
+                comms[audience] = doc.name
+            extra = []
+            for parent in (original, *comms.values()):
+                row = frappe.get_doc({
+                    "doctype": "File", "name": uuid4().hex, "attached_to_doctype": "Communication",
+                    "attached_to_name": parent, "file_name": attachments[0]["file_name"],
+                    "file_url": attachments[0]["file_url"], "is_private": 1,
+                })
+                BaseDocument.db_insert(row)
+                extra.append(row.name)
+            frappe.db.commit()
+            return extra
+
+        for substituted in self._fresh(write_negative_rows):
+            response = self._request(self.peer, method + "?" + urlencode(query | {"file_id": substituted}), raw=True)
+            self.assertEqual(response.status_code, 403)
+            self.assertNotIn(substituted, self._projected_attachments(ticket))
+
+        with patch.object(customer_ticket_followup, "_read_private_content", return_value=b"changed content"):
+            self.assertEqual(self._request(self.peer, url, raw=True).status_code, 403)
+
+        def change_link(parent):
+            frappe.db.set_value("File", selected, "attached_to_name", parent)
+            frappe.db.commit()
+
+        self._fresh(lambda: change_link("missing-communication"))
+        self.assertEqual(self._request(self.peer, url, raw=True).status_code, 403)
+        self._fresh(lambda: change_link(original))
+
+        for path in ("/api/resource/Communication/" + original,
+                     "/api/v2/document/Communication/" + original,
+                     "/api/v2/document/Communication/" + original + "/copy"):
+            code, result = self._request(self.peer, path)
+            self.assertIn(code, (200, 403))
+            self.assertNotIn(manifest_field, json.dumps(result))
+            self.assertNotIn(manifest, json.dumps(result))
+
+        def revoke_customer():
+            frappe.db.delete("Has Role", {"parent": self.peer, "parenttype": "User", "role": "Customer"})
+            frappe.clear_cache(user=self.peer)
+            frappe.db.commit()
+
+        self._fresh(revoke_customer)
+        self.assertEqual(self._request(self.peer, url, raw=True).status_code, 403)
 
     def test_changed_retry_conflicts_without_mutating_original(self):
         ticket = self._ticket()

@@ -88,6 +88,9 @@ function resolve(ticketName, attachment) {
 const endpoint =
   "/api/method/telephony.customer_ticket_resolution.download_customer_completion_evidence";
 
+const inboundEndpoint =
+  "/api/method/telephony.customer_ticket_followup.download_customer_followup_attachment";
+
 const customerUrl = (ticketName, fileId) =>
   `${endpoint}?ticket_name=${encodeURIComponent(ticketName)}` +
   `&file_id=${encodeURIComponent(fileId)}`;
@@ -109,8 +112,9 @@ const cases = [
     attachment: {
       file_id: "FILE-123",
       file_name: "report.xls",
+      download_url: inboundEndpoint + "?ticket_name=54&file_id=FILE-123",
     },
-    expected: customerUrl("54", "FILE-123"),
+    expected: inboundEndpoint + "?ticket_name=54&file_id=FILE-123",
   },
   {
     name: "CUSTOMER_URL_ENCODING",
@@ -118,6 +122,7 @@ const cases = [
     attachment: {
       file_id: "FILE/123&?",
       file_name: "report.xls",
+      download_url: customerUrl("54 & A", "FILE/123&?"),
     },
     expected: customerUrl("54 & A", "FILE/123&?"),
   },
@@ -126,6 +131,7 @@ const cases = [
     ticket: "54",
     attachment: {
       file_id: "FILE-123",
+      download_url: customerUrl("54", "FILE-123"),
       file_url: "/private/files/should-not-be-used.xls",
       file_name: "report.xls",
     },
@@ -136,16 +142,19 @@ const cases = [
     ticket: "",
     attachment: {
       file_id: "FILE-123",
+      download_url: customerUrl("54", "FILE-123"),
       file_url: "/private/files/should-not-be-used.xls",
       file_name: "report.xls",
     },
     expected: undefined,
   },
   {
-    name: "MISSING_ATTACHMENT_IDENTITY_BLOCKED",
+    name: "MISSING_ATTACHMENT_ROUTE_BLOCKED",
     ticket: "54",
     attachment: {
+      file_id: "FILE-123",
       file_name: "report.xls",
+      file_url: "/private/files/should-not-be-used.xls",
     },
     expected: undefined,
   },
@@ -171,6 +180,13 @@ for (const item of cases) {
   console.log(`${item.name}=PASS`);
 }
 
+assert.equal(resolve("54", {
+  file_id: "FILE-123",
+  file_name: "report.xls",
+  download_url: "/api/method/unsupported",
+  file_url: "/private/files/should-not-be-used.xls",
+}), undefined);
+console.log("UNSUPPORTED_CUSTOMER_ROUTE_BLOCKED=PASS");
 console.log(`ATTACHMENT_REGRESSION_TEST_COUNT=${cases.length}`);
 // Regression: TicketConversation must supply the ticket identifier
 // required by TicketCommunication's customer attachment URL resolver.
