@@ -26,6 +26,7 @@ import re
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import frappe
 
@@ -61,14 +62,17 @@ ACTIONS = {
     "customer_reopen",
     "customer_reopen_pool",
     "customer_reopen_escalation",
+    "initial_arrival_pool",
 }
 DELIVERY_ACTIONS = {
     "customer_followup",
     "customer_reopen",
     "customer_reopen_pool",
     "customer_reopen_escalation",
+    "initial_arrival_pool",
 }
 OWNER_ACTIONS = {"customer_followup", "customer_reopen"}
+INITIAL_ARRIVAL_ACTION = "initial_arrival_pool"
 
 EMAIL_STATES = {
     "Pending",
@@ -171,6 +175,30 @@ EXPECTED_IDENTITIES = (
 )
 EXPECTED_COUNT = 42
 OFFLINE_COUNT = 15
+
+INITIAL_ARRIVAL_MODULE = "test_initial_portal_arrival"
+INITIAL_ARRIVAL_COUNT = 15
+INITIAL_ARRIVAL_METHODS = [
+    "test_claim_before_reservation_and_release_with_both_capture_modes",
+    "test_committed_inflight_survives_claim_and_ambiguity_is_not_retried",
+    "test_competing_claim_between_reservation_and_preparation",
+    "test_coverage_restricts_team_and_empty_pool_is_valid",
+    "test_direct_owner_and_unsupported_context_do_not_capture",
+    "test_late_assignment_and_inconsistent_mirror_prevent_capture",
+    "test_manual_intake_preserves_unrelated_native_email_notification",
+    "test_nested_native_save_and_repeated_capture_are_idempotent",
+    "test_partial_fan_out_failure_rolls_back_native_creation_and_alerts",
+    "test_partner_fulfilment_and_contextual_assignment_do_not_capture",
+    "test_pool_excludes_disabled_external_mixed_and_non_technicians",
+    "test_recipient_membership_role_account_coverage_and_read_revocation",
+    "test_route_reversal_and_terminal_transition_retire_email",
+    "test_routing_and_pabx_fan_out_from_native_portal_creation",
+    "test_separate_email_gate_and_generic_transport",
+]
+INITIAL_ARRIVAL_IDENTITIES = [
+    f"telephony.tests.{INITIAL_ARRIVAL_MODULE}.TestInitialPortalArrival.{name}"
+    for name in INITIAL_ARRIVAL_METHODS
+]
 
 TICKET_INDEX_NAMES = {"ticket", "ticket_index"}
 # Broader lifecycle tests cover all remaining methods in this class.
@@ -440,9 +468,13 @@ def check_packaged_modules():
     for attribute in ("dispatch", "reconcile", "_config", "_process"):
         require(callable(getattr(delivery, attribute, None)),
                 f"Dedicated delivery contract missing: {attribute}")
+    arrival = packaged_module("initial_portal_arrival.py", "telephony.initial_portal_arrival")
+    require(callable(arrival._capture_initial_arrival), "Initial Portal arrival capture is missing")
     authority = modules["telephony.task_notification_email_authority"]
     require(set(authority.ACTIONS) == DELIVERY_ACTIONS,
             "Dedicated delivery action authority changed")
+    require(set(authority.FOLLOWUP_ACTIONS) == DELIVERY_ACTIONS - {INITIAL_ARRIVAL_ACTION},
+            "The prior dedicated delivery action set changed")
     require(set(authority.OWNER_ACTIONS) == OWNER_ACTIONS,
             "Dedicated delivery owner actions changed")
     transport = modules["telephony.task_notification_email_transport"]
@@ -637,6 +669,28 @@ def check_capture_is_offline():
     )
 
 
+def check_initial_arrival_capture():
+    portal = load_function("ticket_intake_method.py", "create_portal_ticket")
+    native = calls(portal, "native_create")
+    capture = calls(portal, "_capture_initial_arrival")
+    require(len(native) == len(capture) == 1 and native[0].lineno < capture[0].lineno
+            and {"_authority_root", "_portal_creation_writes"} <= set(call_names(portal))
+            and "_authority_savepoint" in call_names(load_function("ticket_intake_method.py", "_portal_creation_writes")),
+            "Initial arrival must capture after native Portal creation in the authority transaction")
+    require("retire_initial_arrival_on_claim" in call_names(load_function("telectro_claim.py", "_atomic_claim")),
+            "Both Claim capture modes must retire initial arrival")
+    finalizer = load_function("initial_portal_arrival.py", "_capture_initial_arrival")
+    names = call_names(finalizer)
+    require("capture_task_notification_intent" in names and not set(names).intersection({
+        "frappe.sendmail", "frappe.enqueue", "frappe.db.commit", "transmit", "dispatch",
+    }), "Initial arrival capture must persist its obligation without initiating transport or committing")
+    logs = calls(finalizer, "_create_notification_log")
+    require(len(logs) == 1 and all(any(k.arg == flag and isinstance(k.value, ast.Constant) and k.value.value is True
+                                      for k in logs[0].keywords) for flag in ("generic", "in_app_only")),
+            "Initial arrival logs must be generic and in-app only")
+
+
+
 def check_delivery_default_off():
     from telephony import task_notification_email as delivery
 
@@ -656,6 +710,11 @@ def check_delivery_default_off():
         })
         require(delivery._config() is None,
                 "Muted email must keep dedicated delivery disabled")
+        frappe.local.conf.mute_emails = 0
+        with patch.object(delivery, "site_url", return_value="https://qualification.invalid"):
+            config = delivery._config()
+            require(config is not None and config["initial_arrival_since"] is None,
+                    "General dedicated delivery must not activate initial arrival")
     finally:
         if original is None:
             frappe.local.conf = frappe._dict()
@@ -697,6 +756,9 @@ def check_inventory():
             sorted(CUSTOMER_DELIVERY_METHODS + CUSTOMER_LIFECYCLE_METHODS + CUSTOMER_REMAINING_METHODS),
             "Full Customer Ticket Follow-up test inventory changed")
     lifecycle_identities()
+    require(source_module_identities(INITIAL_ARRIVAL_MODULE) == INITIAL_ARRIVAL_IDENTITIES
+            and len(INITIAL_ARRIVAL_IDENTITIES) == INITIAL_ARRIVAL_COUNT,
+            "Initial Portal arrival regression inventory changed")
     discovered_delivery = sorted(
         name for name in customer_methods if name.startswith("test_delivery_")
     )
@@ -753,6 +815,7 @@ def check_packaged_contract():
     check_intent_controller()
     check_lifecycle_and_hooks()
     check_capture_is_offline()
+    check_initial_arrival_capture()
     check_delivery_default_off()
     check_inventory()
 
@@ -1041,6 +1104,11 @@ def install_assignment_guard():
     )
 
 
+def run_initial_arrival_suite():
+    return run_suite(build_suite(INITIAL_ARRIVAL_IDENTITIES, full_modules=(INITIAL_ARRIVAL_MODULE,)),
+                     INITIAL_ARRIVAL_COUNT, "UCC_INITIAL_ARRIVAL_SITE", INITIAL_ARRIVAL_IDENTITIES)
+
+
 def run_site_suites():
     baseline = establish_containment_baseline()
     package = import_module("telephony")
@@ -1058,6 +1126,7 @@ def run_site_suites():
         run_suite(build_suite(lifecycle, full_modules=LIFECYCLE_MODULES), LIFECYCLE_COUNT,
                   "UCC_LIFECYCLE_SITE", lifecycle)
         print("UCC_LIFECYCLE_SITE_REGRESSIONS=PASS")
+        run_initial_arrival_suite()
     finally:
         # Read committed state even if test setup, discovery or execution failed.
         # Do the independent read even if the runner connection was lost.
@@ -1093,6 +1162,7 @@ def run_isolated_site():
         finally:
             frappe.destroy()
     print(f"UCC_SITE_TEST_COUNT={EXPECTED_COUNT + LIFECYCLE_COUNT}")
+    print(f"UCC_INITIAL_ARRIVAL_SITE_TEST_COUNT={INITIAL_ARRIVAL_COUNT}")
     print("UCC_SITE_VALIDATION=PASS")
 
 
@@ -1104,6 +1174,7 @@ else:
     print("UCC_CORRESPONDENCE_PACKAGED_CONTRACT=PASS")
     print(f"UCC_P22B_DELIVERY_INVENTORY_COUNT={EXPECTED_COUNT}")
     print(f"UCC_LIFECYCLE_INVENTORY_COUNT={LIFECYCLE_COUNT}")
+    print(f"UCC_INITIAL_ARRIVAL_INVENTORY_COUNT={INITIAL_ARRIVAL_COUNT}")
     run_offline_regressions()
     print("UCC_PACKAGED_VALIDATION=PASS")
 PY

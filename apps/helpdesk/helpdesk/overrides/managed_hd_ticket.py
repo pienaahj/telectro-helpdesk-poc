@@ -35,6 +35,7 @@ class ManagedHDTicket(HDTicket):
             return super().db_update()
 
     def db_set(self, fieldname, value=None, update_modified=True, notify=False, commit=False):
+        from telephony.initial_portal_arrival import ARRIVAL_ROUTE_FIELDS
         from telephony.task_notification_email_authority import leaves_open_status, retire_open_episode
         from telephony.ticket_correspondence import _CONTEXT_FIELDS, _protect_ticket_context
 
@@ -44,7 +45,8 @@ class ManagedHDTicket(HDTicket):
 
             reject_direct_portal_resolution(self.name, values)
         material = any(field in values for field in _CONTEXT_FIELDS)
-        if not self.name or not (material or leaves_open_status(values)):
+        route = any(field in values for field in ARRIVAL_ROUTE_FIELDS)
+        if not self.name or not (material or route or leaves_open_status(values)):
             return super().db_set(fieldname, value, update_modified, notify, commit)
         if material and commit:
             raise frappe.ValidationError("Material Ticket updates require a caller-owned transaction.")

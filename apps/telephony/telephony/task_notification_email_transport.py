@@ -19,12 +19,14 @@ import frappe
 
 from telephony.customer_followup_notifications import ESCALATION, POOL
 from telephony.managed_email_delivery import TransportResult
+from telephony.task_notification_policy import INITIAL_ARRIVAL
 
 _SUBJECTS = {
     "customer_followup": "Review a Ticket update",
     "customer_reopen": "Review a reopened Ticket",
     POOL: "A reopened Ticket is ready to claim",
     ESCALATION: "A reopened Ticket needs coordination",
+    INITIAL_ARRIVAL: "A new Ticket is ready to claim",
 }
 
 

@@ -33,7 +33,7 @@ def ticket_creation(method, ticket=None, *, portal_identity=None):
     intent = _CreationIntent(method, ticket, portal_identity)
     token = _intent.set(intent)
     try:
-        yield
+        yield intent
     finally:
         intent.active = False
         intent.ticket = None
@@ -201,19 +201,40 @@ def customer_portal_identity(user, *, for_update=False):
     }
 
 
-def _require_customer_portal_identity():
-    return customer_portal_identity(frappe.session.user)
+@contextmanager
+def _portal_creation_writes():
+    from telephony.authority_state import _authority_savepoint
+
+    # Frappe clears its realtime queue on a full rollback. A savepoint
+    # rollback must also discard events queued by the rejected creation.
+    queued = len(getattr(frappe.local, "_realtime_log", ()))
+    try:
+        with _authority_savepoint():
+            yield
+    except BaseException:
+        realtime_log = getattr(frappe.local, "_realtime_log", None)
+        if realtime_log is not None:
+            del realtime_log[queued:]
+        raise
 
 
 @frappe.whitelist(methods=["POST"])
 def create_portal_ticket(doc, attachments=None):
     _require_authenticated_user()
-    _deny_partner_ticket_creation()
-    identity = _require_customer_portal_identity()
-    for field, value in identity.items():
-        if doc.get(field) not in (None, "", value):
-            frappe.throw("Ticket identity does not match the authorized Customer Portal context.", frappe.PermissionError)
+    from telephony.authority_state import _authority_root
+    from telephony.initial_portal_arrival import _capture_initial_arrival
 
-    # Native insertion still checks Ticket create permission and runs Portal validation.
-    with ticket_creation("Portal", portal_identity=identity):
-        return native_create({**doc, **identity}, [] if attachments is None else attachments)
+    with _authority_root(), _portal_creation_writes():
+        _deny_partner_ticket_creation()
+        identity = customer_portal_identity(frappe.session.user, for_update=True)
+        for field, value in identity.items():
+            if doc.get(field) not in (None, "", value):
+                frappe.throw("Ticket identity does not match the authorized Customer Portal context.", frappe.PermissionError)
+
+        # Native creation completes the Communication and auto-assignment callbacks.
+        with ticket_creation("Portal", portal_identity=identity) as intent:
+            result = native_create({**doc, **identity}, [] if attachments is None else attachments)
+            if not intent.consumed or not intent.ticket or str(intent.ticket.name) != str(result.name):
+                frappe.throw("Could not verify the newly created Portal Ticket.", frappe.ValidationError)
+            _capture_initial_arrival(intent.ticket, identity["raised_by"])
+        return result

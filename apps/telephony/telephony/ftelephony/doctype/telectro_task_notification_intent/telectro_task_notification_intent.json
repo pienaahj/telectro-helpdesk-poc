@@ -54,7 +54,7 @@
       "fieldname": "action",
       "fieldtype": "Select",
       "label": "Action",
-      "options": "assignment\nclaim\nhandoff\nshare_context\ncustomer_followup\ncustomer_reopen\ncustomer_reopen_pool\ncustomer_reopen_escalation",
+      "options": "assignment\nclaim\nhandoff\nshare_context\ncustomer_followup\ncustomer_reopen\ncustomer_reopen_pool\ncustomer_reopen_escalation\ninitial_arrival_pool",
       "reqd": 1,
       "read_only": 1,
       "in_list_view": 1

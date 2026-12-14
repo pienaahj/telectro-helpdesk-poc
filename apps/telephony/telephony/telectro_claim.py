@@ -439,6 +439,11 @@ def _atomic_claim(ticket, user, eligibility):
     )[0][0]
 
     current = frappe.db.get_value("HD Ticket", ticket, "_assign") or ""
+    if claimed_rows == 1:
+        from telephony.task_notification_email_authority import retire_initial_arrival_on_claim
+
+        retire_initial_arrival_on_claim(ticket)
+
     return claimed_rows, current
 
 

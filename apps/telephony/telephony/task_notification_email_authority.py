@@ -19,13 +19,15 @@ from telephony.customer_followup_notifications import (
 )
 from telephony.email02_clarification import is_single_address
 from telephony.partner_identity import get_enabled_partner_names_for_user
-from telephony.task_notification_policy import task_notification_event_key
+from telephony.initial_portal_arrival import ARRIVAL_ROUTE_FIELDS, arrival_context, initial_event_id
+from telephony.task_notification_policy import INITIAL_ARRIVAL, task_notification_event_key
 from telephony.telectro_ticket_edit_guard import TECH_ROLE
 from telephony.ticket_correspondence import _atomic_writes
 from telephony.ticket_reopening_evidence import REOPENING, RESOLUTION
 
 OWNER_ACTIONS = frozenset({"customer_followup", "customer_reopen"})
-ACTIONS = OWNER_ACTIONS | {POOL, ESCALATION}
+FOLLOWUP_ACTIONS = OWNER_ACTIONS | {POOL, ESCALATION}
+ACTIONS = FOLLOWUP_ACTIONS | {INITIAL_ARRIVAL}
 
 _SUPPORTED_TICKET_INDEX_SQL = {
     "ticket": "FORCE INDEX (`ticket`)",
@@ -93,16 +95,55 @@ def capture_context(ticket):
     return json.dumps(identity, sort_keys=True)
 
 
-def _current_staff(user):
+def _current_staff(user, *, lock_memberships=False):
     if user in {"", "guest", "administrator"}:
         return set()
     roles = _staff_roles(user, for_pool=True)
+    if not roles or "TELECTRO-POC Role- Partner Creator" in roles:
+        return set()
+    if lock_memberships:
+        from telephony.ticket_intake_method import _portal_customers
+
+        customers = _portal_customers(user, for_update=True)
+    else:
+        customers = get_customer(user)
+    if customers or get_enabled_partner_names_for_user(user, for_update=lock_memberships):
+        return set()
+    return roles
+
+
+def initial_pool_staff_with_read(ticket):
+    shares = _read_shares(ticket)
+    named = {_recipient_key(recipient) for recipient, everyone in shares if not everyone}
+    everyone = any(flag for _, flag in shares)
+
+    def roles_with_read(user):
+        roles = _current_staff(user, lock_memberships=True)
+        if roles and _can_read_pool_ticket(ticket, user, currently_shared=user in named or everyone):
+            return roles
+        return set()
+
+    return roles_with_read
+
+
+def _current_address(user):
+    email = frappe.db.get_value("User", user, "email", for_update=True, wait=False)
+    if is_single_address(email) and email.casefold() == user:
+        return email
+    return None
+
+
+def _authorized_initial_arrival(intent, ticket, user):
+    identity, _, open_todos, _ = episode(ticket)
+    context = arrival_context(ticket, identity, open_todos)
     if (
-        roles and "TELECTRO-POC Role- Partner Creator" not in roles
-        and not get_customer(user) and not get_enabled_partner_names_for_user(user)
+        context is None or intent.email_context != context
+        or intent.event_id != initial_event_id(ticket) or intent.actor_user != ticket.owner
+        or user not in _pool_members(ticket)
+        or TECH_ROLE not in initial_pool_staff_with_read(ticket)(user)
     ):
-        return roles
-    return set()
+        return None
+    return _current_address(user)
 
 
 def authorized_address(intent, ticket):
@@ -120,6 +161,9 @@ def authorized_address(intent, ticket):
         ticket=intent.ticket, action=intent.action, event_id=intent.event_id, recipient=user,
     ):
         return None
+    if intent.action == INITIAL_ARRIVAL:
+        return _authorized_initial_arrival(intent, ticket, user)
+
     source = frappe.db.get_value(
         "Communication", intent.event_id,
         ["reference_doctype", "reference_name", "sent_or_received", "custom_telectro_audience", "sender", "message_id"],
@@ -166,39 +210,55 @@ def authorized_address(intent, ticket):
     if not eligible:
         return None
 
-    email = frappe.db.get_value("User", user, "email", for_update=True, wait=False)
-    if is_single_address(email) and email.casefold() == user:
-        return email
-    return None
+    return _current_address(user)
 
 
 def leaves_open_status(values):
     return values.get("status", "Open") != "Open" or values.get("status_category", "Open") != "Open"
 
 
+def _retire_unsent(ticket, actions, reason):
+    forced_index = _ticket_index_sql()
+    frappe.db.sql(
+        f"""
+        UPDATE `tabTELECTRO Task Notification Intent` {forced_index}
+        SET status = 'Completed', email_status = 'Suppressed', next_attempt_at = NULL,
+            last_error = %(reason)s, modified = NOW(), modified_by = %(actor)s
+        WHERE ticket = %(ticket)s AND action IN %(actions)s AND COALESCE(email_context, '') <> ''
+          AND status IN ('Pending', 'Retry', 'Processing') AND email_status IN ('Pending', 'Retry')
+        """,
+        {"ticket": str(ticket), "actions": tuple(sorted(actions)), "reason": reason, "actor": frappe.session.user},
+    )
+
+
+def retire_initial_arrival_on_claim(ticket):
+    """The caller has acquired ownership under the Ticket lock."""
+    if frappe.db.get_value("HD Ticket", ticket, "custom_intake_method", for_update=True) == "Portal":
+        _retire_unsent(ticket, {INITIAL_ARRIVAL}, "Ticket was claimed")
+
+
 @contextmanager
 def retire_open_episode(ticket, values):
-    """Close outstanding obligations atomically when a Portal Ticket leaves Open."""
-    if not leaves_open_status(values) or frappe.db.get_value(
-        "HD Ticket", ticket, ["custom_intake_method", "status", "status_category"], for_update=True,
-    ) != ("Portal", "Open", "Open"):
+    """Retire email in the same transaction as a persisted status or route change."""
+    route_fields = tuple(field for field in ARRIVAL_ROUTE_FIELDS if field in values)
+    if not route_fields and not leaves_open_status(values):
+        yield
+        return
+    fields = ("custom_intake_method", "status", "status_category", *route_fields)
+    before = frappe.db.get_value("HD Ticket", ticket, fields, as_dict=True, for_update=True)
+    if not before or before.custom_intake_method != "Portal" or leaves_open_status(before):
+        yield
+        return
+
+    route_changed = any((values[field] or "") != (before[field] or "") for field in route_fields)
+    if not route_changed and not leaves_open_status(values):
         yield
         return
 
     with _atomic_writes():
         yield
-        current = frappe.db.get_value(
-            "HD Ticket", ticket, ["status", "status_category"], as_dict=True, for_update=True,
-        )
+        current = frappe.db.get_value("HD Ticket", ticket, fields, as_dict=True, for_update=True)
         if current and leaves_open_status(current):
-            forced_index = _ticket_index_sql()
-            frappe.db.sql(
-                f"""
-                UPDATE `tabTELECTRO Task Notification Intent` {forced_index}
-                SET status = 'Completed', email_status = 'Suppressed', next_attempt_at = NULL,
-                    last_error = 'Ticket left the Open episode', modified = NOW(), modified_by = %(actor)s
-                WHERE ticket = %(ticket)s AND action IN %(actions)s AND COALESCE(email_context, '') <> ''
-                  AND status IN ('Pending', 'Retry', 'Processing') AND email_status IN ('Pending', 'Retry')
-                """,
-                {"ticket": str(ticket), "actions": tuple(sorted(ACTIONS)), "actor": frappe.session.user},
-            )
+            _retire_unsent(ticket, ACTIONS, "Ticket left the Open episode")
+        elif current and any((current[field] or "") != (before[field] or "") for field in route_fields):
+            _retire_unsent(ticket, {INITIAL_ARRIVAL}, "Initial Ticket route changed")

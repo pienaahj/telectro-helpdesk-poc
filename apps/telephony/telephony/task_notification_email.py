@@ -12,9 +12,10 @@ from frappe.utils import get_datetime, now_datetime
 from telephony.authority_state import _authority_root, _require_new_authority_operation
 from telephony.email02_clarification import is_single_address
 from telephony.managed_email_delivery import TransportResult, _clean_worker_transaction
-from telephony.task_notification_email_authority import ACTIONS, authorized_address
+from telephony.task_notification_email_authority import ACTIONS, FOLLOWUP_ACTIONS, authorized_address
 from telephony.task_notification_email_transport import make_message, site_url, transmit
 from telephony.task_notification_outbox import INTENT_DOCTYPE
+from telephony.task_notification_policy import INITIAL_ARRIVAL
 
 _ATTEMPT_LIMIT = 3
 _LEASE = timedelta(minutes=5)
@@ -47,7 +48,27 @@ def _config():
             raise ValueError
     except (KeyError, TypeError, ValueError):
         raise frappe.ValidationError("Invalid dedicated task notification email configuration.") from None
-    return {"since": since, "sender": sender, "relay_host": host, "relay_port": port, "site_url": site_url()}
+    return {
+        "since": since, "initial_arrival_since": _initial_arrival_since(config, since),
+        "sender": sender, "relay_host": host, "relay_port": port, "site_url": site_url(),
+    }
+
+
+def _initial_arrival_since(config, since):
+    rule = config.get(INITIAL_ARRIVAL)
+    if not isinstance(rule, dict) or rule.get("enabled") is not True:
+        return None
+    try:
+        cutoff = datetime.fromisoformat(rule["eligible_since"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return max(cutoff, since) if cutoff.tzinfo is None else None
+
+
+def _initial_arrival_enabled(intent, cutoff):
+    return intent.action != INITIAL_ARRIVAL or (
+        cutoff is not None and get_datetime(intent.creation) >= cutoff
+    )
 
 
 def _locked_intent(name):
@@ -88,7 +109,7 @@ def _worker_transaction():
         raise
 
 
-def _reserve(name, since):
+def _reserve(name, since, *, initial_arrival_since=None):
     # Release the Intent before beginning a transaction that locks the Ticket.
     with _worker_transaction():
         intent = _locked_intent(name)
@@ -103,6 +124,9 @@ def _reserve(name, since):
         if intent.status == "Processing" and due:
             if intent.email_status == "InFlight":
                 return None, _ambiguous(intent, "Transmission outcome missing after lease expiry")
+        if not _initial_arrival_enabled(intent, initial_arrival_since):
+            return None, "Skipped"
+        if intent.status == "Processing" and due:
             if intent.email_status in {"Pending", "Retry"}:
                 return None, _failed_attempt(intent, "Reservation expired before transmission")
         if not (
@@ -129,6 +153,7 @@ def _prepare(name, ticket_name, token, config):
             not intent or intent.ticket != ticket_name or intent.status != "Processing"
             or intent.email_status not in {"Pending", "Retry"} or intent.email_attempt_token != token
             or not intent.next_attempt_at or get_datetime(intent.next_attempt_at) <= now_datetime()
+            or not _initial_arrival_enabled(intent, config.get("initial_arrival_since"))
         ):
             return None, "Skipped"
         address = authorized_address(intent, ticket)
@@ -168,7 +193,7 @@ def _finish(name, token, outcome, message_id, fingerprint):
 
 
 def _process(name, config):
-    reservation, state = _reserve(name, config["since"])
+    reservation, state = _reserve(name, config["since"], initial_arrival_since=config.get("initial_arrival_since"))
     if not reservation:
         return state
     ticket, token = reservation
@@ -200,7 +225,13 @@ def dispatch(limit=25):
         """
         SELECT name
         FROM `tabTELECTRO Task Notification Intent`
-        WHERE action IN %(actions)s AND creation >= %(since)s AND COALESCE(email_context, '') <> ''
+        WHERE creation >= %(since)s AND COALESCE(email_context, '') <> ''
+          AND (
+            action IN %(actions)s
+            OR (action = %(arrival)s AND (
+                creation >= %(arrival_since)s OR (status = 'Processing' AND email_status = 'InFlight')
+            ))
+          )
           AND COALESCE(email_queue, '') = ''
           AND (
             (status = 'Pending' AND email_status = 'Pending')
@@ -210,7 +241,11 @@ def dispatch(limit=25):
         ORDER BY creation, name
         LIMIT %(limit)s
         """,
-        {"actions": tuple(sorted(ACTIONS)), "since": config["since"], "now": now_datetime(), "limit": limit},
+        {
+            "actions": tuple(sorted(FOLLOWUP_ACTIONS)), "arrival": INITIAL_ARRIVAL,
+            "arrival_since": config["initial_arrival_since"], "since": config["since"],
+            "now": now_datetime(), "limit": limit,
+        },
         pluck=True,
     )
     frappe.db.rollback()

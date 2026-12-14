@@ -1844,6 +1844,7 @@ The UCC Phase 5 log must contain these exact standalone markers.
 UCC_CORRESPONDENCE_PACKAGED_CONTRACT=PASS
 UCC_P22B_DELIVERY_INVENTORY_COUNT=42
 UCC_LIFECYCLE_INVENTORY_COUNT=189
+UCC_INITIAL_ARRIVAL_INVENTORY_COUNT=15
 UCC_P22B_OFFLINE_DISCOVERED=15
 UCC_P22B_OFFLINE_EXECUTED=15
 UCC_P22B_DELIVERY_OFFLINE_VALIDATION=PASS
@@ -1876,7 +1877,8 @@ site methods cover these exact modules and counts.
 The 231 UCC site identities overlap Task Notification by 12, Data Request
 by three and Structured Email Intake by 20. The last 15 of the accepted
 42 appear again in the UCC offline log. Keep these repeated executions
-visible in the evidence.
+visible in the evidence. The 15 initial Portal arrival regressions have a
+separate count and run within the same containment boundary.
 
 Use the same immutable image on separate disposable clean-install and
 upgrade projects. Upgrade a fresh synthetic database from the reviewed
@@ -1910,8 +1912,11 @@ UCC_P22B_SITE_REGRESSIONS=PASS
 UCC_LIFECYCLE_SITE_DISCOVERED=189
 UCC_LIFECYCLE_SITE_EXECUTED=189
 UCC_LIFECYCLE_SITE_REGRESSIONS=PASS
+UCC_INITIAL_ARRIVAL_SITE_DISCOVERED=15
+UCC_INITIAL_ARRIVAL_SITE_EXECUTED=15
 UCC_POST_TEST_CONTAINMENT=PASS
 UCC_SITE_TEST_COUNT=231
+UCC_INITIAL_ARRIVAL_SITE_TEST_COUNT=15
 UCC_SITE_VALIDATION=PASS
 ```
 
@@ -5317,6 +5322,30 @@ SMTP relay or mailbox delivery acceptance.
 
 Do not automatically retry an ambiguous transport outcome
 or assume SMTP acceptance proves mailbox delivery.
+
+#### Initial Portal arrival email
+
+Initial Portal-arrival intents and in-app alerts are captured with the
+Ticket transaction. The dedicated dispatcher skips pending initial-arrival
+email by default, including on sites where general task email is enabled.
+Pending intents stay available for review. A Claim, route change, or
+departure from Open can retire unsent email while the gate is disabled.
+The in-app alert records the original arrival.
+
+A separately approved activation requires an `initial_arrival_pool`
+object under `task_notification_email` with the Boolean `enabled` set to
+`true` and a timezone-naive ISO `eligible_since` in the same site timestamp
+convention as the general dispatcher cutoff. The later of the two cutoffs
+applies. Choose and record the activation cutoff explicitly. A cutoff
+set to the activation time excludes older pending intents. Every selected
+intent is rechecked against current Ticket and recipient authority before
+transmission. An absent or invalid action configuration leaves this
+action disabled. The general email gate and mute setting still apply.
+
+Quiesce dispatchers before changing activation configuration. A committed
+`InFlight` attempt can complete after a concurrent Claim. An expired
+`InFlight` attempt remains eligible for ambiguous-outcome handling while
+the general dispatcher is enabled. Reconciliation never rearms an attempt.
 
 ### Mandatory execution order
 

@@ -12,7 +12,7 @@ def _clean(value) -> str:
     return str(value or "").strip()
 
 
-def get_enabled_partner_names_for_user(user: str) -> list[str]:
+def get_enabled_partner_names_for_user(user: str, *, for_update=False) -> list[str]:
     """
     Return enabled TELECTRO Partner organisations for which the User has an
     enabled membership.
@@ -25,15 +25,16 @@ def get_enabled_partner_names_for_user(user: str) -> list[str]:
     if not user or user == "Guest":
         return []
 
-    partner_names = frappe.get_all(
+    partner_names = frappe.db.get_values(
         "TELECTRO Partner Member",
-        filters={
+        {
             "user": user,
             "enabled": 1,
             "parenttype": "TELECTRO Partner",
             "parentfield": "members",
         },
-        pluck="parent",
+        "parent",
+        pluck=True, for_update=for_update, wait=False,
     )
 
     partner_names = sorted(
@@ -47,13 +48,14 @@ def get_enabled_partner_names_for_user(user: str) -> list[str]:
     if not partner_names:
         return []
 
-    return frappe.get_all(
+    return frappe.db.get_values(
         "TELECTRO Partner",
-        filters={
+        {
             "name": ["in", partner_names],
             "enabled": 1,
         },
-        pluck="name",
+        "name",
+        pluck=True, for_update=for_update, wait=False,
         order_by="name asc",
     )
 

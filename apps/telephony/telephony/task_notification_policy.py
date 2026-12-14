@@ -29,6 +29,9 @@ def should_notify_assignment(
 
     return True
 
+INITIAL_ARRIVAL = "initial_arrival_pool"
+
+
 def task_notification_event_key(
     *,
     ticket,
@@ -64,6 +67,7 @@ def task_notification_event_key(
         "customer_reopen",
         "customer_reopen_pool",
         "customer_reopen_escalation",
+        INITIAL_ARRIVAL,
     }
 
     if action not in allowed_actions:
