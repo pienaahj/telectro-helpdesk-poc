@@ -27,6 +27,7 @@ class TestTaskNotificationClaimSchemaGuard(unittest.TestCase):
             "tech@example.invalid",
             normalize,
             capture,
+            test_case=self,
         )
 
         return claim, database, events, normalize, capture
@@ -107,7 +108,7 @@ class TestTaskNotificationClaimSchemaGuard(unittest.TestCase):
 
         self.assertEqual(
             events,
-            ["update", "rowcount", "readback", "commit"],
+            ["update", "rowcount", "readback", "retire", "commit"],
         )
 
         normalize.assert_called_once()

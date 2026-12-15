@@ -8,6 +8,7 @@ import __future__
 import ast
 import copy
 import json
+import sys
 import types
 import unittest
 from pathlib import Path
@@ -18,6 +19,18 @@ CLAIM_SOURCE = (
     Path(__file__).resolve().parents[1]
     / "telectro_claim.py"
 )
+
+
+def isolate_claim_retirement(test_case, retire):
+    """Replace the dynamically imported retirement dependency in offline Claim tests."""
+    module = types.ModuleType("telephony.task_notification_email_authority")
+    module.retire_initial_arrival_on_claim = retire
+    # Restore this entry only. Other imports may initialize process-wide state.
+    if module.__name__ in sys.modules:
+        test_case.addCleanup(sys.modules.__setitem__, module.__name__, sys.modules[module.__name__])
+    else:
+        test_case.addCleanup(sys.modules.pop, module.__name__, None)
+    sys.modules[module.__name__] = module
 
 
 class FakeDatabase:
@@ -32,6 +45,7 @@ class FakeDatabase:
         self.team_members = {"tech@example.invalid"}
         self.rowcount = 0
         self.commits = 0
+        self.retire = mock.Mock(side_effect=self.record_retirement)
 
 
     def table_exists(self, doctype, cached=True):
@@ -94,12 +108,18 @@ class FakeDatabase:
         self.events.append("readback")
         return self.current_assign
 
+    def record_retirement(self, ticket):
+        assert ticket == "100"
+        assert self.rowcount == 1 and self.commits == 0
+        self.events.append("retire")
+
     def commit(self):
         self.events.append("commit")
         self.commits += 1
 
 
-def compile_actual_claim(db, user, normalize, capture):
+def compile_actual_claim(db, user, normalize, capture, *, test_case):
+    isolate_claim_retirement(test_case, db.retire)
     source = CLAIM_SOURCE.read_text(encoding="utf-8")
     tree = ast.parse(source)
 
@@ -194,6 +214,7 @@ class TestTaskNotificationClaimCapture(unittest.TestCase):
             user=self.USER,
             normalize=self.normalize,
             capture=self.capture,
+            test_case=self,
         )
 
     def assert_capture_arguments(self):
@@ -223,8 +244,8 @@ class TestTaskNotificationClaimCapture(unittest.TestCase):
         )
 
         self.assertEqual(
-            self.events[-3:],
-            ["normalize", "capture", "commit"],
+            self.events,
+            ["update", "rowcount", "readback", "retire", "normalize", "capture", "commit"],
         )
 
         self.assertEqual(self.db.commits, 1)
@@ -255,8 +276,8 @@ class TestTaskNotificationClaimCapture(unittest.TestCase):
         self.assertEqual(self.db.commits, 1)
 
         self.assertEqual(
-            self.events[-3:],
-            ["normalize", "capture", "commit"],
+            self.events,
+            ["update", "rowcount", "readback", "retire", "normalize", "capture", "commit"],
         )
 
     def test_unrecoverable_savepoint_rollback_prevents_commit(self):
@@ -275,6 +296,7 @@ class TestTaskNotificationClaimCapture(unittest.TestCase):
         self.assert_capture_arguments()
         self.assertEqual(self.db.commits, 0)
         self.assertNotIn("commit", self.events)
+        self.db.retire.assert_called_once_with("100")
 
     def test_repeated_owner_does_not_capture(self):
         claim = self.setup_claim(
@@ -291,6 +313,7 @@ class TestTaskNotificationClaimCapture(unittest.TestCase):
 
         self.normalize.assert_not_called()
         self.capture.assert_not_called()
+        self.db.retire.assert_not_called()
         self.assertEqual(self.db.commits, 0)
 
     def test_other_owner_does_not_capture(self):
@@ -308,6 +331,7 @@ class TestTaskNotificationClaimCapture(unittest.TestCase):
 
         self.normalize.assert_not_called()
         self.capture.assert_not_called()
+        self.db.retire.assert_not_called()
         self.assertEqual(self.db.commits, 0)
 
     def test_missing_ticket_does_not_capture(self):
@@ -322,6 +346,7 @@ class TestTaskNotificationClaimCapture(unittest.TestCase):
 
         self.normalize.assert_not_called()
         self.capture.assert_not_called()
+        self.db.retire.assert_not_called()
         self.assertEqual(self.db.commits, 0)
         self.assertEqual(self.events, [])
 

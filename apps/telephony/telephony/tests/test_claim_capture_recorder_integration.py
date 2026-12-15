@@ -6,15 +6,18 @@ import ast
 import copy
 import json
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
+
+from frappe.permissions import ALL_USER_ROLE, AUTOMATIC_ROLES, SYSTEM_USER_ROLE
 
 from telephony import time_booking_assignment_capture as capture
 from telephony import time_booking_assignment_history as history
 from telephony.tests.test_assignment_capture_recorder import MemoryDB
 from telephony.tests import test_assignment_capture_recorder as recorder_fixture
+from telephony.tests.test_task_notification_claim_capture import isolate_claim_retirement
 
 
 class ClaimDB(MemoryDB):
@@ -25,6 +28,7 @@ class ClaimDB(MemoryDB):
         self.rowcount = 0
         self.contested = False
         self.member = True
+        self.current_roles = ["TELECTRO-POC Role - Tech"]
         self.locked = False
         self.events = []
         self.notification_schema = True
@@ -52,7 +56,7 @@ class ClaimDB(MemoryDB):
     def get_values(self, doctype, filters, field, **kwargs):
         assert doctype == "Has Role" and field == "role"
         assert self.locked and kwargs == {"pluck": True, "for_update": True}
-        return ["TELECTRO-POC Role - Tech"]
+        return self.current_roles
 
     def exists(self, doctype, filters):
         if doctype == "ToDo":
@@ -108,20 +112,25 @@ class TestClaimCaptureRecorderIntegration(unittest.TestCase):
     def setUp(self):
         # Fixture reuse only: the accepted recorder component tests are not rerun.
         self.fixture = recorder_fixture.TestAssignmentCaptureRecorder()
-        self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
-        unmanaged = patch.dict(sys.modules, {
+        self.fixture.setUp()
+        permissions = ModuleType("frappe.permissions")
+        permissions.AUTOMATIC_ROLES = AUTOMATIC_ROLES
+        self.retire = Mock(side_effect=self.record_retirement)
+        isolate_claim_retirement(self, self.retire)
+        dependencies = patch.dict(sys.modules, {
+            "frappe.permissions": permissions,
             "telephony.managed_ticket_promotion": SimpleNamespace(promoted_pending=Mock(return_value=None)),
         })
-        unmanaged.start()
-        self.addCleanup(unmanaged.stop)
+        dependencies.start()
+        self.addCleanup(dependencies.stop)
         self.db = ClaimDB()
         self.fixture.db = self.db
         self.f = self.fixture.f
         self.f.db = self.f.local.db = self.db
         self.f.conf = {"telectro_assignment_history_capture": 1}
         self.f.session.user = "tech-a"
-        self.f.get_roles = lambda user: ["TELECTRO-POC Role - Tech"]
+        self.f.get_roles = lambda user: ["TELECTRO-POC Role - Tech", ALL_USER_ROLE, SYSTEM_USER_ROLE]
         self.f.has_permission = lambda *args, **kwargs: True
         self.f.get_all = lambda doctype, **kwargs: [copy.deepcopy(t)
             for t in self.db.assignments["todos"] if t["status"] == "Open"]
@@ -163,6 +172,12 @@ class TestClaimCaptureRecorderIntegration(unittest.TestCase):
                        capture_verified_task_ownership_transition=outbox)
         exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(path), "exec"), self.ns)
         self.claim = self.ns["telectro_claim_ticket"]
+
+    def record_retirement(self, ticket):
+        self.assertEqual(ticket, "T")
+        self.assertEqual(self.db.rowcount, 1)
+        self.assertEqual(self.db.commits, 0)
+        self.db.events.append("RETIRE_INITIAL_ARRIVAL")
 
     def assert_no_effects(self, allow_history=False):
         self.assertEqual(self.db.assignments["ticket"]["_assign"], "")
@@ -230,6 +245,7 @@ class TestClaimCaptureRecorderIntegration(unittest.TestCase):
         self.db.contested = True
         self.assertEqual(self.claim("T")["reason"], "already_claimed")
         self.assert_no_effects()
+        self.retire.assert_not_called()
 
     def test_second_claimant_is_denied(self):
         self.claim("T")
@@ -308,11 +324,24 @@ class TestClaimCaptureRecorderIntegration(unittest.TestCase):
         self.assertFalse(self.db.locked)
         self.assert_no_effects()
 
+        self.f.has_permission = lambda *a, **kw: True
+        self.db.exists = exists
+        self.db.current_roles = []
+        self.assertEqual(self.claim("T")["reason"], "not_authorized")
+        self.assertTrue(self.db.locked)
+        self.assert_no_effects()
+        self.retire.assert_not_called()
+
     def test_lock_first_and_only_one_final_commit(self):
         self.claim("T")
         self.assertIn("SELECT name FROM `tabHD Ticket`", self.db.events[0])
         self.assertEqual(self.db.events[-1], "COMMIT")
         self.assertEqual(self.db.events.count("COMMIT"), 1)
+        self.retire.assert_called_once_with("T")
+        self.assertLess(
+            self.db.events.index("SELECT ROW_COUNT()"),
+            self.db.events.index("RETIRE_INITIAL_ARRIVAL"),
+        )
 
     def test_capture_disabled_compatibility(self):
         self.f.conf.clear()
