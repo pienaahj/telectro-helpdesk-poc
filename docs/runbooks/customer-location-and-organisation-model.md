@@ -872,6 +872,46 @@ At this point the Location dataset promotion is complete.
 Do not continue changing the Location tree merely because a Customer portal user
 still resolves to another Campus.
 
+### Location Customer ownership verification
+
+Use the committed read-only verifier against the approved site in
+[Phase 15](production-runtime-release.md#phase-15--capture-the-pre-migration-application-state)
+and again in
+[Phase 18](production-runtime-release.md#phase-18--verify-the-migrated-database-state).
+The non-interactive production wrapper runs the verifier in the site's Bench
+context:
+
+```bash
+./bin/prod-bench.sh --site erp.telectro.co.za execute \
+  telephony.setup.location_customer_durability.verify_location_customer_ownership
+```
+
+Retain the exit status and returned JSON. Check `site`, `ok`,
+`relationship_count`, `verified_count`, `reconcilable_count`, `issue_count`,
+and the three detail lists. Interpret them as follows.
+
+| Result | Meaning | Disposition |
+| --- | --- | --- |
+| `verified` | An ERPNext Customer's default Campus exists as a group directly under `Pilot Sites` and points back to the same Customer through `Location.custom_customer`. | Retain the Campus and Customer identities for comparison. |
+| `reconcilable` | A valid Campus has one default-Campus claimant and a blank owner. | Treat each pair as a proposed backfill. Review it against the expected migration delta. |
+| `issues` | Multiple Customers claim a Campus, the Campus is missing or invalid, or its current owner conflicts with the expected Customer. | Stop and review the exact issue. The reconciliation refuses all writes while issues exist. |
+
+`ok=true` means there are no issues. It can accompany proposed backfills.
+Before migration, require zero issues and review any exact proposed pairs.
+After migration, require zero issues and zero reconcilable pairs. Compare
+the verified identities against the pre-migration result and approved
+delta. The check covers ERPNext Customer default-Campus relationships.
+Continue to use the distinct Portal and Location import acceptance checks.
+
+The verifier has no application writes. The registered `after_migrate`
+hook calls `ensure_location_customer_ownership` to fill approved
+unambiguous blanks and verify the result. The explicit
+`apply_location_customer_ownership` operator entry point can commit that
+same reconciliation and requires separate authorization outside migration.
+Use the verifier for release evidence.
+[Verifier and reconciliation](../../apps/telephony/telephony/setup/location_customer_durability.py#L42) ·
+[Migration hook](../../apps/telephony/telephony/hooks.py#L403)
+
 ### 9. Customer Campus resolution
 
 Location promotion and Customer Campus resolution are separate acceptance layers.

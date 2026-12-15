@@ -431,6 +431,15 @@ interrupted attempt. Use a separate upgrade-path site with an empty
 business baseline for the full UCC regressions when the historical
 migration proof uses retained rows.
 
+For the historical upgrade, retain the Managed Email storage and
+reservation dispositions and the approved activation and job state
+comparisons required by the
+[production runbook](production-runtime-release.md#configuration-and-evidence-to-preserve).
+Use the same artifact-prepared Migration Packaging validator for
+`--site-clean` after clean install and `--site-upgrade` after each upgrade
+pass, as specified in Phase 5. Qualify each supported physical Ticket
+index layout on an isolated site.
+
 The dedicated UCC validator captures exact record identities and row hashes
 from independent read-only MariaDB connections before and after regression
 execution. It also checks public and private attachment content hashes.
@@ -439,6 +448,84 @@ total counts agree. After a regression failure, retain the fresh
 containment output and leave the residual state available for investigation.
 A passing subset or successful containment check cannot substitute for
 the complete site result.
+
+#### PR #436 Assignment Rule authorization evidence (D1)
+
+The accepted B1.7 correction is identified by patch SHA-256
+`b107f9c1c57a01b0864cc6e97671df7ee197510999ede609cad8798845c63948`
+on base `073392b037ed497da9fbdac65d3da03b8dca9539`. Record the final source
+commit at source freeze and verify the three reviewed files against the
+candidate. The UCC site validator already selects the same 21 focused
+identities, with 13 in `test_hd_ticket_assignment_authority` and eight in
+`test_hd_ticket_assignment_lifecycle`. Keep the existing UCC count and
+identity contract. [Authorization regressions](../../apps/telephony/telephony/tests/test_hd_ticket_assignment_authority.py#L139) ·
+[Native lifecycle regressions](../../apps/telephony/telephony/tests/test_hd_ticket_assignment_lifecycle.py)
+
+The reviewed source-overlay run executed the 21 focused tests. A separate
+physical MariaDB and Redis proof on the overlay observed an inline
+assignment, six native RQ jobs with the original requester, a successful
+native worker invocation and denial after disabling the requester.
+Protected records and unrelated synthetic Tickets matched. Preserve the
+original B1.7 harness and its evidence. These results precede
+qualification of the final immutable image.
+
+For the final immutable candidate retain the 21 focused results in the
+existing UCC site log. Use the separately identified private B2.1
+package containing `run-worker-proof-b2-1`, `site-proof-b2-1.py`,
+`d1-source.sha256` and `WORKER-SHA256SUMS`. Reconcile its manifest against
+the independently reviewed package before running it. Use its own fresh,
+migrated `frontend` project with the same immutable image. Keep scheduled
+work, registered workers and transport disabled. Use the read-only
+validator bind from the approved candidate checkout. The helper calls
+`validate-isolated-site.py ucc --inspect-only` without
+`--source-overlay`, checks the inspected image and executes the harness in
+that Bench. The harness checks site and database isolation and provisions
+its synthetic fixtures.
+
+```bash
+(cd "$B2_1_EVIDENCE" && shasum -a 256 -c WORKER-SHA256SUMS)
+bash "$B2_1_EVIDENCE/run-worker-proof-b2-1" "$CANDIDATE_CHECKOUT" \
+  "$QUALIFICATION_STAGING" "$QUALIFICATION_PROJECT" \
+  "$QUALIFICATION_RUNTIME_IMAGE_ID" "$QUALIFICATION_DB_IMAGE_ID" \
+  "$QUALIFICATION_REDIS_IMAGE_ID"
+```
+
+Retain the inspection, full image ID, source commit and manifests, inputs,
+executing source hashes, invocation and worker exit statuses, transcripts,
+and exact resource cleanup evidence. Require both exit statuses to be
+zero, exactly six `D1_QUEUED_TICKET_BINDING=` rows, and the exact markers
+`D1_SIX_CREATION_BINDINGS=PASS` and `D1_WORKER_PROOF_B2_1=PASS`. Each
+row must record the RQ job ID, site, exact queued and persisted Ticket
+names and creation values, bound requester and Frappe job user. Match the
+queued creation to `str(ticket.creation)` from the committed Ticket using
+the application's identity convention. Require the authorized inline and
+worker assignments, disabled-requester denial and unchanged protected
+records and unrelated Tickets. Review the expected revoked-requester
+`PermissionError` against the final state checks. Automatic retry context
+loss remains outside the executed physical proof.
+
+#### Protected runtime readiness rehearsal
+
+Use the production runbook's [protected readiness contract](production-runtime-release.md#protected-runtime-readiness)
+on a disposable predecessor site before migration. Use the candidate
+image and the pinned frontend image on the internal isolated network.
+Complete launcher inspection with the idle four-service topology first.
+For the HTTP rehearsal, start only the candidate Gunicorn process in the
+inspected Bench and a temporary nginx frontend on that network, with no
+published ports or production mounts. Set the nginx site header to the
+synthetic site and set its backend to the Bench service. Pause the
+scheduler and keep workers and dispatchers absent. Capture direct and
+internal routed HTTP status and bodies, nginx reload and process evidence,
+the site-aware database result, and the Compose health command's exit
+while ordinary maintenance is enabled. Verify the expected
+`503 SessionStopped` on both paths. On this synthetic site only, verify
+HTTP 200 and `pong` after the simulated approved maintenance removal
+and reconcile the Docker health result. If the qualification Bench has
+no Docker healthcheck, exercise the exact production health command and
+record its exit; Docker health itself is then verified during production
+R3. Remove the temporary frontend and stop Gunicorn before rerunning the
+launcher inspection or starting another qualification gate. Retain the
+transcript and exact cleanup evidence.
 
 ## 8. Evidence preservation
 

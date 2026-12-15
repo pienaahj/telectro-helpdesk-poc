@@ -137,10 +137,73 @@ class TestAssignmentMutationBoundary(TestCase):
 
 
 class TestAssignmentDispatch(TestCase):
+    def assignment_authority(self):
+        stack = self.enterContext(ExitStack())
+        actor = "coordinator@example.invalid"
+        session = stack.enter_context(patch.object(frappe, "session", frappe._dict(user=actor)))
+        db = stack.enter_context(patch.object(frappe, "db", Mock()))
+        db.get_value.return_value = (1, "System User")
+        roles = stack.enter_context(patch(
+            "telephony.customer_communication_privacy.current_roles",
+            return_value={"TELECTRO-POC Role - Coordinator Ops"},
+        ))
+        promoted = stack.enter_context(patch(
+            "telephony.managed_ticket_promotion.promoted_pending", return_value=None,
+        ))
+        docs = {}
+
+        def get_ticket(doctype, name, *, for_update=False):
+            if name not in docs:
+                docs[name] = frappe._dict(
+                    name=name, creation="2026-12-15 09:00:00", status="Open",
+                    custom_fulfilment_party="Telectro", _assign="[]",
+                    has_permission=Mock(return_value=True),
+                )
+            return docs[name]
+
+        get_doc = stack.enter_context(patch.object(frappe, "get_doc", side_effect=get_ticket))
+        todos = stack.enter_context(patch.object(assign_to, "_open_todos", return_value=[]))
+        apply = stack.enter_context(patch.object(lifecycle, "_apply_ticket_rules"))
+        enqueue = stack.enter_context(patch.object(frappe, "enqueue"))
+        return frappe._dict(actor=actor, session=session, db=db, roles=roles, promoted=promoted,
+                            docs=docs, get_doc=get_doc, todos=todos, apply=apply, enqueue=enqueue)
+
     def test_inline_bulk_locks_ticket_ids_in_canonical_order(self):
-        with patch.object(lifecycle, "_apply_ticket_rules") as apply:
-            lifecycle._bulk_ticket_assignments(["50", "1000", "20"])
-        self.assertEqual(apply.call_args_list, [call(None, "20"), call(None, "50"), call(None, "1000")])
+        f = self.assignment_authority()
+        lifecycle._bulk_ticket_assignments(["50", "1000", "20", "20"])
+        expected = ["20", "50", "1000"]
+        self.assertEqual([args[1] for args, kwargs in f.get_doc.call_args_list if kwargs.get("for_update")], expected)
+        self.assertEqual(f.apply.call_args_list, [call(f.docs[name], name) for name in expected])
+        f.db.get_value.assert_called_once_with("User", f.actor, ["enabled", "user_type"], for_update=True)
+        f.roles.assert_called_once_with(f.actor, for_update=True)
+        f.enqueue.assert_not_called()
+
+        for denial in ("write", "owned", "managed", "partner", "terminal", "external", "mixed", "technician"):
+            with self.subTest(denial=denial):
+                f.docs.clear()
+                f.apply.reset_mock()
+                denied = f.get_doc("HD Ticket", "50")
+                f.promoted.side_effect = lambda name: "pending" if (denial == "managed" and name == "50") else None
+                f.todos.side_effect = lambda name: [
+                    frappe._dict(allocated_to="owner@example.invalid")
+                ] if denial == "owned" and name == "50" else []
+                f.roles.return_value = {"TELECTRO-POC Role - Coordinator Ops"}
+                if denial == "write":
+                    denied.has_permission.return_value = False
+                elif denial == "partner":
+                    denied.custom_fulfilment_party = "Partner"
+                elif denial == "terminal":
+                    denied.status = "Resolved"
+                elif denial == "external":
+                    f.roles.return_value = {"Customer"}
+                elif denial == "mixed":
+                    f.roles.return_value.add("TELECTRO-POC Role - Partner")
+                elif denial == "technician":
+                    f.roles.return_value = {"TELECTRO-POC Role - Tech"}
+                with self.assertRaises(frappe.PermissionError):
+                    lifecycle._bulk_ticket_assignments(["20", "50"])
+                f.apply.assert_not_called()
+                f.enqueue.assert_not_called()
 
     def test_non_ticket_bulk_delegates_to_native(self):
         with patch.object(assignment_rule, "bulk_apply", return_value="native") as native:
@@ -148,6 +211,7 @@ class TestAssignmentDispatch(TestCase):
         native.assert_called_once_with("Task", '["T-1"]')
 
     def test_queued_method_is_resolved_before_before_job_on_cold_worker(self):
+        f = self.assignment_authority()
         events = []
 
         def resolve(path):
@@ -158,20 +222,43 @@ class TestAssignmentDispatch(TestCase):
         def install():
             events.append("install")
 
+        names = [str(i) for i in range(1, 7)]
+        f.get_doc("HD Ticket", "6").has_permission.return_value = False
+        with self.assertRaises(frappe.PermissionError):
+            lifecycle._bulk_ticket_assignments(names)
+        f.enqueue.assert_not_called()
+        f.apply.assert_not_called()
+        f.docs["6"].has_permission.return_value = True
+
         with (
-            patch.object(frappe, "enqueue") as enqueue,
             patch.object(frappe, "get_attr", side_effect=resolve),
             patch.object(frappe, "get_hooks", side_effect=lambda name: [install] if name == "before_job" else []),
-            patch.object(frappe, "db", Mock()),
             patch.object(lifecycle, "install", side_effect=install),
-            patch.object(lifecycle, "_apply_ticket_rules", side_effect=lambda doc, name: events.append(("contained", name))),
         ):
-            lifecycle._bulk_ticket_assignments([str(i) for i in range(1, 7)])
-            self.assertEqual(enqueue.call_count, 6)
-            path, = enqueue.call_args_list[0].args
+            lifecycle._bulk_ticket_assignments(names)
+            self.assertEqual(f.enqueue.call_count, 6)
+            path, = f.enqueue.call_args_list[0].args
+            payload = dict(f.enqueue.call_args_list[0].kwargs)
+            self.assertTrue(payload.pop("enqueue_after_commit"))
+            self.assertEqual(payload, {"name": "1", "actor": f.actor, "creation": f.docs["1"].creation})
+            f.apply.side_effect = lambda doc, name: events.append(("contained", name))
             execute_job(frappe.local.site, path, None, "synthetic-job",
-                        enqueue.call_args_list[0].kwargs, is_async=False)
+                        payload, is_async=False)
         self.assertEqual(events, ["resolve", "install", "install", ("contained", "1")])
+        f.apply.assert_called_once_with(f.docs["1"], "1")
+
+        for denial in ("revoked", "disabled", "wrong actor", "owned", "recreated", "old payload"):
+            with self.subTest(denial=denial), patch.object(lifecycle, "install"):
+                f.apply.reset_mock()
+                f.session.user = "Administrator" if denial == "wrong actor" else f.actor
+                f.db.get_value.return_value = (0 if denial == "disabled" else 1, "System User")
+                f.roles.return_value = set() if denial == "revoked" else {"TELECTRO-POC Role - Coordinator Ops"}
+                f.docs["1"].creation = "2026-12-15 10:00:00" if denial == "recreated" else payload["creation"]
+                f.todos.return_value = [frappe._dict(allocated_to="owner@example.invalid")] if denial == "owned" else []
+                kwargs = {"name": "1"} if denial == "old payload" else payload
+                with self.assertRaises(frappe.PermissionError):
+                    lifecycle.apply_queued_ticket_assignment(**kwargs)
+                f.apply.assert_not_called()
 
     def test_cold_worker_rejects_legacy_hd_ticket_callable_before_it_can_run(self):
         legacy = "frappe.automation.doctype.assignment_rule.assignment_rule.apply"

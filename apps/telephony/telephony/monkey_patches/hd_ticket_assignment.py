@@ -101,23 +101,75 @@ def reject_legacy_ticket_assignment_job(method, kwargs):
         raise frappe.ValidationError("Resubmit this HD Ticket Assignment Rule job through Bulk Apply.")
 
 
-def apply_queued_ticket_assignment(name):
-    """Stable worker entry point, independent of before_job callable replacement."""
+def _lock_bulk_assignment_targets(names, actor, *, expected_creation=None):
+    from telephony.customer_communication_privacy import classify_actor_roles, current_roles
+    from telephony.managed_ticket_promotion import promoted_pending
+    from telephony.overrides.assign_to import _get_hd_ticket_assignment_state, _is_operational_intervention_user
+
+    denied = "Bulk Apply requires assignment authority over an unowned internal Ticket."
+    if not actor or actor == "Guest" or actor != frappe.session.user:
+        raise frappe.PermissionError(denied)
+
+    tickets = []
+    for name in names:
+        # The snapshot that sees the Ticket also sees its immutable promotion link.
+        previous = frappe.get_doc(TICKET, name)
+        if promoted_pending(name):
+            raise frappe.PermissionError(denied)
+        state = _get_hd_ticket_assignment_state(name)
+        ticket = state["doc"]
+        creation = str(ticket.creation)
+        if (
+            ticket.creation != previous.creation
+            or (expected_creation is not None and creation != expected_creation)
+            or ticket.status != "Open"
+            or state["fulfilment_party"] != "Telectro"
+            or not state["is_pool"]
+        ):
+            raise frappe.PermissionError(denied)
+        tickets.append(ticket)
+
+    identity = frappe.db.get_value("User", actor, ["enabled", "user_type"], for_update=True)
+    if identity != (1, "System User"):
+        raise frappe.PermissionError(denied)
+    # Frappe grants Administrator effective roles independently of persisted Has Role rows.
+    if actor != "Administrator":
+        roles = current_roles(actor, for_update=True)
+        if classify_actor_roles(roles) != "internal" or not _is_operational_intervention_user(actor, roles=roles):
+            raise frappe.PermissionError(denied)
+    for ticket in tickets:
+        if not ticket.has_permission("write", user=actor):
+            raise frappe.PermissionError(denied)
+    return tickets
+
+
+def apply_queued_ticket_assignment(name, actor=None, creation=None):
+    """Reauthorize the submitting actor on the worker's current locked Ticket."""
+    if not actor or not creation:
+        raise frappe.PermissionError("Resubmit this HD Ticket Assignment Rule job through Bulk Apply.")
     install()
-    return _apply_ticket_rules(None, name)
+    ticket, = _lock_bulk_assignment_targets((name,), actor, expected_creation=creation)
+    return _apply_ticket_rules(ticket, ticket.name)
 
 
 def _bulk_ticket_assignments(docnames):
-    names = frappe.parse_json(docnames)
-    if len(names) > 5:
-        for name in names:
+    names = sorted({str(name) for name in frappe.parse_json(docnames)}, key=lambda name: (cint(name), name))
+    if not names:
+        return
+    actor = frappe.session.user
+    tickets = _lock_bulk_assignment_targets(names, actor)
+    if len(tickets) > 5:
+        for ticket in tickets:
             frappe.enqueue(
                 "telephony.monkey_patches.hd_ticket_assignment.apply_queued_ticket_assignment",
-                name=name,
+                name=ticket.name,
+                actor=actor,
+                creation=str(ticket.creation),
+                enqueue_after_commit=True,
             )
         return
-    for name in sorted(names, key=lambda value: (cint(value), str(value))):
-        _apply_ticket_rules(None, name)
+    for ticket in tickets:
+        _apply_ticket_rules(ticket, ticket.name)
 
 
 @frappe.whitelist()

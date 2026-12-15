@@ -35,7 +35,7 @@ def _roles_for(user: str) -> set[str]:
         return set()
 
 
-def _is_operational_intervention_user(user: str) -> bool:
+def _is_operational_intervention_user(user: str, *, roles=None) -> bool:
     """
     Users allowed to intervene in assignment state for the pilot.
     Keep this narrow.
@@ -43,7 +43,8 @@ def _is_operational_intervention_user(user: str) -> bool:
     if not user or user == "Administrator":
         return True
 
-    roles = _roles_for(user)
+    if roles is None:
+        roles = _roles_for(user)
 
     allowed = {
         "System Manager",
