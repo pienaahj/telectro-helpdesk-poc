@@ -4,6 +4,7 @@ import frappe
 
 from telephony.customer_communication_privacy import get_current_actor_access
 from telephony.email_intake_receipts import RECEIPT
+from telephony.managed_ticket_access import _has_managed_working_scope
 from telephony.managed_ticket_promotion import promoted_pending
 from telephony.pending_email_replies import PENDING_INTAKE, prior_payload
 
@@ -41,6 +42,10 @@ def submission_evidence(ticket_name):
         return None
     pending_name = promoted_pending(ticket_name)
     if not pending_name:
+        return None
+    # Submission evidence retains the working scope even when Ticket read is broader.
+    ticket = frappe.get_doc("HD Ticket", ticket_name)
+    if not _has_managed_working_scope(ticket, frappe.session.user):
         return None
     pending = frappe.get_doc(PENDING_INTAKE, pending_name)
     result = prior_payload(pending)

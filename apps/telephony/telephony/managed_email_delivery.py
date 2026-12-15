@@ -15,6 +15,7 @@ from uuid import uuid4
 import frappe
 from frappe.email.doctype.email_queue.email_queue import EmailQueue
 
+from telephony.authority_state import _authority_root, _require_new_authority_operation
 from telephony.customer_communication_privacy import managed_acknowledgement_scope
 from telephony.email01_validation import _evaluate_entitlement
 from telephony.email02_clarification import INTENT_DOCTYPE as CLARIFICATION, is_single_address
@@ -74,13 +75,9 @@ def _still_entitled(authority, area, campus):
     return decision.decision == "allowed"
 
 
-def _eligible(scope, kind, name):
+def _eligible(scope, kind, name, pending):
     if kind not in INTENTS:
         raise frappe.PermissionError("Managed email intent type conflicts with its binding.")
-    pending_name = frappe.db.get_value(kind, name, "pending_intake")
-    if not pending_name:
-        raise frappe.PermissionError("Managed email intent has no pending intake.")
-    pending = frappe.get_doc(PENDING_INTAKE, pending_name, for_update=True)
     payload = prior_payload(pending)
     established = payload.get("established_authority") or {}
     receiving = (pending.email_account, pending.receiving_folder)
@@ -93,8 +90,8 @@ def _eligible(scope, kind, name):
     if _identity(original) != expected or original.sender.authorized_campus not in (None, campus):
         raise frappe.PermissionError("Current requester authority is unavailable.")
 
-    # Recipient is immutable. Acquire current authority locks before the
-    # Ticket or intent lock, in the same order as a managed inbound reply.
+    # The caller holds Pending and the root across both participant reads.
+    # Recipient identity is immutable and rechecked on the locked intent.
     address = frappe.db.get_value(kind, name, "recipient")
     recipient = original if address == original.sender.address else current_authority(address)
     if _identity(recipient) != expected:
@@ -146,7 +143,7 @@ def _eligible(scope, kind, name):
         or source.thread_revision != payload.get("revision")
     ):
         raise frappe.PermissionError("Managed email receipt and current intent scope conflict.")
-    return intent, pending, ticket, source.thread_revision
+    return intent, ticket, source.thread_revision
 
 
 def _wire(scope, intent):
@@ -169,36 +166,38 @@ def bind_queue(kind, name):
     """Create one parked native queue binding. The caller owns the commit."""
     scope = _scope()
     key = _key(kind, name)
+    _require_new_authority_operation()
     # The pending lock serializes creation. Check for an existing binding
     # before enforcing current eligibility, so replay can inspect stale work.
     anchor = frappe.db.get_value(kind, name, "pending_intake")
     if not anchor:
         raise frappe.DoesNotExistError("Managed email intent is missing.")
-    frappe.get_doc(PENDING_INTAKE, anchor, for_update=True)
-    existing = frappe.db.get_value(DELIVERY, key, "queue_name", for_update=True)
-    if existing:
-        return existing
+    pending = frappe.get_doc(PENDING_INTAKE, anchor, for_update=True)
+    with _authority_root():
+        existing = frappe.db.get_value(DELIVERY, key, "queue_name", for_update=True)
+        if existing:
+            return existing
 
-    intent, pending, ticket, revision = _eligible(scope, kind, name)
-    mime = _wire(scope, intent)
-    wire = mime.as_bytes()
-    mid = message_id(str(mime["Message-ID"]))
-    token = creating_delivery.set(key)
-    try:
-        queue = EmailQueue.new({
-            "reference_doctype": DELIVERY, "reference_name": key, "recipients": [intent.recipient],
-            "sender": scope.sender, "message": wire.decode("ascii"), "message_id": mid,
-            "status": "Error", "attachments": "[]", "add_unsubscribe_link": 0,
-        }, ignore_permissions=True)
-        frappe.get_doc({
-            "doctype": DELIVERY, "event_key": key, "intent_doctype": kind, "intent_name": name,
-            "pending_intake": pending.name, "ticket": str(ticket.name) if ticket else None,
-            "queue_name": queue.name, "recipient": intent.recipient, "thread_revision": revision,
-            "message_id": mid, "mime_fingerprint": sha256(wire).hexdigest(), "state": "Queued",
-        }).insert(ignore_permissions=True)
-    finally:
-        creating_delivery.reset(token)
-    return queue.name
+        intent, ticket, revision = _eligible(scope, kind, name, pending)
+        mime = _wire(scope, intent)
+        wire = mime.as_bytes()
+        mid = message_id(str(mime["Message-ID"]))
+        token = creating_delivery.set(key)
+        try:
+            queue = EmailQueue.new({
+                "reference_doctype": DELIVERY, "reference_name": key, "recipients": [intent.recipient],
+                "sender": scope.sender, "message": wire.decode("ascii"), "message_id": mid,
+                "status": "Error", "attachments": "[]", "add_unsubscribe_link": 0,
+            }, ignore_permissions=True)
+            frappe.get_doc({
+                "doctype": DELIVERY, "event_key": key, "intent_doctype": kind, "intent_name": name,
+                "pending_intake": pending.name, "ticket": str(ticket.name) if ticket else None,
+                "queue_name": queue.name, "recipient": intent.recipient, "thread_revision": revision,
+                "message_id": mid, "mime_fingerprint": sha256(wire).hexdigest(), "state": "Queued",
+            }).insert(ignore_permissions=True)
+        finally:
+            creating_delivery.reset(token)
+        return queue.name
 
 
 def _verified_wire(queue, delivery, intent, scope):
@@ -236,6 +235,7 @@ def _clean_worker_transaction():
 def deliver(queue_name, *, retry_definite=False):
     """Private worker entry point. An in-flight record is held indefinitely."""
     scope = _scope()
+    _require_new_authority_operation()
     if not _clean_worker_transaction():
         raise frappe.PermissionError("Managed email delivery requires a clean worker transaction.")
     try:
@@ -245,30 +245,31 @@ def deliver(queue_name, *, retry_definite=False):
         )
         if not candidate:
             raise frappe.PermissionError("Managed queue binding is unavailable.")
-        frappe.get_doc(PENDING_INTAKE, candidate.pending_intake, for_update=True)
-        state = frappe.db.get_value(DELIVERY, candidate.name, "state", for_update=True)
-        if state != "Queued" and not (state == "Failed" and retry_definite is True):
-            frappe.db.rollback()
-            return state
+        pending = frappe.get_doc(PENDING_INTAKE, candidate.pending_intake, for_update=True)
+        with _authority_root():
+            state = frappe.db.get_value(DELIVERY, candidate.name, "state", for_update=True)
+            if state != "Queued" and not (state == "Failed" and retry_definite is True):
+                frappe.db.rollback()
+                return state
 
-        intent, pending, ticket, revision = _eligible(scope, candidate.intent_doctype, candidate.intent_name)
-        binding = _locked_delivery(candidate.name)
-        if (
-            (binding.queue_name, binding.pending_intake, binding.recipient, binding.thread_revision)
-            != (queue_name, pending.name, intent.recipient, revision)
-            or (binding.ticket or None) != (str(ticket.name) if ticket else None)
-        ):
-            raise frappe.PermissionError("Managed delivery binding conflicts with current intent.")
-        queue = frappe.get_doc("Email Queue", queue_name, for_update=True)
-        wire = _verified_wire(queue, binding, intent, scope)
-        token = uuid4().hex
-        frappe.db.set_value(DELIVERY, binding.name, {
-            "state": "In Flight", "attempt_token": token, "attempt_count": (binding.attempt_count or 0) + 1,
-            "attempted_at": frappe.utils.now_datetime(), "resolved_at": None,
-        })
-        # Authorization linearizes here. No authority, pending, intent or
-        # queue locks are held while the bounded transport call runs.
-        frappe.db.commit()
+            intent, ticket, revision = _eligible(scope, candidate.intent_doctype, candidate.intent_name, pending)
+            binding = _locked_delivery(candidate.name)
+            if (
+                (binding.queue_name, binding.pending_intake, binding.recipient, binding.thread_revision)
+                != (queue_name, pending.name, intent.recipient, revision)
+                or (binding.ticket or None) != (str(ticket.name) if ticket else None)
+            ):
+                raise frappe.PermissionError("Managed delivery binding conflicts with current intent.")
+            queue = frappe.get_doc("Email Queue", queue_name, for_update=True)
+            wire = _verified_wire(queue, binding, intent, scope)
+            token = uuid4().hex
+            frappe.db.set_value(DELIVERY, binding.name, {
+                "state": "In Flight", "attempt_token": token, "attempt_count": (binding.attempt_count or 0) + 1,
+                "attempted_at": frappe.utils.now_datetime(), "resolved_at": None,
+            })
+            # Authorization linearizes here. No authority, pending, intent or
+            # queue locks are held while the bounded transport call runs.
+            frappe.db.commit()
     except Exception:
         frappe.db.rollback()
         raise

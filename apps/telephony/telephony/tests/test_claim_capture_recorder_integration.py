@@ -150,7 +150,7 @@ class TestClaimCaptureRecorderIntegration(unittest.TestCase):
         self.f.get_doc = get_doc
         def outbox(**values):
             self.db.assignments["outbox"].append(values)
-        wanted = {"_assignment_history_capture_enabled", "_require_claim_authorization",
+        wanted = {"_assignment_history_capture_enabled", "_require_claim_authorization", "_lock_claim_pending",
             "_normalize_assignment", "_atomic_claim", "_claim_with_assignment_capture",
             "telectro_claim_ticket", "_ClaimCaptureRejected"}
         path = Path(__file__).resolve().parents[1] / "telectro_claim.py"

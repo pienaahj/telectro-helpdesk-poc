@@ -302,6 +302,10 @@ require(
     result.wasSuccessful(),
     "Assignment Policy focused regressions failed",
 )
+require(
+    not (result.skipped or result.expectedFailures or result.unexpectedSuccesses),
+    "Assignment Policy must execute every regression with an unqualified result",
+)
 
 require(
     result.testsRun == expected_test_count,

@@ -34,6 +34,9 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
 
         def db_get_value(doctype, name, field, **kwargs):
             if doctype == "HD Ticket":
+                if field == "custom_intake_method":
+                    self.assertIn(name, {TICKET, "941"})
+                    return "Email"
                 self.assertEqual(name, TICKET)
                 self.assertEqual(
                     field,

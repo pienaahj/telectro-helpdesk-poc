@@ -199,13 +199,14 @@
             "
             autofocus
             @clear="() => (isExpanded = false)"
-            :uploadFunction="
-              (file: any) => uploadFunction(file, 'HD Ticket', props.ticketId)
-            "
+            :attachment-upload-args="followupUploadArgs"
           >
             <template #bottom-right>
+              <p v-if="followupConflict" role="alert" class="mr-2 text-sm text-ink-gray-6">
+                {{ __("The earlier follow-up was saved. Your draft is still here.") }}
+              </p>
               <Button
-                :label="__('Send')"
+                :label="followupConflict ? __('Send as new follow-up') : __('Send')"
                 theme="gray"
                 variant="solid"
                 :disabled="$refs.editor?.editor.isEmpty || send.loading"
@@ -234,7 +235,7 @@ import { socket } from "@/socket";
 import { useConfigStore } from "@/stores/config";
 import { globalStore } from "@/stores/globalStore";
 import { useTicketStatusStore } from "@/stores/ticketStatus";
-import { isContentEmpty, isCustomerPortal, uploadFunction } from "@/utils";
+import { isContentEmpty, isCustomerPortal } from "@/utils";
 import { Breadcrumbs, Button, call, createResource, toast } from "frappe-ui";
 import { __ } from "@/translation";
 import {
@@ -294,6 +295,17 @@ provide(ITicket, ticket);
 const editor = ref(null);
 const editorContent = ref("");
 const attachments = ref([]);
+let followupSubmissionId: string | undefined;
+const followupConflict = ref(false);
+const followupUploadArgs = computed(() =>
+  ticket.data?.portal_followup === true
+    ? {
+        doctype: "HD Ticket",
+        docname: props.ticketId,
+        method: "telephony.customer_ticket_followup.upload_customer_followup_attachment",
+      }
+    : undefined,
+);
 const showFeedbackDialog = ref(false);
 const isExpanded = ref(false);
 
@@ -338,7 +350,7 @@ const portalForegroundStyle = computed(() =>
     : {},
 );
 
-const send = createResource({
+const legacySend = createResource({
   url: "run_doc_method",
   debounce: 300,
   makeParams: () => ({
@@ -350,13 +362,40 @@ const send = createResource({
       attachments: attachments.value,
     },
   }),
-  onSuccess: () => {
-    editor.value.editor.commands.clearContent(true);
-    attachments.value = [];
-    isExpanded.value = false;
-    ticket.reload();
+  onSuccess: clearFollowupEditor,
+});
+
+const portalSend = createResource({
+  url: "telephony.customer_ticket_followup.add_customer_followup",
+  makeParams: () => ({
+    ticket_name: props.ticketId,
+    message: editorContent.value,
+    submission_id: followupSubmissionId,
+    attachments: attachments.value,
+  }),
+  onSuccess: clearFollowupEditor,
+  onError: (error) => {
+    if (
+      error?.response?.status === 409 &&
+      error.exc_type === "FollowupSubmissionConflict"
+    ) {
+      followupConflict.value = true;
+    }
   },
 });
+
+const send = computed(() =>
+  ticket.data?.portal_followup === true ? portalSend : legacySend,
+);
+
+function clearFollowupEditor() {
+  editor.value.editor.commands.clearContent(true);
+  attachments.value = [];
+  isExpanded.value = false;
+  followupSubmissionId = undefined;
+  followupConflict.value = false;
+  ticket.reload();
+}
 
 function updateField(name, value, callback = () => {}) {
   updateTicket(name, value);
@@ -364,10 +403,16 @@ function updateField(name, value, callback = () => {}) {
 }
 
 function sendEmail() {
-  if (isContentEmpty(editorContent.value) || send.loading) {
+  if (!showEditor.value || send.value.loading || isContentEmpty(editorContent.value)) {
     return;
   }
-  send.submit();
+  if (ticket.data?.portal_followup === true) {
+    if (!followupSubmissionId || followupConflict.value) {
+      followupSubmissionId = crypto.randomUUID();
+      followupConflict.value = false;
+    }
+  }
+  send.value.submit();
 }
 
 function openCustomerUpdateEditor() {
@@ -459,7 +504,9 @@ const breadcrumbs = computed(() => {
 
 const allowCustomerTicketClose = computed(() => false);
 
-const showEditor = computed(() => ticket.data.status !== "Closed");
+const showEditor = computed(() =>
+  ticket.data?.portal_followup ?? (ticket.data?.status !== "Closed"),
+);
 
 const customerVisibleCommunications = computed(() => {
   return [...(ticket.data?.communications || [])].sort(

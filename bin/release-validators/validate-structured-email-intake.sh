@@ -12,6 +12,7 @@ cd /home/frappe/frappe-bench
 import ast
 from collections import defaultdict
 from importlib import import_module
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
@@ -82,7 +83,7 @@ SITE_MODULES = {
     "test_pending_email_replies": 21,
     # Includes ordinary Claim numeric identity and managed/ordinary handoffs.
     "test_managed_ticket_promotion": 57,
-    "test_ticket_intake_method": 14,
+    "test_ticket_intake_method": 20,
     "test_ticket_permission_composition": 5,
     "test_phase2_migration_packaging": 5,
 }
@@ -165,12 +166,14 @@ def check_wiring():
     from helpdesk.hooks import grouped_hd_ticket_permission_query
     from helpdesk.overrides.email_account import CustomEmailAccount
     from helpdesk.overrides.managed_hd_ticket import ManagedHDTicket
+    from telephony.authority_mutations import AuthorityMutationDocument
     from telephony.managed_email_queue import TelectroEmailQueue
 
     helpdesk = import_module("helpdesk.hooks")
     telephony = import_module("telephony.hooks")
     controllers = {
-        "Email Account": (structured_email_intake.TelectroEmailAccount, CustomEmailAccount, EmailAccount),
+        "Email Account": (structured_email_intake.TelectroEmailAccount, AuthorityMutationDocument,
+                          CustomEmailAccount, EmailAccount),
         "Email Queue": (TelectroEmailQueue, EmailQueue),
         "HD Ticket": (ManagedHDTicket, HDTicket),
     }
@@ -238,7 +241,7 @@ def run_regressions(modules):
         require(suite.countTestCases() == expected, f"Discovered count mismatch: {module}")
         result = unittest.TextTestRunner(stream=sys.stdout, verbosity=1).run(suite)
         require(result.wasSuccessful() and result.testsRun == expected
-                and not result.skipped and not result.expectedFailures,
+                and not result.skipped and not result.expectedFailures and not result.unexpectedSuccesses,
                 f"Regression failure, skip or count mismatch: {module}")
         print(f"MODULE={module} TESTS={expected} PASS")
 
@@ -316,17 +319,18 @@ def check_installed_schema(source_models):
 
 
 def run_isolated_site(source_models, controllers):
-    from frappe.utils import cint
-
+    path = Path("/qualification/release-validators/validate-isolated-site.py")
+    require(path.is_file(), "Run isolated qualification through validate-isolated-site.py")
+    spec = spec_from_file_location("release_site_guard", path)
+    guard = module_from_spec(spec)
+    spec.loader.exec_module(guard)
     os.chdir("sites")
-    frappe.init(site=SITE, sites_path=".")
     try:
-        require(cint(frappe.conf.get("pause_scheduler")) or cint(frappe.conf.get("disable_scheduler")),
-                "Pause the scheduler on the disposable frontend site before running site regressions")
+        guard.check_site_configuration(frappe, SITE)
+        frappe.init(site=SITE, sites_path=".")
         frappe.connect()
         frappe.set_user("Administrator")
-        require(frappe.get_installed_apps() == ["frappe", "erpnext", "helpdesk", "telephony"],
-                "Installed app order changed")
+        guard.check_site_database(frappe)
         from frappe.model.base_document import get_controller
 
         for name, classes in controllers.items():
@@ -340,6 +344,7 @@ def run_isolated_site(source_models, controllers):
         check_default_off()
         check_installed_schema(source_models)
         print("STRUCTURED_EMAIL_INTAKE_INSTALLED_SCHEMA_AND_CONTROLLERS=PASS")
+        guard.prepare_fixtures(frappe)
         run_regressions(SITE_MODULES)
     finally:
         frappe.destroy()

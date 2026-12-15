@@ -16,7 +16,7 @@ import frappe
 from frappe.email.receive import InboundMail
 from frappe.email.doctype.email_queue.email_queue import EmailQueue, send_now
 from frappe.email import queue as native_queue
-from frappe.model.base_document import get_controller
+from frappe.model.base_document import BaseDocument, get_controller
 from frappe.search.sqlite_search import SQLiteSearch
 from frappe.utils.response import build_response, download_private_file
 from helpdesk.api import search as helpdesk_search_api
@@ -26,6 +26,7 @@ from pymysql.err import IntegrityError
 from werkzeug.exceptions import Forbidden
 from werkzeug.http import parse_options_header
 
+from telephony.authority_state import _authority_root
 from telephony.email_authority import RULE, SenderAuthentication, current_authority
 from telephony.email01_validation import ServiceEntitlement, VerifiedSender
 from telephony.email02_clarification import INTENT_DOCTYPE
@@ -36,7 +37,8 @@ from telephony import customer_ticket_api_guard, structured_email_intake
 from telephony import managed_email_delivery as delivery, managed_imap_capture as imap_capture
 from telephony.managed_email_queue import bulk_retry
 from telephony.jobs import pull_pilot_inboxes
-from telephony.managed_ticket_classification import eligible_destination
+from telephony.managed_ticket_classification import _classification_preflight, eligible_destination
+from telephony.managed_ticket_access import search_legacy_helpdesk
 from telephony.managed_ticket_evidence import download_submission_attachment
 from telephony.realtime_ticket_authorization import require_ticket_realtime_access
 from telephony.telectro_claim import telectro_claim_ticket, telectro_handoff_ticket
@@ -80,6 +82,10 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             entitlements=(ServiceEntitlement(erp.name, "CCTV", True),),
             acknowledgement_authority=(self.sender, hd.name, erp.name),
         )
+        # Enrollment fixtures mutate authority. Close their transaction before
+        # starting a receipt operation, as the production receiver does.
+        self.commit()
+        self.fixture_committed = True
 
     def _message(self, *, complete=True, **options):
         submission = body(
@@ -92,7 +98,23 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         native = InboundMail(raw, self.account, append_to="HD Ticket")
         mail = PendingIntakeMail.from_parsed_mail(native)
         mail._intake = _synthetic_intake.get()
-        return mail.process()
+        try:
+            communication = mail.process()
+            self.commit()
+            return communication
+        except BaseException:
+            frappe.db.rollback()
+            raise
+
+    def _native_acknowledgement_enabled(self):
+        get_single_value = frappe.db.get_single_value
+
+        def read_setting(doctype, field, *args, **kwargs):
+            if (doctype, field) == ("HD Settings", "send_acknowledgement_email"):
+                return 1
+            return get_single_value(doctype, field, *args, **kwargs)
+
+        return patch.object(frappe.db, "get_single_value", side_effect=read_setting)
 
     def _acknowledgement(self, pending):
         name, = frappe.get_all(ACK_INTENT, filters={"pending_intake": pending}, pluck="name")
@@ -248,11 +270,15 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         return row
 
     def _authority_campus(self, suffix):
+        name = f"Authority {self.key} {suffix}"
         campus = frappe.get_doc({
-            "doctype": "Location", "location_name": f"Authority {self.key} {suffix}",
+            "doctype": "Location", "name": name, "location_name": name,
             "is_group": 1, "parent_location": "Pilot Sites",
             "custom_customer": self.relationship.erp_customer,
-        }).insert()
+        })
+        # These receive/classification tests need a committed policy row.
+        # The native Location tree lifecycle has its own integration tests.
+        BaseDocument.db_insert(campus)
         self.fixture_documents.insert(0, (campus.doctype, campus.name))
         self.commit()
         return campus
@@ -404,16 +430,22 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         self.assertFalse(protected.promoted_ticket)
         self.assertFalse(frappe.db.exists(INTENT_DOCTYPE, {"pending_intake": protected.name}))
 
-        # Once a technician investigates the uncertainty, classification
-        # still needs the area's actual entitlement and an owned Campus.
+        # Classification still needs the area's actual entitlement and an owned Campus.
+        def destination(campus):
+            proposed = frappe.get_doc("HD Ticket", ticket.name)
+            proposed.custom_site_group = campus
+            route = ("CCTV", proposed.agent_group, proposed.custom_site_group)
+            with _classification_preflight(ticket, ready.name, route, document=proposed):
+                current = frappe.get_doc("HD Ticket", ticket.name, for_update=True)
+                return eligible_destination(proposed, "CCTV", "fictional@example.invalid", previous=current)
+
         with patch("telephony.managed_ticket_classification.technician_eligible", return_value=True):
-            self.assertIsNone(eligible_destination(ticket, "CCTV", "fictional@example.invalid"))
+            self.assertIsNone(destination(None))
             self._authority_rule("Service", area="CCTV")
             campus = self._authority_campus("Classification")
-            ticket.custom_site_group = "Pilot Sites"
-            self.assertIsNone(eligible_destination(ticket, "CCTV", "fictional@example.invalid"))
-            ticket.custom_site_group = campus.name
-            self.assertEqual(eligible_destination(ticket, "CCTV", "fictional@example.invalid"), "CCTV")
+            self.assertIsNone(destination("Pilot Sites"))
+            frappe.db.rollback()
+            self.assertEqual(destination(campus.name), "CCTV")
 
     def test_email_authority_representation_revoked_between_submission_and_promotion(self):
         self._start_email_authority()
@@ -496,7 +528,8 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         with ThreadPoolExecutor(max_workers=1) as pool:
             pool.submit(revoke).result(timeout=15)
         self.assertEqual(frappe.db.get_value(RULE, grant.name, "decision"), "Allow")
-        self.assertFalse(current_authority(delegate).relationship)
+        with _authority_root():
+            self.assertFalse(current_authority(delegate).relationship)
         frappe.db.rollback()
 
     def test_email_authority_authorized_partial_promotes_and_reply_uses_current_grant(self):
@@ -1129,8 +1162,7 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
 
         # Both managed-scope fall-through and default-off mail must use native
         # acknowledgement. Observe Helpdesk's call at its mail boundary.
-        frappe.db.set_single_value("HD Settings", "send_acknowledgement_email", 1)
-        with patch.object(frappe, "sendmail") as native_send:
+        with self._native_acknowledgement_enabled(), patch.object(frappe, "sendmail") as native_send:
             _, ordinary = self._mime(subject=f"Outside template {self.key}", body="Ordinary email.")
             ordinary_communication = self._receive(ordinary)
             self.assertEqual(ordinary_communication.reference_doctype, "HD Ticket")
@@ -1176,12 +1208,12 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         self.assertFalse(frappe.db.exists(ACK_INTENT, {"pending_intake": original.reference_name, "recipient": self.sender}))
 
     def test_actual_first_write_true_pool_native_acknowledgement_and_unique_link(self):
-        frappe.db.set_single_value("HD Settings", "send_acknowledgement_email", 1)
-        frappe.get_doc({
+        assignment_policy = frappe.get_doc({
             "doctype": "TELECTRO Assignment Policy", "enabled": 1,
             "coverage_scope": "Customer", "customer": self.relationship.erp_customer,
             "service_area": "CCTV", "assignment_mode": "Round Robin",
         }).insert()
+        self.fixture_documents.insert(0, (assignment_policy.doctype, assignment_policy.name))
         rule = frappe.db.get_value("HD Team", "CCTV", "assignment_rule")
         cursor = frappe.db.get_value("Assignment Rule", rule, "last_user")
         first_writes = []
@@ -1199,6 +1231,7 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
 
         _, raw = self._message()
         with (
+            self._native_acknowledgement_enabled(),
             patch.object(controller, "db_insert", capture_first_write),
             patch.dict(frappe.conf, {"telectro_assignment_history_capture": 1}),
         ):
@@ -1258,8 +1291,17 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         self.assertEqual(self._acknowledgement(pending.name).name, intent.name)
 
     def _cleanup_committed(self):
+        # Native teardown still runs its authorization and deletion hooks.
+        # The global activity feed is outside this fixture's lifecycle assertions.
+        with patch("frappe.model.delete_doc.insert_feed"):
+            self._delete_committed_fixture()
+
+    def _delete_committed_fixture(self):
         if not self.fixture_committed:
             return super()._cleanup_committed()
+        from telephony.authority_mutations import delete_authority_doc
+        from telephony.authority_state import DOCTYPE as AUTHORITY_STATE, _authority_root
+
         frappe.set_user("Administrator")
         frappe.db.rollback()
         communications = frappe.get_all("Communication", filters={
@@ -1298,9 +1340,9 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         for name in pendings:
             for kind in (ACK_INTENT, INTENT_DOCTYPE):
                 for intent in frappe.get_all(kind, filters={"pending_intake": name}, pluck="name"):
-                    frappe.delete_doc(kind, intent, ignore_permissions=True)
+                    frappe.delete_doc(kind, intent, ignore_permissions=True, delete_permanently=True)
         for row in receipts:
-            frappe.delete_doc(RECEIPT, row.name, ignore_permissions=True)
+            frappe.delete_doc(RECEIPT, row.name, ignore_permissions=True, delete_permanently=True)
         for name in pendings:
             frappe.db.set_value(PENDING_INTAKE, name, {"original_communication": None, "promoted_ticket": None})
         for row in communications:
@@ -1309,32 +1351,50 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             for name in frappe.get_all("File", filters={
                 "attached_to_doctype": "Communication", "attached_to_name": row.name,
             }, pluck="name"):
-                frappe.delete_doc("File", name, ignore_permissions=True)
-            frappe.delete_doc("Communication", row.name, ignore_permissions=True)
+                frappe.delete_doc("File", name, ignore_permissions=True, delete_permanently=True)
+            frappe.delete_doc("Communication", row.name, ignore_permissions=True, delete_permanently=True)
+            frappe.db.delete("Comment", {"reference_doctype": "Communication", "reference_name": row.name})
+            frappe.db.delete("Version", {"ref_doctype": "Communication", "docname": row.name})
         for name in pendings:
-            frappe.delete_doc(PENDING_INTAKE, name, ignore_permissions=True)
+            frappe.delete_doc(PENDING_INTAKE, name, ignore_permissions=True, delete_permanently=True)
         for name in tickets:
+            history_type = "TELECTRO Ticket Assignment History"
+            history = frappe.get_all(history_type, {"ticket": str(name)}, pluck="name")
+            if history:
+                frappe.db.delete("Version", {"ref_doctype": history_type, "docname": ("in", history)})
             for doctype in (
                 "TELECTRO Assignment Capture Receipt", "TELECTRO Ticket Assignment History",
                 "TELECTRO Task Notification Intent", "TELECTRO Assignment Handoff Log",
             ):
                 frappe.db.delete(doctype, {"ticket": str(name)})
             frappe.db.delete("ToDo", {"reference_type": "HD Ticket", "reference_name": str(name)})
-            frappe.delete_doc("HD Ticket", name, ignore_permissions=True)
+            frappe.delete_doc("HD Ticket", name, ignore_permissions=True, delete_permanently=True)
+            frappe.db.delete("Comment", {"reference_doctype": "HD Ticket", "reference_name": str(name)})
+            frappe.db.delete("Version", {"ref_doctype": "HD Ticket", "docname": str(name)})
         for name in getattr(self, "fixture_team_members", []):
             frappe.db.delete("HD Team Member", {"name": name})
         for doctype, name in self.fixture_documents:
+            if not frappe.db.exists(doctype, name):
+                continue
             if doctype == "Employee":
                 worker = frappe.db.get_value("Employee", name, "user_id")
                 for permission in frappe.get_all("User Permission", filters={"user": worker}, pluck="name"):
-                    frappe.delete_doc("User Permission", permission, ignore_permissions=True)
+                    frappe.delete_doc("User Permission", permission, ignore_permissions=True, delete_permanently=True)
             if doctype == "Location":
-                # ERPNext updates the ancestor map on delete. Include its
-                # writes in the fixture cleanup transaction.
-                with patch.object(frappe.db, "commit"):
-                    frappe.delete_doc(doctype, name, ignore_permissions=True)
+                campus = frappe.get_doc(doctype, name)
+                self.assertEqual(campus.custom_customer, self.relationship.erp_customer)
+                self.assertFalse(campus.lft or campus.rgt)
+                self.assertFalse(frappe.db.exists("Location", {"parent_location": name}))
+                frappe.db.delete(doctype, {"name": name})
             else:
-                frappe.delete_doc(doctype, name, ignore_permissions=True)
+                delete_authority_doc(doctype, name, ignore_permissions=True, delete_permanently=True)
+            frappe.db.delete("Version", {"ref_doctype": doctype, "docname": name})
+            if doctype == "User":
+                frappe.db.delete("Comment", {"reference_doctype": "User", "reference_name": name})
+                frappe.db.delete("Deleted Document", {"deleted_doctype": "Notification Settings", "deleted_name": name})
+        with _authority_root():
+            # These scopes belong to this UUID's committed synthetic records.
+            frappe.db.delete(AUTHORITY_STATE, {"scope_key": ("like", f"%{self.key}%")})
         self.commit()
         self.fixture_committed = False
         for name in pendings:
@@ -1727,44 +1787,107 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         comm = self._receive(raw)
         return frappe.get_doc(PENDING_INTAKE, comm.reference_name).promoted_ticket
 
+    def _assert_managed_read(self, ticket):
+        self.assertEqual([str(name) for name in frappe.get_list(
+            "HD Ticket", filters={"name": ticket}, pluck="name",
+        )], [str(ticket)])
+        self.assertTrue(frappe.has_permission("HD Ticket", "read", doc=ticket))
+        self.assertEqual(str(customer_ticket_api_guard.get_one(ticket)["name"]), str(ticket))
+
+    def _assert_managed_search(self, ticket, users):
+        with TemporaryDirectory() as directory:
+            index = HelpdeskSearch()
+            index.db_path = str(Path(directory) / "helpdesk.db")
+            index._ensure_fts_table()
+            _index_documents(index, [index.prepare_document(frappe.get_doc("HD Ticket", ticket))])
+            with patch("helpdesk.search_sqlite.HelpdeskSearch", return_value=index):
+                for user, allowed in users:
+                    with self.subTest(search_user=user):
+                        frappe.set_user(user)
+                        result = helpdesk_search_api.search("recording")
+                        self.assertEqual(any(str(row["name"]) == str(ticket) for row in result["results"]), allowed)
+                        legacy = [{"title": "Tickets", "items": [{"name": ticket}]}]
+                        with patch("helpdesk.search.search", return_value=legacy):
+                            self.assertEqual(bool(search_legacy_helpdesk("recording")[0]["items"]), allowed)
+
+    def _assert_cannot_work_managed_ticket(self, ticket, user, eligible):
+        frappe.set_user(user)
+        self.assertEqual(telectro_claim_ticket(ticket), {"ok": 0, "reason": "not_authorized"})
+        self.assertFalse(frappe.has_permission("HD Ticket", "write", doc=ticket))
+        original, = frappe.get_all("HD Ticket", filters={"name": ticket}, fields=[
+            "subject", "agent_group", "custom_service_area", "_assign",
+        ])
+        for change in (
+            {"subject": "Unauthorized mutation"},
+            {"custom_service_area": "Routing", "agent_group": "Routing"},
+            {"_assign": json.dumps([user])},
+        ):
+            with self.subTest(change=change), self.assertRaises(frappe.PermissionError):
+                frappe.get_doc("HD Ticket", ticket).update(change).save()
+        self.assertEqual(telectro_handoff_ticket(ticket, eligible, "Unauthorized handoff"),
+                         {"ok": 0, "reason": "not_permitted"})
+        frappe.set_user("Administrator")
+        self.assertEqual(telectro_handoff_ticket(ticket, user, "Ineligible destination"),
+                         {"ok": 0, "reason": "destination_not_eligible"})
+        self.assertEqual(frappe.db.get_value("HD Ticket", ticket, tuple(original), as_dict=True), original)
+        self.assertFalse(frappe.db.exists("ToDo", {
+            "reference_type": "HD Ticket", "reference_name": ticket, "status": "Open",
+        }))
+
     def test_fallback_list_and_detail_are_scoped_to_non_privileged_team_members(self):
+        """Both Technicians can read. The existing team restriction governs ownership."""
         eligible = self._technician("eligible", "Helpdesk Team")
         unrelated = self._technician("unrelated", "CCTV")
-        ticket = self._fallback_message()
+        ticket = str(self._fallback_message())
         self.assertEqual(frappe.db.get_value("HD Ticket", ticket, (
             "agent_group", "custom_service_area", "custom_contextual_assignment_hold",
         )), ("Helpdesk Team", "", 1))
-        for user, permitted in ((eligible, True), (unrelated, False)):
+        for user in (eligible, unrelated):
             with self.subTest(user=user):
                 frappe.set_user(user)
-                self.assertEqual(bool(frappe.get_list("HD Ticket", filters={"name": ticket}, pluck="name")), permitted)
-                self.assertEqual(frappe.has_permission("HD Ticket", "read", doc=ticket), permitted)
-                if permitted:
-                    self.assertEqual(str(customer_ticket_api_guard.get_one(ticket)["name"]), str(ticket))
-                else:
-                    with self.assertRaises(frappe.PermissionError):
-                        customer_ticket_api_guard.get_one(ticket)
+                self._assert_managed_read(ticket)
+        self._assert_managed_search(ticket, ((eligible, True), (unrelated, True)))
+        self._assert_cannot_work_managed_ticket(ticket, unrelated, eligible)
+
+        get_value = frappe.db.get_single_value
+
+        def restrict_native_team(doctype, fieldname, *args, **kwargs):
+            if (doctype, fieldname) == ("HD Settings", "restrict_tickets_by_agent_group"):
+                return 1
+            return get_value(doctype, fieldname, *args, **kwargs)
+
+        # The Managed Promotion hook must defer even when native policy denies.
+        frappe.set_user(unrelated)
+        with patch.object(frappe.db, "get_single_value", side_effect=restrict_native_team):
+            self.assertFalse(frappe.get_list("HD Ticket", filters={"name": ticket}, pluck="name"))
+            self.assertFalse(frappe.has_permission("HD Ticket", "read", doc=ticket))
+            with self.assertRaises(frappe.PermissionError):
+                customer_ticket_api_guard.get_one(ticket)
+
+    def _cover_cctv(self, technician):
+        coverage = frappe.get_doc({
+            "doctype": "TELECTRO Service Coverage", "enabled": 1, "coverage_scope": "Customer",
+            "customer": self.relationship.erp_customer, "service_area": "CCTV", "user": technician,
+            "coverage_role": "Eligible",
+        }).insert()
+        self.fixture_documents.insert(0, (coverage.doctype, coverage.name))
 
     def test_classified_coverage_restricts_team_members_consistently(self):
         eligible = self._technician("covered", "CCTV")
         other = self._technician("not-covered", "CCTV")
-        frappe.get_doc({
-            "doctype": "TELECTRO Service Coverage", "enabled": 1, "coverage_scope": "Customer",
-            "customer": self.relationship.erp_customer, "service_area": "CCTV", "user": eligible,
-            "coverage_role": "Eligible",
-        }).insert()
+        self._cover_cctv(eligible)
         _, raw = self._message()
         name = self._receive(raw).reference_name
-        ticket = frappe.db.get_value(PENDING_INTAKE, name, "promoted_ticket")
-        for user, permitted in ((eligible, True), (other, False)):
+        ticket = str(frappe.db.get_value(PENDING_INTAKE, name, "promoted_ticket"))
+        for user in (eligible, other):
             frappe.set_user(user)
-            self.assertEqual(bool(frappe.get_list("HD Ticket", filters={"name": ticket}, pluck="name")), permitted)
-            self.assertEqual(frappe.has_permission("HD Ticket", "read", doc=ticket), permitted)
+            self._assert_managed_read(ticket)
+        self._assert_managed_search(ticket, ((eligible, True), (other, True)))
+        self._assert_cannot_work_managed_ticket(ticket, other, eligible)
         with (
             patch.dict(frappe.conf, {"telectro_assignment_history_capture": 0}),
             patch.object(frappe.db, "commit") as completion,
         ):
-            self.assertEqual(telectro_claim_ticket(ticket), {"ok": 0, "reason": "not_authorized"})
             frappe.set_user(eligible)
             self.assertEqual(telectro_claim_ticket(ticket)["assigned_to"], eligible)
             completion.assert_called_once()
@@ -2057,10 +2180,12 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
                 self.assertEqual(frappe.db.count("TELECTRO Assignment Handoff Log", {"ticket": ticket}), 1)
 
     def _external_user(self, role, email):
-        return frappe.get_doc({
+        user = frappe.get_doc({
             "doctype": "User", "email": email, "first_name": role,
             "user_type": "Website User", "send_welcome_email": 0, "roles": [{"role": role}],
-        }).insert().name
+        }).insert()
+        self.fixture_documents.append((user.doctype, user.name))
+        return user.name
 
     def test_external_users_cannot_claim_but_own_customer_keeps_ticket_access(self):
         ticket = str(self._fallback_message())
@@ -2147,11 +2272,14 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
     def test_ticket_activity_and_download_scope_preserve_private_original_evidence(self):
         authorized = self._technician("evidence", "CCTV")
         unrelated = self._technician("no-evidence", "Helpdesk Team")
+        uncovered = self._technician("no-coverage-evidence", "CCTV")
+        self._cover_cctv(authorized)
         customer = self._external_user("Customer", self.sender)
         partner = self._external_user("TELECTRO-POC Role - Partner", f"partner-{self.sender}")
         contact = frappe.get_doc("Contact", self.relationship.contact)
         contact.append("links", {"link_doctype": "HD Customer", "link_name": self.relationship.hd_customer})
         contact.save()
+        self.commit()
         text_body = f"Original submission café {self.key}\n"
         binary_body = b"\x00\xff\x80\xfe\r\n" + self.key.encode()
         ticket, pending, original, correction, _, _ = self._evidence_ticket(
@@ -2212,28 +2340,44 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
             with self.assertRaises(frappe.PermissionError):
                 download_submission_attachment(ticket, disallowed_file.name)
 
-        for outsider in (unrelated, customer, partner, "Guest"):
-            frappe.set_user(outsider)
-            with self.assertRaises(frappe.PermissionError):
-                download_submission_attachment(ticket, files[0].name)
-            with self.assertRaises(frappe.PermissionError):
-                require_ticket_realtime_access(ticket, "native_doc")
-            if outsider == customer:
-                self.assertTrue(require_ticket_realtime_access(ticket, "helpdesk_ticket"))
-                detail = customer_ticket_api_guard.get_one(ticket, is_customer_portal=True)
-                self.assertNotIn("managed_submission", detail)
-                activities = customer_ticket_api_guard.get_ticket_activities(ticket)
-                self.assertNotIn("managed_submission", activities)
-                self.assertEqual([row["name"] for row in activities["communications"]], [customer_message.name])
-            else:
+        for outsider in (unrelated, uncovered, customer, partner, "Guest"):
+            with self.subTest(outsider=outsider):
+                frappe.set_user(outsider)
                 with self.assertRaises(frappe.PermissionError):
-                    require_ticket_realtime_access(ticket, "helpdesk_ticket")
+                    download_submission_attachment(ticket, files[0].name)
+                if outsider in (unrelated, uncovered, customer):
+                    self.assertTrue(require_ticket_realtime_access(ticket, "helpdesk_ticket"))
+                    detail = customer_ticket_api_guard.get_one(ticket)
+                    self.assertNotIn("managed_submission", detail)
+                    activities = customer_ticket_api_guard.get_ticket_activities(ticket)
+                    self.assertNotIn("managed_submission", activities)
+                    self.assertNotIn(original.name, [row["name"] for row in activities["communications"]])
+                else:
+                    with self.assertRaises(frappe.PermissionError):
+                        require_ticket_realtime_access(ticket, "helpdesk_ticket")
+                if outsider in (unrelated, uncovered):
+                    self.assertTrue(require_ticket_realtime_access(ticket, "native_doc"))
+                    for doctype, name in (
+                        (PENDING_INTAKE, pending.name), (RECEIPT, receipt),
+                        ("Communication", original.name), ("File", files[0].name),
+                    ):
+                        self.assertFalse(frappe.has_permission(doctype, "read", doc=name))
+                else:
+                    with self.assertRaises(frappe.PermissionError):
+                        require_ticket_realtime_access(ticket, "native_doc")
+                if outsider == customer:
+                    self.assertEqual([row["name"] for row in activities["communications"]], [customer_message.name])
         self.assertEqual(frappe.db.get_value("Communication", original.name, "reference_name"), pending.name)
         self.assertEqual(frappe.db.get_value("File", files[0].name, "attached_to_name"), original.name)
 
     def test_historical_anchors_current_authority_and_managed_search(self):
         owner = self._technician("reply-owner", "CCTV")
         unrelated = self._technician("reply-unrelated", "Helpdesk Team")
+        disabled = self._technician("reply-disabled", "CCTV")
+        mixed = self._technician("reply-mixed", "CCTV")
+        frappe.db.set_value("User", disabled, "enabled", 0)
+        frappe.get_doc("User", mixed).append("roles", {"role": "TELECTRO-POC Role - Partner"}).db_insert()
+        frappe.clear_cache(user=mixed)
         ticket, pending, original, correction, original_id, correction_id = self._evidence_ticket()
         frappe.set_user(owner)
         with patch.object(frappe.db, "commit"):
@@ -2289,17 +2433,13 @@ class TestManagedTicketPromotion(StructuredEmailIntakeFixture):
         self.assertNotEqual(denied.reference_name, pending.name)
         self.assertEqual(self._assert_transfer_state(ticket, owner, "CCTV", "CCTV"), before)
 
-        with TemporaryDirectory() as directory:
-            index = HelpdeskSearch()
-            index.db_path = str(Path(directory) / "helpdesk.db")
-            index._ensure_fts_table()
-            self.assertIsNone(index.prepare_document(frappe.get_doc("Communication", first.name)))
-            _index_documents(index, [index.prepare_document(frappe.get_doc("HD Ticket", ticket))])
-            with patch("helpdesk.search_sqlite.HelpdeskSearch", return_value=index):
-                for user, allowed in ((owner, True), (unrelated, False)):
-                    frappe.set_user(user)
-                    result = helpdesk_search_api.search("recording")
-                    self.assertEqual(any(str(row["name"]) == ticket for row in result["results"]), allowed)
+        index = HelpdeskSearch()
+        self.assertIsNone(index.prepare_document(frappe.get_doc("Communication", first.name)))
+        self._assert_managed_search(ticket, ((owner, True), (unrelated, True), (disabled, False), (mixed, False)))
+        for user in (disabled, mixed):
+            frappe.set_user(user)
+            self.assertFalse(frappe.get_list("HD Ticket", filters={"name": ticket}, pluck="name"))
+            self.assertFalse(frappe.has_permission("HD Ticket", "read", doc=ticket))
 
 
     def test_managed_reply_rejects_wrong_parent_type_identity_and_conflicting_anchors(self):

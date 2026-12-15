@@ -225,41 +225,45 @@ class TestDirectOwnerReassignment(unittest.TestCase):
 
 class TestNativeTeamReassignment(unittest.TestCase):
     def test_routing_change_without_coverage_retires_even_a_valid_team_owner(self):
-        for status in ("Open", "Closed"):
-            with self.subTest(status=status):
-                doc = _TicketDoc(
-                    name="TEST-SIM-ROUTING-CHANGE", subject="Location changed",
-                    custom_service_area="SIM", agent_group="SIM", custom_fulfilment_party="Telectro",
-                    custom_site_group="New campus", status=status, custom_contextual_assignment_hold=0,
-                )
-                old = _TicketDoc(doc, custom_site_group="Old campus")
-                with (
-                    mock.patch.object(reassign, "_get_old_doc", return_value=old),
-                    mock.patch.object(reassign, "seed_ticket_routing"),
-                    mock.patch.object(reassign, "resolve_ticket_routing_policy", return_value=None),
-                    mock.patch.object(reassign, "get_ticket_assignment_policy", return_value=None),
-                    mock.patch.object(reassign, "_current_assignee", return_value="tech@example.test"),
-                    mock.patch.object(reassign, "_assignment_history_capture_enabled", return_value=False),
-                    mock.patch.object(reassign, "_native_team_assignment_state", return_value={}),
-                    mock.patch.object(reassign, "resolve_contextual_team_assignment", return_value={}),
-                    mock.patch.object(reassign, "_native_team_users") as native_users,
-                    mock.patch.object(reassign, "_normalize_assignment") as assign,
-                    mock.patch.object(reassign, "_advance_native_team_cursor") as advance,
-                    mock.patch.object(reassign, "_release_for_native_team_assignment") as retire,
-                    mock.patch.object(reassign.frappe.db, "set_value") as set_value,
-                ):
-                    reassign.reassign_if_routing_changed(doc)
+        doc = _TicketDoc(
+            name="TEST-SIM-ROUTING-CHANGE", subject="Location changed",
+            custom_service_area="SIM", agent_group="SIM", custom_fulfilment_party="Telectro",
+            custom_site_group="New campus", status="Open", custom_contextual_assignment_hold=0,
+        )
+        old = _TicketDoc(doc, custom_site_group="Old campus")
+        with (
+            mock.patch.object(reassign, "_get_old_doc", return_value=old),
+            mock.patch.object(reassign, "seed_ticket_routing"),
+            mock.patch.object(reassign, "resolve_ticket_routing_policy", return_value=None),
+            mock.patch.object(reassign, "get_ticket_assignment_policy", return_value=None),
+            mock.patch.object(reassign, "_current_assignee", return_value="tech@example.test"),
+            mock.patch.object(reassign, "_assignment_history_capture_enabled", return_value=False),
+            mock.patch.object(reassign, "_native_team_assignment_state", return_value={}),
+            mock.patch.object(reassign, "resolve_contextual_team_assignment", return_value={}),
+            mock.patch.object(reassign, "_native_team_users") as native_users,
+            mock.patch.object(reassign, "_normalize_assignment") as assign,
+            mock.patch.object(reassign, "_advance_native_team_cursor") as advance,
+            mock.patch.object(reassign, "_release_for_native_team_assignment") as retire,
+            mock.patch.object(reassign.frappe.db, "set_value") as set_value,
+        ):
+            reassign.reassign_if_routing_changed(doc)
 
-                set_value.assert_called_once_with(
-                    "HD Ticket", doc.name, "custom_contextual_assignment_hold", 1, update_modified=False,
-                )
-                self.assertEqual(doc.custom_contextual_assignment_hold, 1)
-                self.assertEqual(doc.status, status)
-                self.assertEqual(retire.call_args.args, (doc, doc.name))
-                self.assertIn("without matching Service Coverage", retire.call_args.kwargs["note"])
-                native_users.assert_not_called()
-                assign.assert_not_called()
-                advance.assert_not_called()
+        set_value.assert_called_once_with(
+            "HD Ticket", doc.name, "custom_contextual_assignment_hold", 1, update_modified=False,
+        )
+        self.assertEqual(doc.custom_contextual_assignment_hold, 1)
+        self.assertEqual(doc.status, "Open")
+        self.assertEqual(retire.call_args.args, (doc, doc.name))
+        self.assertIn("without matching Service Coverage", retire.call_args.kwargs["note"])
+        native_users.assert_not_called()
+        assign.assert_not_called()
+        advance.assert_not_called()
+
+    def test_terminal_status_skips_routing_before_terminal_sync(self):
+        for status in ("Resolved", "Closed", "Archived"):
+            with self.subTest(status=status), mock.patch.object(reassign, "_get_old_doc") as old:
+                reassign.reassign_if_routing_changed(_TicketDoc(name="TEST-TERMINAL-ROUTING", status=status))
+                old.assert_not_called()
 
     def test_missing_coverage_retirement_ends_prior_assignment_episode(self):
         ticket = "TEST-RECORDED-POOL"
@@ -294,7 +298,7 @@ class TestNativeTeamReassignment(unittest.TestCase):
         )
         frappe_mock.db.commit.assert_not_called()
 
-    def test_pool_retirement_cancels_all_linked_assignments_and_clears_mirror(self):
+    def test_pool_retirement_delegates_open_assignment_cleanup_and_clears_mirror(self):
         doc = _TicketDoc(name="TEST-POOL-RETIREMENT", _assign='["previous@example.test"]')
         with (
             mock.patch.object(reassign, "_normalize_to_pool") as release,
@@ -304,9 +308,6 @@ class TestNativeTeamReassignment(unittest.TestCase):
 
         release.assert_called_once_with(doc.name, note="Routing audit")
         self.assertEqual(set_value.call_args_list, [
-            mock.call("ToDo", {
-                "reference_type": "HD Ticket", "reference_name": doc.name, "status": ("!=", "Cancelled"),
-            }, "status", "Cancelled", update_modified=False),
             mock.call("HD Ticket", doc.name, "_assign", "[]", update_modified=False),
         ])
         self.assertEqual(doc._assign, "[]")

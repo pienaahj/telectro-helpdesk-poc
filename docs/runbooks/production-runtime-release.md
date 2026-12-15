@@ -94,6 +94,11 @@ Urgent live-source corrections are treated as an exception and are described onl
   - canonical documentation map;
   - document ownership and navigation.
 
+- `docs/runbooks/isolated-candidate-qualification.md`
+  - isolated runtime qualification and evidence preservation;
+  - schema compatibility and migration recovery lessons;
+  - controlled source promotion and resource cleanup.
+
 ## Production deployment model
 
 ### Source of truth
@@ -381,18 +386,22 @@ routed frontend response:
 
 Therefore, after every backend recreation:
 
-1. wait for backend health;
-2. prove a direct backend ping;
-3. run `nginx -t` in the existing frontend container;
-4. run `nginx -s reload`;
-5. wait for the routed frontend ping to return `pong`;
-6. prove the frontend container ID did not change.
+1. prove backend process readiness and the direct response appropriate to
+   the approved release state;
+2. run `nginx -t` and `nginx -s reload` in the existing frontend container;
+3. prove the routed response and the unchanged frontend container ID.
+
+Use the [protected readiness contract](#protected-runtime-readiness) while
+ordinary Frappe maintenance mode is active. Require Docker health and
+direct and routed HTTP 200 with `pong` at the approved operational boundary.
 
 The same nginx reload is mandatory after recreating the previous backend during runtime rollback.
 
 ### Prove both direct and routed application health
 
-The deployment must distinguish two health paths.
+Record both paths against the approved site state. The operational
+responses are shown below. During ordinary maintenance, use the
+[protected runtime readiness](#protected-runtime-readiness) criteria.
 
 Direct backend proof:
 
@@ -935,13 +944,14 @@ production image load
 fresh verified backup
 exact environment update
 selective runtime recreation
-backend health proof
+state-appropriate backend readiness proof
 frontend nginx reload
-direct and routed ping proof
+state-appropriate direct and routed response proof
 site migration when required
 cache clear
 site-aware database proof
 functional execution
+operational health proof at the approved boundary
 browser proof where applicable
 final evidence
 ```
@@ -1106,6 +1116,47 @@ and [Data Request SMTP and notification delivery readiness](data-request-smtp-re
 during this human review gate. Record the operational impact and whether
 scheduler activation is authorized or deferred. The linked procedure does
 not replace any release phase or approval requirement.
+
+### Schema-dependent runtime activation
+
+When candidate application code depends on new physical
+database fields, indexes or DocType metadata, explicitly
+classify the compatibility risk between Phase 12 runtime
+recreation and Phase 16 migration.
+
+Determine which request handlers, document lifecycle hooks,
+background jobs, startup routines and migration hooks may
+access the new schema before it exists.
+
+Record whether maintenance, scheduler pause, RQ suspension and any
+independent dispatcher holds provide sufficient protection. For a
+protected release, approve the [readiness contract](#protected-runtime-readiness)
+before the build and rehearse it against the immutable candidate and a
+disposable predecessor database in Phase 5. Prove the direct and internal
+nginx maintenance responses and site and database access. After the
+simulated R3 boundary, prove recovery to `pong` and verify Docker health
+or the exact health command if the isolated Bench has no Docker healthcheck.
+Record which production checks must complete at R3, including any
+maintenance-blocked application or browser proof. Confirm the runtime
+recreation command can run with the existing frontend in place and with
+backend Docker health held by maintenance.
+
+Maintenance mode and RQ suspension alone must not be
+assumed to prevent every possible database access path.
+
+If compatibility cannot be established, stop at this human
+review gate and approve a release-specific activation plan
+before proceeding.
+
+Do not silently reorder release phases or substitute a DEV
+scoped DocType reload for the production migration.
+
+Review the applicable lessons in
+[Isolated Candidate Qualification](isolated-candidate-qualification.md).
+
+For UCC internal notification delivery, distinguish source
+deployment from authorization to activate the dedicated
+email transport. Record the activation decision separately.
 
 Compare the previous deployed commit with the candidate commit.
 
@@ -1546,7 +1597,7 @@ EXPECTED_EMBEDDED_SHA256
 SEMANTIC_VALIDATOR
 ```
 
-The helper derives the immutable image tag:
+The helper derives the release image tag:
 
 ```text
 telectro/erpnext-runtime:prod-<release-id>
@@ -1752,16 +1803,22 @@ Use a disposable MariaDB site named `frontend` because the accepted
 concurrency tests open independent sessions by that name. Keep the scheduler
 paused and queue workers stopped. Isolate the container with access to only
 the test database and Redis, using synthetic accounts and no provider
-credentials. Supply the existing tests' fictional Helpdesk account, Campus
+credentials. The launcher provisions the fictional Helpdesk account, Campus
 and Customer bridge, Partner mapping, role representatives, company and
-team fixtures. The cases include commits and concurrency, so use a freshly
+team fixtures. The cases include commits and concurrency, so use a fresh
 disposable site for each full run.
 
-Mount the validator read-only and run
-`bash /tmp/telectro-semantic-validator.sh --isolated-site` in that container.
-Record the candidate image identity, embedded source SHA and the separate log.
-Require `STRUCTURED_EMAIL_INTAKE_INSTALLED_SCHEMA_AND_CONTROLLERS=PASS`,
-`STRUCTURED_EMAIL_INTAKE_SITE_TESTS=150` and
+Run `validate-isolated-site.py intake` from the host using the inspected
+disposable project described in the
+[Isolated Candidate Qualification Runbook](isolated-candidate-qualification.md).
+The launcher checks the running infrastructure before executing the
+validator from its read-only mount. Its Frappe preflight seeds the
+synthetic test fixtures after verifying the clean site. Record the candidate
+image identity, embedded source SHA and separate log. Require
+`RELEASE_ISOLATED_INFRASTRUCTURE=PASS`, `RELEASE_ISOLATED_SITE_PREFLIGHT=PASS`,
+`RELEASE_ISOLATED_SYNTHETIC_FIXTURES=PASS`,
+`STRUCTURED_EMAIL_INTAKE_INSTALLED_SCHEMA_AND_CONTROLLERS=PASS`,
+`STRUCTURED_EMAIL_INTAKE_SITE_TESTS=156` and
 `STRUCTURED_EMAIL_INTAKE_SITE_VALIDATION=PASS`. The site suite covers native
 receive and queue delegation, pending evidence privacy, exact transport recovery,
 persistent folder exclusion, current authority, delivery and reply correlation,
@@ -1776,6 +1833,132 @@ their own validators and evidence. Keep the Phase 2 approval and release order.
 Candidate site test results and clean-install and two-pass upgrade evidence are
 required before dormant deployment readiness is accepted.
 
+#### Unified Customer Correspondence release
+
+Run `bin/release-validators/validate-ucc-correspondence.sh` as its own Phase 5
+`SEMANTIC_VALIDATOR`. Use the same immutable image, versions, embedded source
+fingerprint and release identity for each required companion below. Give each
+Phase 5 invocation its own `VALIDATION_LOG` and require
+`CANDIDATE_RUNTIME_VALIDATION_OK=YES` in its result.
+
+| Companion validator | Required regression and semantic evidence |
+| --- | --- |
+| `validate-contextual-service-coverage-routing.sh` | `CONTEXTUAL_ROUTING_PINNED_TEST_INVENTORY=62`, `CONTEXTUAL_ROUTING_OBSERVED_TEST_INVENTORY=63`, `CONTEXTUAL_SERVICE_COVERAGE_ROUTING=PASS`. These are source inventory checks. |
+| `validate-assignment-policy.sh` | `ASSIGNMENT_POLICY_REGRESSION_TEST_COUNT=40`, `ASSIGNMENT_POLICY_SEMANTIC_VALIDATION=PASS`. |
+| `validate-customer-communication-privacy.sh` | The 150 Python regressions and every privacy, frontend and realtime marker in the Customer Communication Privacy release section. Retain both host-level prerequisites from that section. |
+| `validate-task-notification.sh` | The 104 core regressions and every Task Notification marker above, plus `TASK_NOTIFICATION_CLAIM_RECORDER_REGRESSION_TEST_COUNT=20` and `TASK_NOTIFICATION_CLAIM_RECORDER_REGRESSIONS=PASS`. |
+| `validate-structured-email-intake.sh` | The 65 offline regressions and the separate 156-regression migrated-site proof from the Structured Email Intake section above. |
+| `validate-data-request-release.sh` | `DATA_REQUEST_REGRESSION_TEST_COUNT=354`, `DATA_REQUEST_PYTHON_REGRESSIONS=PASS`, `DATA_REQUEST_RELEASE_SEMANTIC_VALIDATION=PASS`. |
+| `validate-phase2-time-booking.sh` | `PHASE2_TIME_BOOKING_REGRESSION_TEST_COUNT=65`, `PHASE2_TIME_BOOKING_SEMANTIC_VALIDATION=PASS`. |
+| `validate-phase2-reporting-containment.sh` | The packaged and migrated-site proofs in the Phase 2 Reporting Containment section below. |
+| `validate-phase2-migration-packaging.sh` | The prepared validator and both clean and upgrade proofs in the Phase 2 Migration Packaging section below. |
+
+The UCC Phase 5 log must contain these exact standalone markers.
+
+```text
+UCC_CORRESPONDENCE_PACKAGED_CONTRACT=PASS
+UCC_P22B_DELIVERY_INVENTORY_COUNT=42
+UCC_LIFECYCLE_INVENTORY_COUNT=189
+UCC_INITIAL_ARRIVAL_INVENTORY_COUNT=15
+UCC_P22B_OFFLINE_DISCOVERED=15
+UCC_P22B_OFFLINE_EXECUTED=15
+UCC_P22B_DELIVERY_OFFLINE_VALIDATION=PASS
+UCC_PACKAGED_VALIDATION=PASS
+```
+
+The 42-site group retains the accepted 21 delivery, six lifecycle,
+six Task Notification Intent schema, six Task Notification outbox,
+two Data Request email and one Data Request dispatcher methods, in
+acceptance order. Its last 15 methods also run offline. The 189 further
+site methods cover these exact modules and counts.
+
+| Lifecycle module | Methods |
+| --- | ---: |
+| `test_customer_ticket_followup` outside the accepted 42 | 24 |
+| `test_ticket_intake_method` | 20 |
+| `test_ticket_correspondence` | 13 |
+| `test_ticket_portal_correspondence` | 14 |
+| `test_portal_publication_boundary` | 9 |
+| `test_portal_customer_communication` | 19 |
+| `test_ticket_context_protection` | 10 |
+| `test_authority_state` | 15 |
+| `test_authority_mutations` | 23 |
+| `test_authority_operation_integration` | 6 |
+| `test_managed_classification_lock` | 10 |
+| `test_claim_managed_current_read` | 5 |
+| `test_hd_ticket_assignment_authority` | 13 |
+| `test_hd_ticket_assignment_lifecycle` | 8 |
+
+The 231 UCC site identities overlap Task Notification by 12, Data Request
+by three and Structured Email Intake by 20. The last 15 of the accepted
+42 appear again in the UCC offline log. Keep these repeated executions
+visible in the evidence. The 15 initial Portal arrival regressions have a
+separate count and run within the same containment boundary.
+
+Use the same immutable image on separate disposable clean-install and
+upgrade projects. Upgrade a fresh synthetic database from the reviewed
+predecessor through two successful candidate migration passes. Preserve
+pre-migration history and verify it again after each pass. Verify actual
+columns, permissions, effective controllers, Authority State root, the
+correspondence revision constraint, and the physical Task Notification
+Intent ticket index. Exercise both accepted layouts using the clean
+`ticket` and upgrade `ticket_index` proofs. If a migration yields the same
+layout in both, retain that result and qualify the other supported layout
+on a separately disposable site. Use the migration and historical-state
+checks in the isolated qualification runbook. Record the UCC validator
+result on each required layout and the Structured Email Intake result on
+a separate fresh site.
+
+Each UCC isolated-site log must contain these standalone markers and the
+observed `UCC_P22B_TICKET_INDEX=ticket` or
+`UCC_P22B_TICKET_INDEX=ticket_index`. Compare the final baseline and
+post-test containment SHA-256 records for that run.
+
+```text
+RELEASE_ISOLATED_INFRASTRUCTURE=PASS
+RELEASE_ISOLATED_SITE_PREFLIGHT=PASS
+RELEASE_ISOLATED_SYNTHETIC_FIXTURES=PASS
+UCC_INSTALLED_WIRING=PASS
+UCC_INSTALLED_SCHEMA=PASS
+UCC_CONTAINMENT_BASELINE=PASS
+UCC_P22B_SITE_DISCOVERED=42
+UCC_P22B_SITE_EXECUTED=42
+UCC_P22B_SITE_REGRESSIONS=PASS
+UCC_LIFECYCLE_SITE_DISCOVERED=189
+UCC_LIFECYCLE_SITE_EXECUTED=189
+UCC_LIFECYCLE_SITE_REGRESSIONS=PASS
+UCC_INITIAL_ARRIVAL_SITE_DISCOVERED=15
+UCC_INITIAL_ARRIVAL_SITE_EXECUTED=15
+UCC_POST_TEST_CONTAINMENT=PASS
+UCC_SITE_TEST_COUNT=231
+UCC_INITIAL_ARRIVAL_SITE_TEST_COUNT=15
+UCC_SITE_VALIDATION=PASS
+```
+
+Retain infrastructure inspections, app and image identities, manifest
+hashes, provisioning and migration transcripts, individual test results,
+negative controls, containment evidence and cleanup inventory. Require the
+process exit status and the final mode-specific success marker. A failed
+site run can still provide containment evidence. Phase 6 requires the
+complete Phase 5 and isolated-site evidence and the existing Phase 2
+human approval.
+
+For PR #436, qualify the reviewed B1.7 Assignment Rule authorization
+correction within Phase 5. Retain the 21 focused results from the existing
+UCC site inventory and the separate physical worker proof against the same
+immutable candidate. Follow the
+[isolated qualification procedure](isolated-candidate-qualification.md#pr-436-assignment-rule-authorization-evidence-d1)
+for the proof commands and evidence. At source freeze, bind the exact
+reviewed working-tree bytes to the final source commit and verify the same
+files in the candidate. The isolated source-overlay review predates
+immutable-candidate qualification.
+
+Keep affected request handling, scheduled work and workers protected
+through the runtime-to-migration interval under the existing Phase 11,
+16 and 18 controls. Reopening follows R0–R5. Dedicated email delivery and
+relay activation require the separate approval in the Operational
+Reopening section.
+
 #### Phase 2 Reporting Containment
 
 Run `bin/release-validators/validate-phase2-reporting-containment.sh` as its
@@ -1787,17 +1970,37 @@ with `PHASE2_REPORTING_CONTAINMENT_PACKAGED_CONTRACT=PASS`,
 `PHASE2_REPORTING_CONTAINMENT_SEMANTIC_VALIDATION=PASS` and
 `CANDIDATE_RUNTIME_VALIDATION_OK=YES`.
 
-After the separately approved isolated installation and migration, run the
-same validator with `--isolated-site` in that candidate image. Use a disposable
-MariaDB site named `frontend`, with workers stopped, scheduler paused, Time
-Booking dormant and commercial activation settings unset or off. The accepted
-native cases require fictional Technician and Supervisor identities, a
-fictional `Boschendal` HD Customer and an unused eligible grant scope. Retain
-`PHASE2_REPORTING_CONTAINMENT_INSTALLED_CONTRACT=PASS`,
-`PHASE2_REPORTING_CONTAINMENT_SITE_TESTS=2` and
-`PHASE2_REPORTING_CONTAINMENT_SITE_VALIDATION=PASS`. These cases exercise the
-native Report and CSV/XLSX paths, saved variants, prepared-report prevention
-and concurrent grant uniqueness. Any skipped case blocks site validation.
+After the separately approved isolated installation and migration, run
+`validate-isolated-site.py reporting` on a fresh disposable MariaDB site named
+`frontend`, using the same immutable image ID as Phase 5. Follow the pinned
+project setup and exact launcher invocation in the
+[Isolated Candidate Qualification Runbook](isolated-candidate-qualification.md#75-ucc-structured-email-intake-and-reporting-release-validators).
+Keep workers stopped, the scheduler paused, email muted, Time Booking dormant,
+and commercial activation settings unset or off.
+
+After the launcher verifies isolation and the validator checks installed
+state, the shared fixture and Reporting seed create the fictional Technician,
+Employee, Supervisor and `Boschendal` HD Customer. The Supervisor uses the
+packaged Agent, Support Team and Supervisor Governance roles. The seed checks
+the Technician identity, an unused grant scope, native HD Customer read
+and Timesheet read denial before the native tests.
+
+Require zero exit status, the Reporting offline markers above except for the
+Phase 5 aggregate, and these standalone site markers:
+
+```text
+RELEASE_ISOLATED_INFRASTRUCTURE=PASS
+RELEASE_ISOLATED_SITE_PREFLIGHT=PASS
+PHASE2_REPORTING_CONTAINMENT_INSTALLED_CONTRACT=PASS
+RELEASE_ISOLATED_SYNTHETIC_FIXTURES=PASS
+REPORTING_SYNTHETIC_READER_WITHOUT_TIMESHEET_ACCESS=PASS
+PHASE2_REPORTING_CONTAINMENT_SITE_TESTS=2
+PHASE2_REPORTING_CONTAINMENT_SITE_VALIDATION=PASS
+```
+
+These cases exercise native Report and CSV/XLSX paths, saved variants,
+prepared-report prevention and concurrent grant uniqueness. Any skipped case
+blocks site validation.
 
 Keep the Phase 5 site and image logs with the candidate evidence. The
 production runbook's site-aware and browser gates and the separately governed
@@ -1839,9 +2042,27 @@ Workspace and report wiring, scheduler ownership and the Activity Type catalogue
 Capture clean-install and both upgrade logs and before/after preservation
 evidence under the accepted G2/G2-A procedure. Verify configuration key
 presence and values, fixture and job disposition, held mail and reservations,
-and protected data. Prove that the prior eleven-item catalogue gains only
-Waiting Time with existing records preserved and that the second pass is
-idempotent. Site schema results accompany those migration results. Keep the
+and protected data. On the migrated predecessor, capture a fresh committed
+read of all Activity Type rows and the installed canonical catalogue before
+switching images. For the row baseline and both readbacks, use the same
+ordered read of all fields, such as ``SELECT * FROM `tabActivity Type` ORDER BY name;``
+through the isolated site's MariaDB client. Record exact names, field values
+and any explicitly expected missing canonical entries. After each candidate
+migration, verify the complete canonical catalogue, preservation of every
+pre-existing row and its values, and that only the approved missing entries
+were inserted. Require the second pass to match the first without new
+inserts or edits.
+
+The deployed predecessor `a1206c156938b8aeefc1d60559079e6e7758618e`
+already provisions all twelve canonical entries, including Waiting Time.
+Expect zero additions on a fully migrated synthetic copy of that predecessor.
+An unexpected missing entry requires review of the baseline and expected
+delta. The historical eleven-to-twelve proof applies to its original
+predecessor. Preserve it as historical acceptance evidence.
+[Canonical catalogue](../../apps/telephony/telephony/time_booking_activity_types.py#L3) ·
+[Idempotent migration hook](../../apps/telephony/telephony/setup/booking_activity_type_durability.py#L8)
+
+Site schema results accompany those migration results. Keep the
 other Phase 5 validators, Phase 2 human review and production gates in order.
 
 ### Validation-log contract
@@ -1854,7 +2075,7 @@ By default the helper writes:
 
 `VALIDATION_LOG` may be supplied explicitly when a unique retained log path is required.
 
-The helper rejects reuse of an existing validation log.
+The helper retains its full stdout and stderr in `${VALIDATION_LOG}.transcript` alongside the container log. Keep both files for each invocation. The helper rejects reuse of either file.
 
 A failed candidate-container validation retains its log and reports the container exit status. Success markers must not be inferred merely from evidence text that was emitted before a later failure.
 
@@ -1883,11 +2104,15 @@ Platform rejection occurs before candidate runtime validation and must not creat
 
 ### Isolated candidate-container proof
 
-Runtime validation executes in an isolated disposable container using:
+Runtime validation executes the inspected local image ID in a disposable
+container. The tag is retained in the transcript as release evidence. The
+offline container uses:
 
 ```text
 --rm
 --platform linux/amd64
+--network none
+--pull never
 ```
 
 The validation proves:
@@ -2416,6 +2641,17 @@ Before transfer, check production free space for:
 - the fresh Bench backup;
 - retained deployment evidence.
 
+**Dated capacity reference — 15 December 2026 (P0.5).** On
+`erp.telectro.co.za`, the application, data and Docker root
+(`/var/lib/docker`) shared `/dev/mapper/almalinux-root`. It had
+29,297,729,536 bytes and 48,220,825 inodes available at 72% utilization.
+The previous runtime image was 7,535,050,274 bytes, its staged compressed
+archive was approximately 1.2 GiB, and the previous four-part backup
+artifacts were present. Capacity was acceptable for preliminary planning.
+At Phase 7, recheck available bytes and inodes against the actual
+candidate artifacts and the storage needs listed above. This inventory
+provides no authorization for cleanup or pruning.
+
 Transfer with resumable `rsync`:
 
 ```bash
@@ -2612,6 +2848,28 @@ PRODUCTION_BACKUP_ARTIFACT_HASHES_OK
 PRODUCTION_PRE_RELEASE_BACKUP_OK
 ```
 
+### Existing site encryption-key preservation
+
+Verify that the existing site's encryption key is present
+and valid, and that the corresponding protected site
+configuration is retained with the rollback artifacts.
+
+Verify preservation of the existing key without printing
+its value or exposing site configuration secrets in logs.
+
+Where the database backup is compressed, verify its archive
+integrity in addition to its recorded SHA-256.
+
+Archive integrity does not constitute a tested restoration.
+
+A missing encryption key on an existing or restored site
+is a recovery blocker. Do not generate a replacement key
+merely to make application validation pass.
+
+The fresh synthetic-site initialization procedure in the
+isolated qualification runbook does not apply to an
+existing production site.
+
 ## Phase 10 — update `.env.production` and prove Compose intent
 
 **Execution context:** production VM.
@@ -2636,8 +2894,12 @@ exactly one ERPNEXT_IMAGE line exists
 the line contains the expected previous image
 the candidate image exists in the local Docker daemon
 the previous image exists in the local Docker daemon
-the current routed application ping succeeds
+the current routed response matches the approved site state
 ```
+
+Require HTTP 200 with `pong` on an operational site. If the hold is
+already active, require the routed Frappe maintenance response in the
+[protected readiness contract](#protected-runtime-readiness).
 
 Record:
 
@@ -2802,8 +3064,12 @@ For the five runtime services, prove:
 configured image is the previous image
 state is running
 restart count is 0
-backend health is healthy
 ```
+
+Capture this inventory before the planned worker shutdown. Require backend
+Docker health to be `healthy` while the existing site is operational. If
+maintenance is already active, record the reported health and use the
+protected baseline in the RQ execution boundary below.
 
 For infrastructure, prove:
 
@@ -2854,7 +3120,11 @@ The approved sequence is:
 7. Gracefully stop both existing RQ worker containers.
 8. Verify both worker containers have stopped.
 9. Verify RQ suspension persists after worker shutdown.
-10. Confirm backend health and frontend routing remain acceptable.
+10. Confirm the existing backend and frontend meet the
+    [protected runtime readiness](#protected-runtime-readiness) response and
+    identity criteria. Use the pre-stop inventory for the two worker IDs
+    and record their expected stopped state. Capture the protected baseline
+    for comparison after recreation.
 
 Do not discard queued jobs or reset notification state.
 
@@ -2950,6 +3220,56 @@ CONTEXTUAL_CCTV_PRE_RUNTIME_SAFETY_GATE_OK
 
 Do not proceed to Phase 12 without the final safety marker for a release to which this gate applies.
 
+### Schema-dependent processing protection
+
+For releases classified in Phase 2 as schema-dependent,
+verify the approved execution boundary before recreating
+the candidate runtime.
+
+Identify and contain affected request, lifecycle, queue,
+scheduler and independent dispatcher execution paths until
+their required database schema has been established.
+
+Verify that runtime startup, health checks and migration
+hooks are compatible with the pre-migration database.
+
+Keep affected request paths under maintenance protection, the site
+scheduler paused, and RQ suspended from before runtime recreation through
+migration and Phase 18 verification and through the authorized reopening
+steps that release each hold. Hold any independent dispatcher that can touch
+affected state until separately authorized. Recheck protection after
+recreation and cache clearing. Worker containers can restart during
+recreation while RQ must remain suspended. Resume only in the existing
+R0–R5 order. Ordinary maintenance means effective `maintenance_mode` is on
+and `allow_reads_during_maintenance` is absent or off. Do not enable
+read-only maintenance or lift maintenance temporarily to obtain `pong`.
+
+For PR #436, include native Assignment Rule execution, public Bulk Apply
+and its queued HD Ticket jobs in this boundary. The reviewed Bulk Apply
+correction requires an enabled, authorized operational actor with Ticket
+write permission over each open, genuinely unowned, ordinary internal
+Ticket. The complete selection is authorized before any inline rule
+execution or deferred submission. Jobs bind the original requesting actor
+and Ticket creation identity and recheck current authority under the
+Ticket lock before mutation. The native document lifecycle and Bulk Apply
+for other DocTypes retain their existing behavior.
+
+Capture a fresh protected inventory of queued assignment jobs before
+migration and compare it after migration, before RQ resumption. Retain the
+site, queue, job identity, callable, state and actor and Ticket identity
+binding where present. Preserve legitimate jobs. The worker rejects
+legacy stock HD Ticket jobs and older replacement payloads without their
+required binding. A Frappe retry that loses the original actor context
+fails closed. Review incompatible or failed jobs with the operator, account
+for any assignments already completed, and resubmit only remaining
+eligible Tickets through Bulk Apply under current authority. Keep the
+existing request, scheduler and worker holds throughout the protected
+interval.
+
+If these protections are insufficient, stop before runtime
+recreation and obtain approval for the release-specific
+compatibility procedure.
+
 ## Phase 12 — recreate only the five runtime services
 
 Recreate exactly:
@@ -3012,11 +3332,14 @@ are running
 use the candidate image
 ```
 
-Wait until backend health becomes:
-
-```text
-healthy
-```
+For an unprotected switch, wait for backend Docker health to become
+`healthy`. For a protected switch, record Docker health and the recent
+probe output, then prove the backend process and response using the
+[protected readiness contract](#protected-runtime-readiness). The Compose
+probe uses `curl -fsS` against the site, so the expected maintenance 503 can
+leave Docker health at `starting` or `unhealthy` even while backend and
+nginx are ready. Attribute failed health probes to maintenance using the
+captured probe output and the separate direct response.
 
 Use a bounded retry loop.
 
@@ -3036,17 +3359,13 @@ After readiness, prove:
 all five runtime container IDs changed
 all five configured images equal the candidate image
 all five states are running
-backend health is healthy
 restart counts are 0
 ```
 
-Required markers:
-
-```text
-PRODUCTION_CANDIDATE_RUNTIME_SERVICES_RUNNING
-PRODUCTION_CANDIDATE_BACKEND_HEALTHY
-PRODUCTION_FIVE_RUNTIME_SERVICES_ON_CANDIDATE
-```
+Require `PRODUCTION_CANDIDATE_RUNTIME_SERVICES_RUNNING` and
+`PRODUCTION_FIVE_RUNTIME_SERVICES_ON_CANDIDATE` after proving those facts.
+Require `PRODUCTION_CANDIDATE_BACKEND_HEALTHY` when Docker actually reports
+`healthy`. For a protected switch, record that marker at R3.
 
 ### Prove infrastructure was not recreated
 
@@ -3080,6 +3399,124 @@ PRODUCTION_ONE_SHOT_SETUP_SERVICES_NOT_RUN
 ## Phase 13 — prove the candidate backend directly
 
 Before involving nginx, prove the candidate backend itself is responding.
+Use the following protected contract if maintenance is active. Otherwise
+use the normal HTTP 200 and `pong` contract below.
+
+### Protected runtime readiness
+
+Use this contract for the protected Phase 11 baseline, Phases 12–14,
+Phases 16–17, Phase 20, and a restore under maintenance. The existing
+frontend stays running. Phase 12 uses the specified five-service
+`up --no-deps` command, avoiding the frontend startup dependency on
+backend `service_healthy`.
+
+In a private shell with `set -euo pipefail`, set `READINESS_DIR` to a new
+private directory in the release evidence area for the current gate and
+`FRONTEND_ORIGIN` to the approved internal VM binding, for example
+`http://192.168.0.11:8080`. Set `umask 077`. Use fresh files for retries.
+Observe the actual running image object, configured tag, state and restart
+count for each service. For example:
+
+```bash
+for service in backend websocket queue-short queue-long scheduler; do
+  id=$(./bin/prod-compose.sh ps -a -q "$service" < /dev/null)
+  test -n "$id"
+  printf '%s ' "$service"
+  docker inspect --format '{{.Id}} {{.Image}} {{.Config.Image}} {{.State.Status}} {{.RestartCount}}' "$id"
+done > "$READINESS_DIR/runtime.txt"
+backend_id=$(./bin/prod-compose.sh ps -q backend < /dev/null)
+docker top "$backend_id" -eo pid,args > "$READINESS_DIR/backend-processes.txt"
+docker inspect --format '{{json .State.Health}}' "$backend_id" > "$READINESS_DIR/backend-health.json"
+./bin/prod-bench.sh --site erp.telectro.co.za list-apps > "$READINESS_DIR/site-apps.txt"
+./bin/prod-bench.sh --site erp.telectro.co.za mariadb --skip-column-names \
+  --execute 'SELECT DATABASE(), 1;' > "$READINESS_DIR/site-db.txt"
+./bin/prod-bench.sh --site erp.telectro.co.za show-config --format json |
+  python3 -c '
+import json, sys
+conf = json.load(sys.stdin)["erp.telectro.co.za"]
+keys = ("maintenance_mode", "allow_reads_during_maintenance", "pause_scheduler")
+print(json.dumps({key: conf.get(key) for key in keys}, sort_keys=True))
+if conf.get("maintenance_mode") not in (True, 1, "1") or conf.get("allow_reads_during_maintenance"):
+    raise SystemExit("Expected ordinary maintenance")
+if conf.get("pause_scheduler") not in (True, 1, "1"):
+    raise SystemExit("Expected scheduler pause during maintenance")
+' > "$READINESS_DIR/protected-config.json"
+```
+
+Compare the image objects with the locally loaded approved image object
+and the database name with the protected pre-release site baseline.
+Require the expected Gunicorn backend process and installed application
+inventory. Verify the worker states recorded for each gate, including the
+planned Phase 11 shutdown and any approved worker stop for migration. Use
+the recorded container IDs for stopped workers. Keep the config filter in
+place and record only the three selected values. Separately verify the RQ
+and dispatcher holds and record the queue inventory. These checks run
+before the HTTP response is accepted.
+
+Use the following commands for the Phase 13 direct probe and the Phase 14
+internal routed probe. Run the second command after `nginx -t` and
+`nginx -s reload`, through the unchanged frontend. In the Phase 11
+baseline use both probes against the existing runtime. Repeat both probes
+after migration in Phase 16, after cache clearing in Phase 17, and after
+database and functional verification in Phase 20. Retain separate evidence
+for each gate.
+
+```bash
+./bin/prod-compose.sh exec -T backend curl --noproxy '*' -sS --max-time 20 \
+  -H 'Accept: application/json' -H 'X-Frappe-Site-Name: erp.telectro.co.za' \
+  -w '\n%{http_code}\n' http://localhost:8000/api/method/ping < /dev/null \
+  > "$READINESS_DIR/direct.response" 2> "$READINESS_DIR/direct.stderr"
+
+curl --noproxy '*' -sS --max-time 20 -H 'Accept: application/json' \
+  -H 'Host: erp.telectro.co.za' -w '\n%{http_code}\n' \
+  "$FRONTEND_ORIGIN/api/method/ping" \
+  > "$READINESS_DIR/routed.response" 2> "$READINESS_DIR/routed.stderr"
+```
+
+Require curl exit zero and HTTP 503 with a JSON object carrying the exact
+top-level `exc_type` value `SessionStopped` on each applicable path.
+Use the following check with each captured file:
+
+```bash
+python3 - "$READINESS_DIR/direct.response" "$READINESS_DIR/routed.response" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+for filename in sys.argv[1:]:
+    body, status = Path(filename).read_text().rstrip().rsplit("\n", 1)
+    if status != "503" or json.loads(body).get("exc_type") != "SessionStopped":
+        raise SystemExit(f"Unverified Frappe maintenance response in {filename}")
+    print(f"{filename}: HTTP 503 SessionStopped")
+PYTHON
+```
+
+For Phase 13 pass only the direct file to the Python check. Require
+`PRODUCTION_DIRECT_BACKEND_MAINTENANCE_VERIFIED`. After the Phase 14
+routed check and identity verification require
+`PRODUCTION_FRONTEND_MAINTENANCE_ROUTE_VERIFIED`. A proxy-generated 503,
+HTML error, 502, timeout, or another exception fails the gate. HTTP 200
+with `pong` during the planned hold also fails. Investigate the effective
+protection and routing before proceeding. Record operational health
+markers only at the appropriate operational gate.
+
+Frappe v15.96.0 checks maintenance before API dispatch and reports its
+API v1 exception type even when traceback output is disabled.
+[Frappe request initialization](https://github.com/frappe/frappe/blob/v15.96.0/frappe/app.py#L158-L187) ·
+[Frappe API error response](https://github.com/frappe/frappe/blob/v15.96.0/frappe/utils/response.py#L29-L51) ·
+[Production backend healthcheck](../../compose.production.yaml#L107)
+
+B2.1 exercised this response contract on a fresh synthetic Frappe site
+using the local `20261207-a1206c1` predecessor image and the pinned
+`frappe/erpnext:v15.94.1` nginx image. Both paths returned the expected
+503 and exception type, and the curl command in the healthcheck exited 22.
+The production Compose healthcheck maps that curl failure to exit 1.
+After approved maintenance removal on the synthetic site, both paths
+returned HTTP 200 with `pong` and the health command exited zero.
+Retain that observation with the private B2.1 evidence. The final
+candidate and its predecessor database still require the Phase 5 rehearsal.
+
+### Normal direct backend health
 
 Run the request inside the backend container against:
 
@@ -3187,7 +3624,15 @@ PRODUCTION_FRONTEND_NGINX_RELOAD_OK
 
 ### Wait for routed application recovery
 
-Test the internal production frontend binding with the correct Host header:
+Under maintenance, use the routed probe and exact Frappe response criteria
+in the [protected contract](#protected-runtime-readiness). Require
+`PRODUCTION_FRONTEND_NGINX_RELOAD_OK`,
+`PRODUCTION_FRONTEND_CONTAINER_ID_UNCHANGED` and
+`PRODUCTION_FRONTEND_MAINTENANCE_ROUTE_VERIFIED`. Record the Docker
+health and operational ping markers at R3 when their conditions pass.
+
+For an unprotected switch, test the internal production frontend binding
+with the correct Host header:
 
 ```bash
 curl \
@@ -3234,7 +3679,9 @@ frontend DNS resolution for backend
 nginx error-log upstream IP
 ```
 
-The proven stale-upstream pattern is:
+During maintenance, use the direct `503 SessionStopped` response and
+process evidence to establish backend readiness. The stale-upstream
+pattern observed on an operational site was:
 
 ```text
 direct backend ping:
@@ -3266,7 +3713,8 @@ docker exec <frontend-container-id> nginx -t
 docker exec <frontend-container-id> nginx -s reload
 ```
 
-Then wait for the routed ping to return `pong`.
+Then repeat the routed probe. Require the verified Frappe maintenance
+response when protected, and HTTP 200 with `pong` at operational health.
 
 Do not recreate the frontend merely to refresh backend resolution unless nginx reload fails and diagnostics justify recreation.
 
@@ -3281,12 +3729,12 @@ This rollback applies only while no candidate migration has run.
 Rollback should be initiated when any of these remain unresolved:
 
 ```text
-candidate backend does not become healthy
+candidate fails the applicable protected readiness or operational health contract
 one or more runtime services do not remain running
 candidate runtime restart counts increase
-direct backend ping fails
+direct response fails its approved criteria
 nginx configuration validation fails
-routed frontend ping does not recover
+routed response fails its approved criteria
 unexpected infrastructure containers were recreated
 one-shot setup services ran
 candidate image assignment is inconsistent
@@ -3327,16 +3775,14 @@ Wait for:
 ```text
 all five services running
 all five services on the previous image
-backend healthy
+backend passes the applicable protected readiness or operational health checks
 restart counts stable
 ```
 
-Required markers:
-
-```text
-ROLLBACK_PREVIOUS_RUNTIME_RECREATED
-ROLLBACK_PREVIOUS_BACKEND_HEALTHY
-```
+Require `ROLLBACK_PREVIOUS_RUNTIME_RECREATED` after proving the runtime
+identities and processes. Require `ROLLBACK_PREVIOUS_BACKEND_HEALTHY`
+only when Docker reports healthy at the approved operational boundary.
+Use the Phase 12 selective recreation command with the restored image.
 
 ### Reload nginx after rollback recreation
 
@@ -3349,23 +3795,28 @@ docker exec <frontend-container-id> nginx -t
 docker exec <frontend-container-id> nginx -s reload
 ```
 
-Wait for:
+While maintaining the holds, require site and database proof and a direct
+Frappe maintenance response before the nginx reload. Verify the routed
+maintenance response after the reload under the same protected contract.
+Prove the frontend container ID remained unchanged and
+record `ROLLBACK_PROTECTED_RUNTIME_READY` and the nginx reload evidence.
+Retain the holds until an explicit rollback reopening decision. After that
+decision, reconcile approved RQ recovery before removing maintenance.
+Use the R3 configuration and health checks before restoring scheduler
+operation and preserve separately authorized dispatcher states.
 
-```text
-routed HTTP 200
-{"message":"pong"}
-```
-
-Prove the frontend container ID remained unchanged.
-
-Required markers:
+Record the nginx and identity markers at the protected readiness boundary
+after proving those facts:
 
 ```text
 ROLLBACK_FRONTEND_NGINX_RELOADED
-ROLLBACK_FRONTEND_ROUTE_RECOVERED
 ROLLBACK_FRONTEND_CONTAINER_UNCHANGED
-AUTOMATIC_RUNTIME_ROLLBACK_OK
 ```
+
+For operational rollback completion, require a healthy backend and direct
+and routed HTTP 200 with `pong`, with the frontend ID still unchanged.
+Record `ROLLBACK_FRONTEND_ROUTE_RECOVERED` and
+`AUTOMATIC_RUNTIME_ROLLBACK_OK` at that boundary.
 
 A rollback that restores a healthy direct backend but leaves nginx returning `502` is incomplete.
 
@@ -3388,22 +3839,22 @@ Migration may begin only after all of these agree:
 .env.production selects candidate image
 rendered Compose selects candidate image
 five running runtime services use candidate image
-backend is healthy
-direct backend ping returns pong
+backend passes the applicable readiness contract
 nginx configuration is valid
 nginx has been reloaded
-routed frontend ping returns pong
+direct and routed responses match the approved release state
 frontend container ID is unchanged
 database and Redis container IDs are unchanged
 one-shot setup services were not run
 restart counts are stable
 ```
 
-Required final marker before migration:
-
-```text
-PRODUCTION_RUNTIME_READY_FOR_MIGRATION
-```
+For a protected switch, the direct and routed maintenance markers, site
+and database proof, runtime identities, and verified holds establish
+`PRODUCTION_RUNTIME_READY_FOR_MIGRATION`. Use normal Docker health and
+direct and routed HTTP 200 with `pong` for an approved unprotected switch.
+Phase 16 also independently revalidates its required holds and stop
+conditions before running the migration wrapper.
 
 ## Phase 15 — capture the pre-migration application state
 
@@ -3423,8 +3874,11 @@ Supported methods:
 
 ```text
 prod-bench.sh ... mariadb
-prod-bench.sh ... console
+prod-bench.sh ... execute <reviewed read-only verifier>
 ```
+
+Use the [interactive console boundary](#interactive-console-and-automated-bench-execution-are-separate)
+for attended diagnosis. The non-interactive wrapper detaches standard input.
 
 Do not use a raw Python process with manually constructed `frappe.init()` and `frappe.connect()` as the default production-validation method.
 
@@ -3464,7 +3918,8 @@ Example:
 
 ### Frappe document capture
 
-Use Bench console when validation requires:
+Use an existing reviewed site-aware verifier for evidence when validation
+requires:
 
 ```text
 Frappe DocType loading
@@ -3476,14 +3931,10 @@ report execution
 permission-aware framework behavior
 ```
 
-The console input must:
-
-- use the current site selected by Bench;
-- print an exact completion marker;
-- exit explicitly;
-- be captured into evidence.
-
-Because an interactive console can return status `0` despite confusing output, validate its output separately.
+Retain the command, selected site, output and exit status. Verify the expected
+result or completion marker in the transcript. For verifiers returning
+structured output, validate the returned fields before recording the phase
+marker.
 
 Reject evidence containing:
 
@@ -3497,6 +3948,102 @@ SyntaxError
 ```
 
 unless the occurrence is an intentionally quoted diagnostic string rather than an actual failure.
+
+### Configuration and evidence to preserve
+
+- Record key presence and effective values for the approved activation and
+  cutoff settings listed under [operational reopening](#reopening-prerequisites).
+  Record the existing Email Account incoming state and folder configuration,
+  the reservation inventory, and each relevant Scheduled Job Type's method
+  and stopped state. Include pilot inbox polling, Data Request escalation and
+  delivery, and RediSearch. Keep credential values out of the release record.
+  Compare the post-migration records with this baseline and the reviewed
+  migration delta. Keep site scheduler pause and RQ suspension evidence
+  alongside the individual job states.
+- Run the [read-only Location Customer ownership verifier](customer-location-and-organisation-model.md#location-customer-ownership-verification).
+  Record verified relationships, any unambiguous proposed backfills, and all
+  issues. Stop before migration on conflicting, ambiguous, missing or invalid
+  ownership data. Review any proposed backfill as part of the expected
+  migration delta and leave the write to the registered migration hook.
+- For Managed Email, inventory the existing capture and fetch-exception
+  scopes and their durable account/folder reservations. Preserve private
+  captures, exceptions, receipts, Pending Intake, evidence attachments and
+  delivery state. Review the storage available on the predecessor before
+  querying it. Historical capture or fetch-exception evidence without an
+  exact valid reservation blocks migration. Resolve missing coverage through
+  the reviewed mailbox procedure before proceeding, with receiving held.
+  [Managed Email reservation and recovery](email-ticket-intake.md#default-off-controls-and-disabled-receiving)
+- Record the effective assignment-history capture setting and any existing
+  active assignment episodes in the installed history schema. Preserve
+  historical rows and receipts. Inventory active episodes using read-only
+  evidence, including rows with an active key. Keep assignment processing
+  held if expected schema or episode state is unresolved.
+
+**Dated reference — 15 December 2026.** The reviewed production baseline was
+`20261207-a1206c1`, with five runtime services on the same verified image.
+Of 86 HD Ticket Assignment Rules, five were enabled and 81 disabled. All
+79 unlinked rules were disabled. All seven linked rules had the contextual
+hold predicate and matched their HD Team membership. Eight distinct members
+were enabled System Users with Tech and Agent roles. CCTV and Data
+Provisioning automatic rotation were disabled. No enabled rule had an
+unassign or close condition. There were 32 active Service Coverage records
+across eight contexts, with valid unique relationships. Native Team visibility
+and Team-only assignment restrictions were disabled. The inventory found no
+relevant native Notification documents, database-stored Server Scripts or
+obvious registered legacy enrichment or Location maintenance callers.
+The single Email Account had incoming mail disabled, the pilot inbox polling
+job was stopped, and both Data Request jobs were registered and unstopped.
+The Location verifier reported one verified Boschendal relationship, zero
+issues and zero proposed backfills. The Location durability module matched
+the predecessor, installed runtime and then-frozen candidate. These
+observations are comparison evidence for the release, with no fixed count
+requirements for later sites or releases. Reuse the independently accepted
+inventory and investigate specific drift. Capture the state at the
+pre-migration boundary for checks that require a before/after comparison.
+
+#### Dated configuration and storage reference — 15 December 2026 (P0.4D)
+
+On release `20261207-a1206c1`, `maintenance_mode` was `0` and
+`pause_scheduler` was `false`. These were ordinary operating values before
+the protected migration boundary. `mute_emails` was absent.
+`telephony_guard_notification_email` was absent and its application default
+was enabled. `telectro_assignment_history_capture`,
+`telectro_time_booking_enabled` and `task_notification_email` were absent.
+Initial Portal arrival dedicated email and native incoming email were
+disabled, pilot inbox polling was stopped, and Data Provisioning and CCTV
+automatic rotation were disabled.
+
+The approved Data Request values matched the prior production acceptance.
+Preserve the values and recipient list through migration and operational
+reopening without resetting either cutoff.
+
+| Setting | Observed value |
+| --- | --- |
+| `telectro_data_request_notification_delivery_start_at` | `2026-11-10 13:25:07` |
+| `telectro_data_request_escalation_start_at` | `2026-11-12 10:27:29` |
+| `telectro_data_request_escalation_recipients` | Sean, Pierre and Christo, as recorded in the [approved recipient configuration](data-request-escalation-activation.md#1-escalation-recipients) |
+
+All 11 inspected physical tables existed.
+
+| Physical storage | Observed rows |
+| --- | ---: |
+| Task Notification Intent | 2 |
+| Data Request Notification Intent | 183 |
+| Ticket Assignment History | 0 |
+| Assignment Capture Receipt | 0 |
+| Pending Email Intake | 0 |
+| Inbound Email Receipt | 0 |
+| Email Clarification Intent | 0 |
+| Email Acknowledgement Intent | 0 |
+| Inbound MIME Capture | 0 |
+| IMAP Fetch Exception | 0 |
+| Managed Folder Reservation | 0 |
+
+There were zero active assignment episodes. The inventory identified no
+historical Managed Email evidence requiring reservation reconciliation.
+These preliminary observations are dated comparison evidence. Capture
+fresh preservation evidence under the protected pre-migration boundary
+and complete the Phase 18 physical schema and integrity checks.
 
 Required markers:
 
@@ -3512,7 +4059,9 @@ This phase is required when later proof depends on comparing old and new databas
 ### Mandatory pre-migration RQ execution safety gate
 
 Before executing the production migration, independently verify that
-the RQ execution boundary established in Phase 11 remains effective.
+the RQ execution boundary established in Phase 11 remains effective
+and require `PRODUCTION_RUNTIME_READY_FOR_MIGRATION` with its protected
+Phase 12–14 evidence.
 
 Phase 12 recreates the runtime services, potentially restarting RQ
 worker containers. The Phase 11 worker-stop evidence alone is therefore
@@ -3520,7 +4069,9 @@ insufficient to establish migration-time protection.
 
 Required preconditions:
 
-1. Verify production maintenance mode remains enabled.
+1. Verify ordinary production maintenance mode remains enabled and compare
+   the evidence with the Phase 11–14 protected readiness contract. Verify
+   the independent dispatcher holds remain in force.
 2. Verify the site scheduler remains paused.
 3. Confirm RQ suspension remains effective in Redis.
 4. Inspect the short, default and long queues.
@@ -3609,27 +4160,29 @@ Do not interrupt migration merely because these downloads take longer than schem
 
 ### Migration success conditions
 
-Required proof:
+Require the migration wrapper to exit successfully, the `after_migrate`
+hooks to complete, and any traceback to be resolved. Retain the wrapper's
+completion record and migration output.
 
-```text
-migration command exits successfully
-no unresolved traceback appears
-after_migrate hooks complete
-backend remains running
-backend remains healthy
-backend remains on candidate image
-runtime restart counts remain stable
-frontend route remains available
-```
+Before Phase 17, repeat the [protected readiness checks](#protected-runtime-readiness)
+under ordinary maintenance. Prove the candidate runtime container IDs and
+image objects still match the runtime switch, restart counts remain stable,
+and Gunicorn, the installed apps and the site database respond as expected.
+Verify the unchanged frontend and infrastructure IDs, both HTTP 503
+`SessionStopped` responses, the approved worker state, and continued
+scheduler pause, RQ suspension and applicable dispatcher holds.
 
 Required markers:
 
 ```text
 PRODUCTION_MIGRATION_COMMAND_OK
 PRODUCTION_MIGRATION_HOOKS_OK
-PRODUCTION_RUNTIME_HEALTHY_AFTER_MIGRATION
 PRODUCTION_MIGRATION_OK
 ```
+
+Record `PRODUCTION_MIGRATION_OK` after the command, hooks and protected
+checks pass. Record `PRODUCTION_RUNTIME_HEALTHY_AFTER_MIGRATION` at R3 with
+operational evidence.
 
 ### Migration failure rule
 
@@ -3654,6 +4207,38 @@ PRODUCTION_MIGRATION_COMMAND_OK
 must be treated as a post-migration state until proven otherwise.
 
 Do not automatically switch back to the previous image without evaluating database compatibility.
+
+### Document-lock failures during fixture synchronization
+
+Isolated qualification on 11 December 2026 demonstrated
+that Role Profile fixture synchronization can enqueue native
+update_all_users document actions and retain document locks
+until those actions complete.
+
+A subsequent migration attempt may encounter:
+
+    frappe.exceptions.DocumentLockedError
+
+If this occurs in production:
+
+1. Preserve the complete migration failure evidence.
+2. Identify the exact failed document and fixture stage.
+3. Inspect the corresponding document locks and queued jobs.
+4. Establish migration and transaction completion state.
+5. Preserve maintenance, scheduler and RQ protection.
+6. Obtain explicit approval for a narrowly scoped recovery.
+
+Do not flush Redis, delete locks blindly, resume unrestricted
+RQ processing or bypass the replay-protected migration
+wrapper.
+
+The isolated default-queue burst-worker recovery described
+in the qualification runbook is not authorization to drain
+a production queue.
+
+Any production recovery must account for unsupported
+RediSearch jobs, legitimate notification obligations and
+other queued business operations.
 
 ### Mandatory post-migration RQ hold
 
@@ -3698,32 +4283,26 @@ After successful migration, clear the production site cache:
 This is the standard order:
 
 ```text
-migrate
-→ clear-cache
+migrate and verify protected readiness
+→ clear-cache and recheck protected readiness
 → database semantic verification
 → functional execution
-→ health proof
-→ asset publication
-→ browser proof
+→ Phase 20 protected readiness and Phase 20A asset publication
+→ approved reopening and R3 operational health
+→ any pending asset HTTP and applicable production browser proof at R3
 ```
 
-Required proof:
+Require a successful cache-clear exit and fresh
+[protected readiness evidence](#protected-runtime-readiness) before
+Phase 18. Compare runtime container IDs, image objects and restart counts
+with Phase 16. Verify Gunicorn, installed apps and site database access,
+unchanged frontend and infrastructure IDs, and direct and routed HTTP 503
+with `SessionStopped`. Recheck ordinary maintenance, scheduler pause, RQ
+suspension, the approved worker state and applicable dispatcher holds.
 
-```text
-clear-cache exits successfully
-backend remains running
-backend remains healthy
-backend remains on candidate image
-runtime container IDs remain unchanged
-runtime restart counts remain stable
-```
-
-Required markers:
-
-```text
-PRODUCTION_CLEAR_CACHE_OK
-PRODUCTION_RUNTIME_HEALTHY_AFTER_CACHE_CLEAR
-```
+Record `PRODUCTION_CLEAR_CACHE_OK` after the command and protected checks
+pass. Record `PRODUCTION_RUNTIME_HEALTHY_AFTER_CACHE_CLEAR` at R3 with
+operational evidence.
 
 A cache-clear failure occurs after migration.
 
@@ -3757,15 +4336,8 @@ Use:
 
 for direct SQL assertions.
 
-Use:
-
-```bash
-./bin/prod-bench.sh \
-  --site erp.telectro.co.za \
-  console
-```
-
-for Frappe document and framework semantics.
+For Frappe document and framework semantics, use the reviewed site-aware
+evidence methods from [Phase 15](#phase-15--capture-the-pre-migration-application-state).
 
 ### Report validation
 
@@ -3853,6 +4425,82 @@ permissions or roles where applicable
 schema fields exist
 stale records are absent when removal was intended
 ```
+
+### Physical database schema compatibility
+
+For schema-dependent releases, inspect actual physical
+database columns and indexes, rather than relying solely
+on DocType metadata or successful migration exit status.
+
+Frappe MariaDB fresh-table creation and existing-table
+alteration can produce different physical index names.
+
+For the UCC internal notification delivery implementation,
+the verified ticket index names are:
+
+- ticket
+- ticket_index
+
+Use the installed framework's column-based index lookup
+and verify suitability of the returned physical index.
+
+Do not rename an otherwise suitable production index or
+create duplicate indexes to satisfy an assumed name.
+
+#### UCC internal notification delivery prerequisites
+
+When the release includes P2.2B, verify the physical schema
+of TELECTRO Task Notification Intent, including:
+
+- email_context
+- email_attempt_token
+- email_message_id
+- email_wire_sha256
+- email_reconciliation
+
+Verify the supported delivery states against the accepted
+candidate DocType definition.
+
+Verify that the application resolves a suitable nonunique,
+full-column BTREE ticket index using its accepted allowlist.
+
+Verify historical Intent preservation and containment.
+Do not fabricate missing email authority context or reset
+existing delivery and reconciliation states.
+
+These are read-only acceptance checks. Do not create
+synthetic production Tickets or notification obligations.
+
+Missing or incompatible schema requires investigation
+before the affected processing paths can be reopened.
+
+#### Ownership, Managed Email storage and assignment history
+
+- Rerun the read-only Location verifier from Phase 15. Require zero issues
+  and zero remaining proposed backfills. Match exact Campus/Customer pairs
+  to the baseline plus the approved backfills and review unexpected changes
+  before reopening.
+- Verify the physical Managed Email capture, fetch-exception and reservation
+  tables and indexes against the candidate Migration Packaging proof. Check
+  reservation coverage for every preserved historical scope. A clean
+  installation starts with empty reservation storage. On upgrade, preserve
+  existing evidence and reservations without creating new delivery
+  eligibility. [Migration Packaging](#phase-2-migration-packaging)
+- Verify the physical `TELECTRO Ticket Assignment History` and
+  `TELECTRO Assignment Capture Receipt` tables, including the event identity
+  and active-key constraints from the candidate Migration Packaging proof.
+  Reconcile active episodes and history with the Phase 15 evidence. The
+  capture gate is `telectro_assignment_history_capture`, independent of
+  `telectro_time_booking_enabled`. Capture requires the physical schema.
+  An existing active episode blocks Customer reopening, including pool
+  fallback, even with capture disabled. With capture enabled, Customer
+  reopening cannot restore a still-eligible prior owner under Customer
+  authority. Keep that limitation in the reopening decision.
+  [Capture schema guard](../../apps/telephony/telephony/time_booking_assignment_capture.py#L153) ·
+  [Reopening checks](../../apps/telephony/telephony/customer_reopening_assignment.py#L56)
+- Compare approved configuration and per-job state with Phase 15. Explain
+  any expected change and resolve drift under the existing approval
+  boundary. Preserve pending obligations, cutoff values and stopped jobs.
 
 ### Release-specific database prerequisite — contextual CCTV assignment
 
@@ -4392,7 +5040,18 @@ Do not close the contextual CCTV release as fully functionally verified until th
 
 ## Phase 20 — prove runtime and HTTP health after migration
 
-After database and functional validation, re-prove the complete runtime boundary.
+After database and functional validation, re-prove the complete runtime
+boundary. While maintenance is active, repeat the
+[protected readiness contract](#protected-runtime-readiness), the
+infrastructure checks below and the hold checks. Compare runtime IDs,
+images and restart counts with Phase 17, or the runtime switch evidence
+when no migration was required. Require
+`POST_MIGRATION_PROTECTED_RUNTIME_READY` and
+`POST_MIGRATION_INFRASTRUCTURE_UNCHANGED`. Preserve backend and frontend
+identity evidence. Record the approved state of any worker stopped for
+migration. For a protected release, complete the normal runtime and HTTP
+health checks and their operational markers at R3 after the approved
+maintenance removal.
 
 For Data Request scheduler releases, a running `scheduler` container
 does not prove that site-level scheduling is enabled or that jobs are
@@ -4422,7 +5081,7 @@ health state where defined
 restart count
 ```
 
-Required conditions:
+Required conditions for operational health (at R3 for a protected release):
 
 ```text
 all five use candidate image
@@ -4531,7 +5190,13 @@ POST_MIGRATION_RUNTIME_HEALTH_OK
 
 ## Phase 20A — publish and verify production assets
 
-After post-migration runtime and HTTP health has passed, publish the built assets from the selected immutable runtime image into the persistent production assets bind mount.
+After Phase 20 readiness passes, publish the built assets from the selected
+immutable runtime image into the persistent production assets bind mount.
+On a protected release, complete the local publication and manifest checks
+under maintenance. Require public HTTP 200 for the selected asset before
+the dependent browser proof. If the approved maintenance boundary also
+blocks the asset URL, record the response and pending asset HTTP check at
+Phase 20A and complete it at R3 before entering the browser.
 
 This phase is required because production bind-mounts:
 
@@ -4543,7 +5208,9 @@ over the runtime image's built `sites/assets` directory.
 
 Changing `ERPNEXT_IMAGE` and recreating the runtime services does not by itself update the persistent production asset tree.
 
-Browser verification must not begin until this phase passes.
+Production browser verification must wait for the asset HTTP check and
+`PRODUCTION_ASSET_PUBLICATION_OK`. Isolated candidate browser evidence
+can be reviewed while the production check is pending.
 
 ### Confirm the selected runtime image
 
@@ -4683,7 +5350,8 @@ Only after:
 PRODUCTION_ASSET_PUBLICATION_OK
 ```
 
-may Phase 21 browser-level verification begin.
+may Phase 21 browser-level verification begin. If maintenance blocks the
+asset HTTP check, leave the marker pending until the R3 check succeeds.
 
 ## Phase 21 — perform browser-level verification
 
@@ -4702,6 +5370,14 @@ labels
 actions
 frontend behavior
 ```
+
+For a protected release, retain isolated-candidate browser and role
+evidence here and record the exact production checks pending maintenance
+removal. R0 must explicitly approve that disposition. Complete the pending
+production checks at R3 after operational health and asset serving are
+verified. Record any independently permitted role deferral under the
+existing approval rules. Keep the final browser gate pending until the
+required proof passes.
 
 Use a fresh browser state.
 
@@ -4979,10 +5655,15 @@ accepted limitations, automation side effects and rollback implications.
 Before R0:
 
 1. Confirm the approved release ID, source SHA and running image identity.
-2. Confirm successful completion of all required preceding release gates.
+2. Confirm all required preceding gates have passed for the protected
+   state, including the Phase 16 and 17 readiness checks where migration
+   was required. Record the operational health and production acceptance
+   checks that remain due at R3.
 3. Confirm production migration has completed successfully, if required.
 4. Confirm database and application validation results are acceptable.
-5. Record completed and deferred browser/role acceptance.
+5. Record completed browser and role evidence, the exact production checks
+   due at R3, and any separately approved role deferral. Require
+   `POST_MIGRATION_PROTECTED_RUNTIME_READY` for a protected release.
 6. Confirm the fresh production backup and rollback artifacts are retained.
 7. Confirm maintenance mode and scheduler protection states.
 8. Inspect the actual RQ queues and pending job identities.
@@ -4993,6 +5674,68 @@ Before R0:
 
 Any failed prerequisite requires investigation or an explicitly recorded
 human acceptance decision where the existing release runbook permits it.
+
+Record the disposition of each independent activation decision before R0.
+
+| Operational capability | Evidence and approval boundary |
+| --- | --- |
+| Managed Email receiving and delivery | Require separate approved receiving and delivery scopes. Preserve exact-folder reservations and native exclusion even when Managed receiving is off. The committed scopes are private and synthetic. Account rows, scheduler resumption and deployed schema confer no authorization to enrol or process production mail. [Managed Email operating boundary](email-ticket-intake.md#default-off-controls-and-disabled-receiving) |
+| Dedicated Task Notification email | Preserve the approved `task_notification_email` dispatcher and relay state. Follow the dedicated transport procedure below for any proposed activation. |
+| Initial Portal arrival email | Requires its own reviewed action configuration and cutoff under the general dedicated transport gate. Follow the action-specific procedure below. |
+| Data Request notification delivery and escalation | Preserve the separately approved `telectro_data_request_notification_delivery_start_at`, `telectro_data_request_escalation_start_at` and `telectro_data_request_escalation_recipients` settings and the relevant job states. Registration and unstopped status establish scheduler configuration. Actual execution, intent reconciliation and receipt have their own evidence. [Escalation](data-request-escalation-activation.md) · [Delivery acceptance](data-request-smtp-readiness.md#production-delivery-acceptance--12-november-2026) |
+| Time Booking and assignment-history capture | Preserve each approved setting independently. Activation requires the separate Time Booking approval, physical schema and applicable controller, hook and configuration checks. Keep dormant settings off pending that approval. [Time Booking release gates](pilot-phase-2-enhancements.md#approved-checkpoint-roadmap-and-release-gates) |
+
+### Independent notification transport activation
+
+For releases containing UCC internal notification delivery,
+record the approved dedicated dispatcher and relay state
+before operational reopening.
+
+Verify that historical notification obligations remain
+preserved and that records without sufficient authority
+context cannot become newly eligible for dedicated delivery.
+
+Source deployment, schema synchronization, RQ resumption
+and scheduler resumption do not independently authorize
+activation of the dedicated email transport.
+
+Where transport activation is deferred, verify that its
+disabled configuration remains effective.
+
+Where activation is proposed, require a separate reviewed
+procedure covering relay connectivity, TLS, recipient
+authority, delivery acceptance, ambiguous outcomes and
+operator reconciliation.
+
+Transport-double qualification does not establish actual
+SMTP relay or mailbox delivery acceptance.
+
+Do not automatically retry an ambiguous transport outcome
+or assume SMTP acceptance proves mailbox delivery.
+
+#### Initial Portal arrival email
+
+Initial Portal-arrival intents and in-app alerts are captured with the
+Ticket transaction. The dedicated dispatcher skips pending initial-arrival
+email by default, including on sites where general task email is enabled.
+Pending intents stay available for review. A Claim, route change, or
+departure from Open can retire unsent email while the gate is disabled.
+The in-app alert records the original arrival.
+
+A separately approved activation requires an `initial_arrival_pool`
+object under `task_notification_email` with the Boolean `enabled` set to
+`true` and a timezone-naive ISO `eligible_since` in the same site timestamp
+convention as the general dispatcher cutoff. The later of the two cutoffs
+applies. Choose and record the activation cutoff explicitly. A cutoff
+set to the activation time excludes older pending intents. Every selected
+intent is rechecked against current Ticket and recipient authority before
+transmission. An absent or invalid action configuration leaves this
+action disabled. The general email gate and mute setting still apply.
+
+Quiesce dispatchers before changing activation configuration. A committed
+`InFlight` attempt can complete after a concurrent Claim. An expired
+`InFlight` attempt remains eligible for ambiguous-outcome handling while
+the general dispatcher is enabled. Reconciliation never rearms an attempt.
 
 ### Mandatory execution order
 
@@ -5110,7 +5853,10 @@ notifications, delivery delays and business impact.
 
 Preserve the approved notification-delivery configuration.
 
-Ten-minute escalation activation remains a separate approval decision.
+Ten-minute escalation was separately activated and accepted on
+12 November 2026. Preserve the approved escalation cutoff and recipient
+configuration. Any future change to escalation or delivery requires its own
+approval. [Production execution and receipt evidence](data-request-smtp-readiness.md#production-delivery-acceptance--12-november-2026)
 
 #### Evidence required before R0
 
@@ -5221,7 +5967,8 @@ not fixed requirements for future releases.
 
 ### R2 — Reconcile RQ job outcomes
 
-Account for every queued job observed at R1.
+Keep maintenance enabled and the scheduler paused while reconciling the
+queue. Account for every queued job observed at R1.
 
 Classify each result:
 
@@ -5293,24 +6040,56 @@ Prerequisites:
 - Approved automation boundaries preserved.
 - Scheduler still paused.
 
-Use the established production Bench mechanism to disable site
-maintenance mode.
+After the R0 authorization and R1–R2 reconciliation, disable site
+maintenance using the non-interactive Bench wrapper:
 
-Then independently verify:
-
-```text
-MAINTENANCE_MODE=0
-PAUSE_SCHEDULER=1
+```bash
+./bin/prod-bench.sh --site erp.telectro.co.za set-maintenance-mode off
 ```
 
-The scheduler must remain paused during this stage.
+In a private shell with `set -euo pipefail` and `umask 077`, set
+`READINESS_DIR` to a fresh private R3 evidence directory. Independently
+verify the post-change state. This assertion requires an explicitly
+disabled maintenance setting and a paused scheduler.
+
+```bash
+./bin/prod-bench.sh --site erp.telectro.co.za show-config --format json |
+  python3 -c '
+import json, sys
+conf = json.load(sys.stdin)["erp.telectro.co.za"]
+keys = ("maintenance_mode", "pause_scheduler")
+print(json.dumps({key: conf.get(key) for key in keys}, sort_keys=True))
+if conf.get("maintenance_mode") not in (False, 0):
+    raise SystemExit("Expected maintenance to be disabled at R3")
+if conf.get("pause_scheduler") not in (True, 1, "1"):
+    raise SystemExit("Expected scheduler pause to remain active at R3")
+' > "$READINESS_DIR/r3-config.json"
+```
+
+The scheduler must remain paused during this stage. Verify that R1–R2
+queue reconciliation still holds and that independent dispatcher and
+feature activation settings match their separately approved states.
 
 Verify:
 
-- Internal application routing.
-- Direct or internally routed API health as applicable.
-- External HTTPS/API health.
-- TLS verification.
+- Docker backend health reaches `healthy` within a bounded retry period.
+- Direct backend, internal nginx and public HTTPS each return HTTP 200
+  with JSON `message` equal to `pong`. Use the Phase 13, 14 and 20
+  operational probes. Add `-w '\n%{http_code}\n'` to retain the HTTP
+  status with each response, verify curl exit zero, and keep normal
+  certificate verification for HTTPS.
+- Runtime and infrastructure identities, restarts and nginx state still
+  agree with the protected readiness evidence.
+- Complete pending Phase 20A asset HTTP and Phase 21 browser and role proof
+  before R4, subject to separately approved role deferral. Reconcile
+  the Phase 22 metadata with the actual proof state.
+
+Record the previously pending backend, direct, routed, runtime-switch and
+Phase 20 operational health markers with their R3 evidence. Include
+`PRODUCTION_RUNTIME_HEALTHY_AFTER_MIGRATION` and
+`PRODUCTION_RUNTIME_HEALTHY_AFTER_CACHE_CLEAR` where applicable. Retain
+the separate protected results at the earlier gates. If the operational
+boundary fails, stop before R4 and follow the approved recovery decision.
 
 Historical markers:
 
@@ -5331,7 +6110,8 @@ is uncertain.
 
 Prerequisites:
 
-1. Maintenance mode disabled.
+1. R3 operational health and required asset and browser proof are complete,
+   with maintenance mode disabled.
 2. RQ workers available.
 3. Unsupported RediSearch scheduled indexing remains disabled.
 4. Approved Data Request activation settings verified.
@@ -5383,7 +6163,8 @@ appropriate for the next release.
 Independently verify:
 
 - All five application runtime services are running.
-- Backend health is acceptable.
+- Docker reports the backend as `healthy` and the operational HTTP evidence
+  agrees with R3.
 - No unexpected runtime container restarts.
 - Running image identities match the approved release.
 - Infrastructure services remain intact.
@@ -5522,6 +6303,11 @@ rollback point
 operator
 ```
 
+For protected releases, retain the Phase 11–17 and Phase 20 hold and
+readiness evidence separately from R3 operational health, asset and
+browser evidence. Record any approval, deferred role proof and the
+actual completion boundary.
+
 The evidence must explicitly state whether:
 
 ```text
@@ -5576,6 +6362,19 @@ Required marker:
 PRODUCTION_RELEASE_OPERATIONALLY_CLOSED
 ```
 
+## Deferred release engineering priorities
+
+Evolve the release process toward controlled CI/CD in reviewed increments:
+
+1. Read-only production preflight validator.
+2. Candidate validator orchestration.
+3. Machine-readable release checkpoint and evidence manifest.
+4. Automated pre/post-migration configuration comparison.
+5. Protected deployment and reopening orchestration.
+
+These priorities are deferred from this release. Retain explicit human
+approval for release progression, deployment, activation and reopening.
+
 ## Post-migration rollback boundary
 
 Once migration has run, restoring only the previous image may be unsafe.
@@ -5621,13 +6420,22 @@ A general post-migration restore may require:
 9. restore site configuration when required;
 10. restore the previous `.env.production`;
 11. render and prove the previous image;
-12. recreate only the five runtime services;
-13. wait for backend health;
-14. prove direct backend pong;
+12. re-establish ordinary maintenance, scheduler pause, RQ suspension and
+    applicable dispatcher holds after any configuration or Redis state
+    changes. Recreate only the five runtime services using Phase 12's
+    selective `up --no-deps` command and the restored image;
+13. verify the restored runtime processes, images, site and database under
+    the protected readiness contract;
+14. prove the direct Frappe maintenance response;
 15. validate and reload nginx;
-16. prove routed pong;
+16. prove the routed Frappe maintenance response;
 17. verify database/application compatibility;
-18. perform browser smoke proof;
+18. under the separately approved incident reopening decision, reconcile
+    RQ before removing maintenance. Apply the R3 configuration assertion
+    and require healthy Docker, direct and routed HTTP 200 with `pong`,
+    external TLS/API health and applicable asset and browser smoke proof
+    before scheduler resumption. Keep independent activation subject to
+    its own approval;
 19. write incident and restore evidence.
 
 A database restore must not be run casually over a live writable site.

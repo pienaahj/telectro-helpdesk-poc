@@ -76,6 +76,9 @@ class TestCustomerTicketDetailApiPrivacy(unittest.TestCase):
 
         with (
             patch.object(guard, "_require_ticket_read"),
+            patch.object(guard.frappe, "get_doc", return_value=frappe._dict(
+                custom_intake_method="Email",
+            )) as get_ticket,
             patch(
                 "telephony.customer_communication_privacy."
                 "get_current_actor_access",
@@ -107,6 +110,8 @@ class TestCustomerTicketDetailApiPrivacy(unittest.TestCase):
             is_customer_portal=True,
         )
         activity_guard.assert_called_once_with("902")
+        get_ticket.assert_called_once_with("HD Ticket", "902")
+        self.assertIsNone(result["portal_followup"])
 
         self.assertEqual(result["name"], 902)
         self.assertEqual(result["subject"], "Internet fault")

@@ -1,0 +1,70 @@
+{
+  "doctype": "DocType",
+  "name": "TELECTRO Ticket Correspondence Audit",
+  "module": "FTelephony",
+  "engine": "InnoDB",
+  "autoname": "hash",
+  "allow_rename": 0,
+  "field_order": [
+    "correspondence",
+    "revision",
+    "actor",
+    "recorded_at",
+    "before_state",
+    "after_state"
+  ],
+  "fields": [
+    {
+      "fieldname": "correspondence",
+      "fieldtype": "Link",
+      "label": "Correspondence",
+      "options": "TELECTRO Ticket Correspondence",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "revision",
+      "fieldtype": "Int",
+      "label": "Revision",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "actor",
+      "fieldtype": "Data",
+      "label": "Actor",
+      "length": 140,
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "recorded_at",
+      "fieldtype": "Datetime",
+      "label": "Recorded At",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "before_state",
+      "fieldtype": "Long Text",
+      "label": "Before State",
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "after_state",
+      "fieldtype": "Long Text",
+      "label": "After State",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1
+    }
+  ],
+  "permissions": [],
+  "track_changes": 0,
+  "index_web_pages_for_search": 0
+}

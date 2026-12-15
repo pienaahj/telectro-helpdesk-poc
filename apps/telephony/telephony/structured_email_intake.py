@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Callable
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 
@@ -10,6 +10,8 @@ import frappe
 from frappe.email.receive import InboundMail
 from helpdesk.overrides.email_account import CustomEmailAccount
 
+from telephony.authority_mutations import AuthorityMutationDocument
+from telephony.authority_state import _authority_root, _require_new_authority_operation
 from telephony.data_request_intake import DATA_REQUEST
 from telephony.email01_parser import Finding, FindingStatus, ParsedSubmission, parse_email01
 from telephony.email01_validation import (
@@ -30,7 +32,9 @@ from telephony.email02_clarification import (
     render_clarification,
 )
 from telephony.email03_acknowledgement import capture_acknowledgement, is_acknowledgement_echo
-from telephony.email_authority import SenderAuthentication, attested_address, current_authority, matches_from
+from telephony.email_authority import (
+    SenderAuthentication, attested_address, current_authority, matches_from,
+)
 from telephony.email_intake_receipts import delivery_for, existing_receipt, reserve_receipt
 from telephony.pending_email_replies import (
     PENDING_INTAKE, Thread, accumulate, actionability, can_join, find_thread, parser_findings,
@@ -122,7 +126,7 @@ def _clean_receive_transaction():
     )
 
 
-class TelectroEmailAccount(CustomEmailAccount):
+class TelectroEmailAccount(AuthorityMutationDocument, CustomEmailAccount):
     def _managed_imap_folder(self, intake):
         if not intake or self.name != intake.receiving[0]:
             return None
@@ -141,6 +145,8 @@ class TelectroEmailAccount(CustomEmailAccount):
 
     def receive_managed_imap(self, limit=MAX_MANAGED_MAILS, *, detailed=False, retry=None):
         intake = _synthetic_intake.get()
+        if intake:
+            _require_new_authority_operation()
         folder = self._managed_imap_folder(intake) if self.enable_incoming else None
         if folder is None:
             if retry is not None:
@@ -395,6 +401,7 @@ class PendingIntakeMail(TicketInboundMail):
 
     @classmethod
     def from_capture(cls, mime, account, identity, append_to, facts):
+        _require_new_authority_operation()
         _require_capture_scope(account, identity, facts)
         mail = cls.__new__(cls)
         mail._exact_transport = True
@@ -423,6 +430,7 @@ class PendingIntakeMail(TicketInboundMail):
         return facts, authority.sender, authority
 
     def process(self):
+        _require_new_authority_operation()
         can_retry = _clean_receive_transaction()
         try:
             return self._process_once()
@@ -513,14 +521,15 @@ class PendingIntakeMail(TicketInboundMail):
         if thread.pending:
             return self._process_reply(receipt, thread, facts, sender, address)
 
-        facts, sender, authority = self._load_authority(facts, sender, address)
-        if authority is not None:
-            result = resolve_submission(parsed, facts, sender)
-        pending = self._new_pending()
-        communication = self._save_native(pending, None)
-        payload = self._finalize(receipt, pending, communication, parsed, result, sender, facts=facts, authority=authority)
-        self._finish_receipt(receipt, pending, communication, "Submission", payload["revision"])
-        return communication
+        with _authority_root() if current and address else nullcontext():
+            facts, sender, authority = self._load_authority(facts, sender, address)
+            if authority is not None:
+                result = resolve_submission(parsed, facts, sender)
+            pending = self._new_pending()
+            communication = self._save_native(pending, None)
+            payload = self._finalize(receipt, pending, communication, parsed, result, sender, facts=facts, authority=authority)
+            self._finish_receipt(receipt, pending, communication, "Submission", payload["revision"])
+            return communication
 
     def is_exist_in_system(self):
         if getattr(self, "_transport_only", False):
@@ -595,6 +604,10 @@ class PendingIntakeMail(TicketInboundMail):
 
     def _process_reply(self, receipt, thread, facts, sender, address=None):
         pending = frappe.get_doc(PENDING_INTAKE, thread.pending, for_update=True)
+        with _authority_root() if self._uses_current_authority() and address else nullcontext():
+            return self._process_locked_reply(receipt, thread, pending, facts, sender, address)
+
+    def _process_locked_reply(self, receipt, thread, pending, facts, sender, address):
         previous = prior_payload(pending)
         facts, sender, authority = self._load_authority(facts, sender, address)
         if not can_join(pending, previous, facts, sender) or is_automated(self, include_echo=False):

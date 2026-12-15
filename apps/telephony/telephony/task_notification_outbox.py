@@ -7,6 +7,8 @@ Requires TELECTRO Task Notification Intent DocType to be
 installed before this function is connected to live workflows.
 """
 
+from contextvars import ContextVar
+
 import frappe
 
 from telephony.task_notification_policy import (
@@ -15,7 +17,7 @@ from telephony.task_notification_policy import (
 
 
 INTENT_DOCTYPE = "TELECTRO Task Notification Intent"
-
+_email_capture = ContextVar("task_notification_email_capture", default=None)
 
 
 def _stored_event_identity_matches(
@@ -68,6 +70,7 @@ def capture_task_notification_intent(
     recipient,
     actor_user="",
     note="",
+    email_context=None,
 ):
     """
     Insert one Pending intent using a deterministic event key.
@@ -125,10 +128,17 @@ def capture_task_notification_intent(
         "attempt_count": 0,
     }
 
+    if email_context is not None:
+        payload["email_context"] = email_context
+
     try:
-        frappe.get_doc(payload).insert(
-            ignore_permissions=True
-        )
+        intent = frappe.get_doc(payload)
+        token = _email_capture.set(intent) if email_context is not None else None
+        try:
+            intent.insert(ignore_permissions=True)
+        finally:
+            if token is not None:
+                _email_capture.reset(token)
     except (frappe.DuplicateEntryError, frappe.UniqueValidationError):
         # Handle a competing insert of the same event.
         # Do not hide unrelated integrity failures.

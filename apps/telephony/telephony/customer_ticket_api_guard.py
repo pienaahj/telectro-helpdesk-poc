@@ -7,6 +7,9 @@ ticket-level read permissions before returning information.
 Preserve upstream response formats for authorised users.
 """
 
+from collections import defaultdict
+from urllib.parse import urlencode
+
 import frappe
 from frappe import _
 
@@ -40,6 +43,49 @@ def _filter_readable_tickets(rows):
             doc=str(row["name"]),
         )
     ]
+
+
+def _customer_attachment_routes(ticket, activities, visible_names):
+    from telephony.customer_ticket_followup import (
+        FOLLOWUP_ATTACHMENT_COMMUNICATION_FIELDS,
+        followup_attachment_ids,
+    )
+
+    parents = [row["name"] for row in activities.get("communications") or ()
+               if row.get("name") in visible_names
+               and any(isinstance(item, dict) and item.get("name") for item in row.get("attachments") or ())]
+    if not parents:
+        return {}
+
+    communications = frappe.get_all("Communication", filters={
+        "name": ("in", parents), "reference_doctype": "HD Ticket",
+        "reference_name": str(ticket), "custom_telectro_audience": "Customer",
+    }, fields=FOLLOWUP_ATTACHMENT_COMMUNICATION_FIELDS)
+    files = defaultdict(list)
+    for file in frappe.get_all("File", filters={
+        "attached_to_doctype": "Communication", "attached_to_name": ("in", parents),
+    }, fields=("name", "attached_to_doctype", "attached_to_name", "is_private", "is_folder", "file_url")):
+        files[file.attached_to_name].append(file)
+
+    is_portal = (
+        any(row.sent_or_received == "Received" for row in communications)
+        and frappe.db.get_value("HD Ticket", ticket, "custom_intake_method") == "Portal"
+    )
+    routes = {}
+    for communication in communications:
+        attached = files[communication.name]
+        if communication.sent_or_received == "Sent":
+            method = "telephony.customer_ticket_resolution.download_customer_completion_evidence"
+            ids = (file.name for file in attached)
+        elif is_portal and communication.sent_or_received == "Received":
+            method = "telephony.customer_ticket_followup.download_customer_followup_attachment"
+            ids = followup_attachment_ids(ticket, communication, attached)
+        else:
+            continue
+        for name in ids:
+            query = urlencode({"ticket_name": ticket, "file_id": name})
+            routes[communication.name, name] = f"/api/method/{method}?{query}"
+    return routes
 
 
 @frappe.whitelist()
@@ -104,6 +150,7 @@ def get_ticket_activities(ticket: str):
     return project_customer_activities(
         activities,
         visible_names,
+        attachment_routes=_customer_attachment_routes(ticket, activities, visible_names),
     )
 
 
@@ -158,6 +205,9 @@ def get_one(name: str, is_customer_portal=False):
         viewer_email=frappe.session.user,
     )
 
+    from telephony.customer_ticket_followup import customer_followup_availability
+
+    result["portal_followup"] = customer_followup_availability(frappe.get_doc("HD Ticket", name))
     result.update(get_ticket_activities(name))
 
     return result

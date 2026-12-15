@@ -129,14 +129,11 @@ def _parse_assign_users(assign_val) -> list[str]:
 
 
 def _open_todos(ticket: str) -> list[dict]:
-    # newest first so keep-first is deterministic
-    return frappe.get_all(
-        "ToDo",
-        filters={"reference_type": DOCT, "reference_name": ticket, "status": "Open"},
-        fields=["name", "allocated_to", "creation"],
-        order_by="creation desc",
-        ignore_permissions=True,
-        limit_page_length=200,
+    # Read current rows while the caller holds the Ticket.
+    return frappe.db.get_values(
+        "ToDo", {"reference_type": DOCT, "reference_name": ticket, "status": "Open"},
+        ["name", "allocated_to", "creation"], as_dict=True, for_update=True,
+        order_by="creation desc, name desc",
     )
 
 
@@ -171,10 +168,9 @@ def _ensure_open_todo(ticket: str, user: str, desc: str = "") -> None:
 
 
 def _close_todo(todo_name: str) -> None:
-    # IMPORTANT:
-    # In this stack, Closed ToDos for HD Ticket can be resurrected to Open by assignment logic.
-    # Cancelled behaves "final" and prevents old duplicates from being reopened on save().
-    frappe.db.set_value("ToDo", todo_name, "status", "Cancelled", update_modified=False)
+    # A previously read Open ToDo may already have been retired by another operation.
+    frappe.db.set_value("ToDo", {"name": todo_name, "status": "Open"}, "status", "Cancelled",
+                        update_modified=False)
 
 
 
@@ -310,7 +306,7 @@ def dedupe_assign_field(doc, method=None) -> None:
         _enforce_partner_assignment(ticket, doc=doc)
         return
 
-    if ticket:
+    if ticket and not doc.is_new():
         todos = _open_todos(ticket)
         if todos:
             owner = (todos[0].get("allocated_to") or "").strip()
@@ -341,6 +337,11 @@ def sync_ticket_assignments(doc, method=None, prefer_assign: int = 1) -> None:
     Open ToDo is canonical for active ownership. _assign is only used as a
     repair hint when there are no Open ToDos on a non-terminal ticket.
     """
+
+    from telephony.customer_ticket_followup import active_reopening
+
+    if active_reopening(doc):
+        return
 
     ticket = str(getattr(doc, "name", "") or "").strip()
     if not ticket:

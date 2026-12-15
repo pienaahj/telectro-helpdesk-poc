@@ -6,6 +6,7 @@ from hashlib import sha256
 
 import frappe
 
+from telephony.authority_state import _require_root
 from telephony.data_request_intake import DATA_REQUEST
 from telephony.email01_parser import CANONICAL_SERVICE_AREAS
 from telephony.email01_validation import (
@@ -78,14 +79,14 @@ def valid_rule(row):
 
 
 def _rules(filters):
-    return frappe.db.get_values(RULE, filters, _FIELDS, as_dict=True, for_update=True, order_by=None)
+    return frappe.db.get_values(RULE, filters, _FIELDS, as_dict=True, for_update=True, wait=False, order_by=None)
 
 
 def _campus_facts(customer):
-    default = frappe.db.get_value("Customer", customer, "custom_default_campus", for_update=True)
+    default = frappe.db.get_value("Customer", customer, "custom_default_campus", for_update=True, wait=False)
     rows = frappe.db.get_values(
         "Location", {"parent_location": "Pilot Sites", "is_group": 1, "custom_customer": customer},
-        ["name", "location_name"], as_dict=True, for_update=True, order_by=None,
+        ["name", "location_name"], as_dict=True, for_update=True, wait=False, order_by=None,
     )
     return tuple(LocationFact(customer, row.name, row.location_name or row.name, is_default=row.name == default)
                  for row in rows)
@@ -153,6 +154,7 @@ def _customer_policy(customer, address=None, contact=None):
 def current_authority(address):
     if not address:
         return EmailAuthority()
+    _require_root()
     sender = _represented_sender(address)
     relationship, _ = _resolve_customer(sender, "")
     if not relationship:
@@ -167,6 +169,7 @@ def current_authority(address):
 
 
 def current_service_entitlements(customer, campus):
+    _require_root()
     locations, rows = _customer_policy(customer)
     if campus and campus not in {location.campus for location in locations}:
         return ()

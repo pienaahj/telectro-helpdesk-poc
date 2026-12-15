@@ -3,6 +3,7 @@ import json
 import frappe
 from frappe.utils import now_datetime
 
+from telephony.telectro_assign_sync import TERMINAL_TICKET_STATUSES
 from telephony.telectro_claim import (
     _assignment_history_capture_enabled,
     _normalize_assignment,
@@ -120,21 +121,6 @@ def _release_for_native_team_assignment(
     # Preserve the existing TELECTRO pool-release behaviour and audit comment.
     event_id = _normalize_to_pool(ticket, note=note)
 
-    # Native Assignment Rule processing treats any non-Cancelled ToDo as an
-    # existing assignment. Closed ToDos can also be reopened, so routing
-    # replacement must permanently retire every previous assignment first.
-    frappe.db.set_value(
-        "ToDo",
-        {
-            "reference_type": "HD Ticket",
-            "reference_name": ticket,
-            "status": ("!=", "Cancelled"),
-        },
-        "status",
-        "Cancelled",
-        update_modified=False,
-    )
-
     # sync_ticket_assignments() runs immediately after this hook. Clear both
     # representations so it cannot repair ownership from stale in-memory state.
     assign_json = json.dumps([])
@@ -248,6 +234,11 @@ def reassign_if_routing_changed(doc, method=None):
     - Scoped routes without matching coverage retire ownership and stay held
     - Other routes retain their existing native team fallback
     """
+    from telephony.customer_ticket_followup import active_reopening
+
+    if active_reopening(doc) or doc.get("status") in TERMINAL_TICKET_STATUSES:
+        return
+
     from telephony.managed_ticket_promotion import is_managed_ticket
 
     if is_managed_ticket(doc):
@@ -388,9 +379,8 @@ def reassign_if_routing_changed(doc, method=None):
             "custom_contextual_assignment_hold": 1,
         })
 
-        # A transition into this pool must retire previous ownership
-        # and historical ToDos. Preserve an intentional manual owner
-        # when the ticket remains within the same pool-only context.
+        # Retire current ownership on a transition into this pool. Preserve an
+        # intentional manual owner within the same pool-only context.
         if (
             not same_pool_policy
             or context_changed

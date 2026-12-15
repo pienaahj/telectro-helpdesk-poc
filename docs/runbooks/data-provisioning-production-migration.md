@@ -1,15 +1,40 @@
 # ERPNext Pilot — Data Request / Data Provisioning Production Migration Playbook
 
-**Status:** DRAFT — production execution not approved.
+**Historical status on 4 November 2026:** DRAFT — production execution not approved.
 **Prepared:** 2026-11-04 (Africa/Johannesburg).
 **Repository:** `pienaahj/telectro-helpdesk-poc`
 **Intended repository path:** `docs/runbooks/data-provisioning-production-migration.md`
 **Parent procedure:** `docs/runbooks/production-runtime-release.md` (authoritative; this playbook does not override its phase order or approvals).
 **Source snapshot reviewed:** `main` at `c1e217e7309510ffd4055e88473865739aa3eab0` (merged PRs #411 and #412).
 **Intended release ID at time of drafting:** `20261104-c1e217e` — **must be recalculated** if any additional commit, including this guide, is merged before build.
-**Last recorded deployed runtime:** `prod-20261103-75b8e70`, commit `75b8e70df2989334cdfa9937fd4073570852ba0e`; independently reconfirm the live production identity before touching production.
+**Deployed runtime recorded at drafting:** `prod-20261103-75b8e70`, commit `75b8e70df2989334cdfa9937fd4073570852ba0e`.
 
 > **Stop / approval boundary:** This document records the DEV-proven sequence, production differences, checks and stop conditions. It is not permission to migrate, to change production membership, or to activate a runtime. All such operations remain behind the authoritative release runbook's explicit Phase 2 human review and subsequent gates.
+
+### Continuing production operation — 15 December 2026 baseline
+
+The numbered sections retain the November migration playbook and its
+original evidence. For the current release, preserve the established
+Data Provisioning HD Team and its approved membership. Production release
+`20261207-a1206c1` had matching HD Team and linked-rule membership and
+disabled Data Provisioning automatic rotation. Preserve the linked
+rule's contextual hold predicate. There is no initial membership
+provisioning step for the existing Team. Use sections 7 and 8 to compare
+installed state and to govern any separately approved membership change.
+
+Data Request escalation and notification delivery were separately approved.
+On 12 November 2026, the controlled production test proved automatic
+ten-minute escalation, reconciliation of all three notification intents,
+and actual mailbox receipt for all three designated recipients. The 15 December
+baseline establishes that both jobs were registered and unstopped. Preserve
+their approved job states, activation cutoffs, escalation recipients and
+pending obligations. During reopening review actual Scheduled Job Logs,
+the applicable Intent and Email Queue state, and receipt evidence where
+delivery is under review. A registered, unstopped job alone establishes
+neither execution nor delivery. Retain November's accepted evidence and
+investigate only a concrete discrepancy.
+[Escalation activation](data-request-escalation-activation.md) ·
+[Production delivery acceptance](data-request-smtp-readiness.md#production-delivery-acceptance--12-november-2026)
 
 ## 1. Purpose and scope
 
@@ -36,7 +61,7 @@ The following is **historical acceptance evidence**, not a requirement to genera
 
 DEV ticket **#956 stays Open and assigned**. Do not recreate it, copy it, or copy the DEV synthetic Customer, Campus or Technician into production. The historical DEV membership increased a rule-member count from 49 to 50 without deleting the existing memberships; those are **DEV observations, not production count expectations**.
 
-## 3. Reviewed candidate implementation
+## 3. Historical November candidate implementation
 
 | Artifact | Intended contract |
 | --- | --- |
@@ -48,7 +73,7 @@ DEV ticket **#956 stays Open and assigned**. Do not recreate it, copy it, or cop
 | `bin/release-validators/validate-hd-team-durability.sh` | Expects seven required teams |
 | PR #411 Helpdesk frontend fix | Propagates ticket context into customer attachment download links; requires browser acceptance on ticket #54 |
 
-**Source-completeness recovery — DEV/Mac identity verified; PR and candidate validation pending:**
+**Historical source-completeness recovery — DEV/Mac identity verified before PR and candidate validation**
 
 The two Python modules referenced by the recovered HD Ticket hooks were confirmed missing from committed Git source but present in the canonical DEV container.
 
@@ -59,7 +84,7 @@ Both were subsequently recovered using `bin/pull-telephony-changes.sh --include-
 
 Both handlers passed Python AST syntax and function-presence checks. The source synchronization dependency audit reported zero missing runtime dependencies, zero custom untracked dependencies and zero syntax errors.
 
-**Remaining release gates:** Commit and merge both modules through a focused PR; establish a new exact release identity; verify both hook imports in the immutable candidate image. DEV source identity alone is not candidate runtime proof.
+**Gate recorded at the time:** Commit and merge both modules through a focused PR, establish a new release identity, and verify both hook imports in the immutable candidate. Both modules are now committed. For the current release, use the parent runbook's Data Request and applicable companion validators against the exact immutable candidate.
 
 ## 4. Production state: establish fresh baseline (read-only)
 
@@ -138,19 +163,41 @@ Note: `verify_hd_teams()` checks structural Team/Rule integrity but does **not**
 
 **STOP** on any unexpected enabled Data Provisioning rotation. Do not allow automatic assignment while investigating. Production acceptance must explicitly prove it is disabled.
 
-## 8. Production Technician onboarding — deliberately separate, controlled action
+## 8. Controlled production Technician membership changes
 
-No real production Data Provisioning Technician account has been selected or authorized by this draft. DEV's `tech.bravo@local.test` must never be copied into production.
+The November draft had no approved production Data Provisioning Technician.
+Use the approved current Team membership as the baseline for a later change.
+DEV's `tech.bravo@local.test` must never be copied into production.
 
-Before adding a real Technician, require the approved identity and confirm the account is an enabled System User with Technician role and approved Data Provisioning responsibility. Capture Team membership and linked Rule state **before** the change. Use the normal Frappe document lifecycle, not direct SQL or broad fixture import. Respect normal permissions and role governance.
+Before changing membership, record the approved identity and change and
+capture current Team and linked-rule membership, rule state and ownership.
+For additions confirm an enabled System User with Tech and Agent roles and
+approved Data Provisioning responsibility. Use the normal Frappe document
+lifecycle. For removal from this Team only, remove the approved membership
+and verify the corresponding linked-rule membership. Keep the User account
+available for the person's other approved duties. Full staff offboarding
+requires the separate approved account-disable procedure and verification
+that the account is excluded from effective routing. Preserve historical
+assignment and authority evidence in both cases.
 
 **Native Helpdesk side effect observed in DEV:** When a Technician is saved to a Team, Helpdesk can automatically enable its linked Assignment Rule. Therefore, **before committing the membership transaction**, inspect the linked Rule and explicitly restore `disabled=1` through the reviewed Frappe lifecycle; verify the persisted state in an independent fresh session. If the operator cannot keep it disabled atomically/safely, stop and design a separate reviewed provisioning action instead. Do not silently change existing rule memberships or duplicate Team users.
 
+After commit, compare the Team and linked rule in a fresh session. Require
+the exact approved member delta, matching memberships, the contextual hold
+predicate and `disabled=1`. Check open Ticket ownership for unintended
+changes. Use the parent release procedure for any operational restriction
+or escalation needed to resolve a discrepancy.
+
 No production membership step is authorized until its operator, account, change procedure and approval are recorded. Do not run the DEV membership code blindly against production.
 
-## 9. Post-release focused acceptance and evidence
+## 9. Historical November post-release acceptance checklist
 
-| Acceptance | PASS condition | Status at drafting |
+The table and outstanding items below record the original November plan and
+its drafting status. For the independently accepted 12 November escalation
+and actual notification delivery results, see
+[Continuing production operation](#continuing-production-operation--15-december-2026-baseline).
+
+| Acceptance | PASS condition | Historical status at drafting |
 | --- | --- | --- |
 | Service Area | `Data Request` visible in **production Customer Portal → New Service Request** | Pending deployment |
 | Team / routing | Team exists; mapping and Team links resolve correctly | Pending deployment |

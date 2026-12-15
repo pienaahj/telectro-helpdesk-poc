@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
 from io import BytesIO
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
@@ -359,12 +360,20 @@ sys.exit(not (result.wasSuccessful() and result.testsRun == expected
     print(f"MODULE={module} TESTS={expected} PASS")
 
 
-def check_site():
+def check_site_and_prepare_fixtures():
     from frappe.model.base_document import get_controller
     from frappe.utils import cint
 
-    frappe.init(site="frontend", sites_path=str(Path("sites").resolve()))
+    path = Path("/qualification/release-validators/validate-isolated-site.py")
+    require(path.is_file(), "Run isolated Reporting qualification through validate-isolated-site.py reporting")
+    spec = spec_from_file_location("release_site_guard", path)
+    guard = module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    bench = Path.cwd()
     try:
+        os.chdir("sites")
+        guard.check_site_configuration(frappe, "frontend", validator="reporting")
+        frappe.init(site="frontend", sites_path=".")
         require(cint(frappe.conf.get("pause_scheduler")) or cint(frappe.conf.get("disable_scheduler")),
                 "Pause the scheduler on the disposable frontend site")
         require(not frappe.conf.get(cost.PIERRE_KEY) and not cint(frappe.conf.get(cost.ADMIN_TEST_KEY)),
@@ -372,9 +381,9 @@ def check_site():
         require(frappe.conf.get("telectro_time_booking_enabled") not in (1, True, "1"),
                 "Disposable site must begin with Time Booking dormant")
         frappe.connect()
-        frappe.db.sql("SET TRANSACTION READ ONLY")
-        frappe.db.sql("START TRANSACTION")
+        frappe.db.sql("START TRANSACTION READ ONLY")
         frappe.set_user("Administrator")
+        guard.check_site_database(frappe)
         require(get_controller("Page") is cost.CommercialReportingPage and get_controller("Report") is TelectroReport,
                 "Installed Page/Report controller precedence changed")
         for doctype, roles, key, fields in (
@@ -392,8 +401,11 @@ def check_site():
             with rejects("Dormant Page or API allowed reporting access"):
                 access()
         frappe.db.rollback()
+        print("PHASE2_REPORTING_CONTAINMENT_INSTALLED_CONTRACT=PASS")
+        guard.prepare_fixtures(frappe, reporting=True)
     finally:
         frappe.destroy()
+        os.chdir(bench)
 
 
 frappe.local.conf = frappe._dict()
@@ -408,8 +420,7 @@ for module, (expected, classes) in OFFLINE_CASES.items():
 print(f"PHASE2_REPORTING_CONTAINMENT_OFFLINE_TESTS={sum(count for count, _ in OFFLINE_CASES.values())}")
 print("PHASE2_REPORTING_CONTAINMENT_SEMANTIC_VALIDATION=PASS")
 if sys.argv[1:] == ["--isolated-site"]:
-    check_site()
-    print("PHASE2_REPORTING_CONTAINMENT_INSTALLED_CONTRACT=PASS")
+    check_site_and_prepare_fixtures()
     for module, setting in SITE_CASES:
         run_cases(module, 1, env={**os.environ, setting: "1"}, site=True)
     print(f"PHASE2_REPORTING_CONTAINMENT_SITE_TESTS={len(SITE_CASES)}")

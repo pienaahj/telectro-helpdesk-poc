@@ -22,6 +22,7 @@ function schedule_customer_actions(frm) {
 function add_customer_actions(frm) {
   add_customer_update_action(frm);
   add_customer_resolution_action(frm);
+  add_portal_reestablish_action(frm);
 }
 
 function add_customer_update_action(frm) {
@@ -36,8 +37,14 @@ function add_customer_update_action(frm) {
   frm.add_custom_button(
     "Add Customer Update",
     async () => {
+      const portal = is_portal_correspondence_ticket(frm.doc);
       const recipientFields = await customer_recipient_dialog_fields(frm);
       if (recipientFields === null) {
+        return;
+      }
+
+      if (portal && portal_correspondence_invalidated(frm)) {
+        show_reestablish_required(frm);
         return;
       }
 
@@ -50,8 +57,9 @@ function add_customer_update_action(frm) {
             fieldtype: "Small Text",
             label: "Customer-visible update",
             reqd: 1,
-            description:
-              "This update will be visible to the Customer. Do not use internal notes here.",
+            description: portal
+              ? "This update will be published in the Customer Portal. No email will be sent. Do not use internal notes here."
+              : "This update will be visible to the Customer. Do not use internal notes here.",
           },
           {
             fieldname: "update_file",
@@ -71,7 +79,7 @@ function add_customer_update_action(frm) {
             },
           },
         ],
-        primary_action_label: "Send update",
+        primary_action_label: portal ? "Publish update" : "Send update",
         primary_action(values) {
           const updateNote = (values.update_note || "").trim();
 
@@ -93,7 +101,9 @@ function add_customer_update_action(frm) {
               customer_recipient: values.customer_recipient || "",
             },
             freeze: true,
-            freeze_message: "Sending Customer update…",
+            freeze_message: portal
+              ? "Publishing Customer update to Portal…"
+              : "Sending Customer update…",
             callback(r) {
               if (r.exc) {
                 return;
@@ -102,18 +112,21 @@ function add_customer_update_action(frm) {
               dialog.hide();
 
               frappe.show_alert({
-                message: __("Customer update sent"),
+                message: portal
+                  ? __("Customer update published to Portal.")
+                  : __("Customer update sent"),
                 indicator: "green",
               });
 
               frm.reload_doc();
             },
-            error() {
-              frappe.msgprint({
-                title: __("Could not send Customer update"),
-                message: __("Please check the ticket state and try again."),
-                indicator: "red",
-              });
+            error(error) {
+              show_customer_action_error(
+                error,
+                portal
+                  ? __("Could not publish Customer update to Portal.")
+                  : __("Could not send Customer update")
+              );
             },
           });
         },
@@ -137,8 +150,14 @@ function add_customer_resolution_action(frm) {
   frm.add_custom_button(
     "Resolve Customer Ticket",
     async () => {
+      const portal = is_portal_correspondence_ticket(frm.doc);
       const recipientFields = await customer_recipient_dialog_fields(frm);
       if (recipientFields === null) {
+        return;
+      }
+
+      if (portal && portal_correspondence_invalidated(frm)) {
+        show_reestablish_required(frm);
         return;
       }
 
@@ -151,8 +170,9 @@ function add_customer_resolution_action(frm) {
             fieldtype: "Small Text",
             label: "Customer-visible resolution update",
             reqd: 1,
-            description:
-              "This update will be visible to the Customer. Do not use internal notes here.",
+            description: portal
+              ? "This resolution update will be published in the Customer Portal. No email will be sent. Do not use internal notes here."
+              : "This update will be visible to the Customer. Do not use internal notes here.",
           },
           {
             fieldname: "completion_file",
@@ -172,7 +192,9 @@ function add_customer_resolution_action(frm) {
             },
           },
         ],
-        primary_action_label: "Send update and resolve",
+        primary_action_label: portal
+          ? "Publish resolution"
+          : "Send update and resolve",
         primary_action(values) {
           const resolutionNote = (values.resolution_note || "").trim();
 
@@ -195,7 +217,9 @@ function add_customer_resolution_action(frm) {
               customer_recipient: values.customer_recipient || "",
             },
             freeze: true,
-            freeze_message: "Resolving Customer ticket…",
+            freeze_message: portal
+              ? "Publishing resolution to Portal…"
+              : "Resolving Customer ticket…",
             callback(r) {
               if (r.exc) {
                 return;
@@ -204,18 +228,21 @@ function add_customer_resolution_action(frm) {
               dialog.hide();
 
               frappe.show_alert({
-                message: __("Customer ticket resolved"),
+                message: portal
+                  ? __("Customer resolution published to Portal.")
+                  : __("Customer ticket resolved"),
                 indicator: "green",
               });
 
               frm.reload_doc();
             },
-            error() {
-              frappe.msgprint({
-                title: __("Could not resolve Customer ticket"),
-                message: __("Please check the ticket state and try again."),
-                indicator: "red",
-              });
+            error(error) {
+              show_customer_action_error(
+                error,
+                portal
+                  ? __("Could not publish resolution to Portal.")
+                  : __("Could not resolve Customer ticket")
+              );
             },
           });
         },
@@ -228,7 +255,10 @@ function add_customer_resolution_action(frm) {
 }
 
 async function customer_recipient_dialog_fields(frm) {
-  if (is_portal_initiated_customer_ticket(frm.doc)) {
+  if (
+    is_portal_correspondence_ticket(frm.doc) ||
+    is_portal_initiated_customer_ticket(frm.doc)
+  ) {
     return [];
   }
 
@@ -282,6 +312,133 @@ async function customer_recipient_dialog_fields(frm) {
     description:
       "Select an authorised Customer portal user for this ticket.",
   }];
+}
+
+function is_portal_correspondence_ticket(d) {
+  return (d.custom_intake_method || "").trim() === "Portal";
+}
+
+function portal_correspondence_invalidated(frm) {
+  const state = frm.__portal_correspondence;
+  return Boolean(state && state.exists && state.is_invalidated);
+}
+
+function show_reestablish_required(frm) {
+  frappe.msgprint({
+    title: __("Portal correspondence invalidated"),
+    message: __(
+      "Portal correspondence is invalidated. Use the explicit Re-establish Portal Correspondence action before publishing another Customer update."
+    ),
+    indicator: "orange",
+  });
+}
+
+function show_customer_action_error(error, title) {
+  let message = __("Please check the ticket state and try again.");
+
+  try {
+    const response = error && error.responseJSON;
+    const messages = response && response._server_messages;
+
+    if (messages) {
+      const parsed = JSON.parse(messages);
+      if (Array.isArray(parsed) && parsed.length) {
+        const first = JSON.parse(parsed[0]);
+        if (first && first.message) {
+          message = first.message;
+        }
+      }
+    } else if (error && error.message) {
+      message = error.message;
+    }
+  } catch (e) {
+    // Preserve the safe generic message.
+  }
+
+  frappe.msgprint({
+    title: title,
+    message: message,
+    indicator: "red",
+  });
+}
+
+function add_portal_reestablish_action(frm) {
+  const d = frm.doc || {};
+
+  if (!d.name || d.__islocal || !is_internal_telectro_user()) {
+    return;
+  }
+
+  if (!is_portal_correspondence_ticket(d)) {
+    return;
+  }
+
+  if (has_custom_button(frm, "Re-establish Portal Correspondence")) {
+    return;
+  }
+
+  frappe.call({
+    method:
+      "telephony.customer_ticket_resolution.get_customer_portal_correspondence",
+    args: {
+      ticket_name: d.name,
+    },
+    callback(r) {
+      const state = r && r.message;
+      frm.__portal_correspondence = state || null;
+
+      if (!state || !state.exists || !state.is_invalidated) {
+        return;
+      }
+
+      if (has_custom_button(frm, "Re-establish Portal Correspondence")) {
+        return;
+      }
+
+      frm.add_custom_button(
+        "Re-establish Portal Correspondence",
+        () => {
+          frappe.confirm(
+            __(
+              "Portal correspondence is invalidated at revision {0}. Re-establish it from the current Ticket identity and revision contract? No Customer message will be sent.",
+              [state.revision]
+            ),
+            () => {
+              frappe.call({
+                method:
+                  "telephony.customer_ticket_resolution.reestablish_customer_portal_correspondence",
+                args: {
+                  ticket_name: d.name,
+                  expected_revision: state.revision,
+                },
+                freeze: true,
+                freeze_message: "Re-establishing Portal correspondence…",
+                callback(result) {
+                  if (result.exc) {
+                    return;
+                  }
+
+                  frappe.show_alert({
+                    message: __("Portal correspondence re-established."),
+                    indicator: "green",
+                  });
+
+                  frm.reload_doc();
+                },
+                error(error) {
+                  show_customer_action_error(
+                    error,
+                    __("Could not re-establish Portal correspondence")
+                  );
+                },
+              });
+            }
+          );
+        },
+        "Customer"
+      );
+    },
+  });
 }
 
 function is_portal_initiated_customer_ticket(d) {

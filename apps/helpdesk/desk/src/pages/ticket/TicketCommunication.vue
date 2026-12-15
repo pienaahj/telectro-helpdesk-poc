@@ -35,6 +35,7 @@ import sanitizeHtml from "sanitize-html";
 
 interface Attachment {
   file_id?: string;
+  download_url?: string;
   name?: string;
   file_url?: string;
   file_name: string;
@@ -69,17 +70,13 @@ function sanitize(html: string) {
 }
 
 function attachmentUrl(a: Attachment): string | undefined {
-  // Customer attachment: always use the authorized endpoint.
   if (a.file_id) {
-    if (!props.ticketName) return undefined;
-
-    return `/api/method/telephony.customer_ticket_resolution.download_customer_completion_evidence?ticket_name=${encodeURIComponent(
-      props.ticketName,
-    )}&file_id=${encodeURIComponent(a.file_id)}`;
+    const method = a.download_url?.split("?", 1)[0];
+    const supported =
+      method === "/api/method/telephony.customer_ticket_followup.download_customer_followup_attachment" ||
+      method === "/api/method/telephony.customer_ticket_resolution.download_customer_completion_evidence";
+    return props.ticketName && supported ? a.download_url : undefined;
   }
-
-  // Native Helpdesk attachment: preserve existing behaviour.
-  // Customer projections never expose file_url.
   return a.file_url || undefined;
 }
 </script>
