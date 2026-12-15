@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from telephony.tests.test_task_notification_claim_capture import isolate_claim_retirement
+
 
 CLAIM_SOURCE = (
     Path(__file__).resolve().parents[1]
@@ -158,6 +160,10 @@ class TestTaskNotificationClaimBoundary(unittest.TestCase):
     USER = "tech@example.invalid"
     OTHER = "other@example.invalid"
 
+    def setUp(self):
+        self.retire = mock.Mock()
+        isolate_claim_retirement(self, self.retire)
+
     def setup_claim(self, current_assign=""):
         db = FakeDatabase(current_assign=current_assign)
         normalize = mock.Mock()
@@ -190,6 +196,7 @@ class TestTaskNotificationClaimBoundary(unittest.TestCase):
         )
         self.assertEqual(db.updates, 1)
         self.assertEqual(db.commits, 1)
+        self.retire.assert_called_once_with("100")
 
     def test_first_claim_from_json_empty_pool_succeeds(self):
         claim, db, normalize = self.setup_claim("[]")
@@ -199,6 +206,7 @@ class TestTaskNotificationClaimBoundary(unittest.TestCase):
         self.assertEqual(result["ok"], 1)
         normalize.assert_called_once()
         self.assertEqual(db.commits, 1)
+        self.retire.assert_called_once_with("100")
 
     def test_other_owner_cannot_be_claimed(self):
         existing = json.dumps([self.OTHER])
@@ -215,6 +223,7 @@ class TestTaskNotificationClaimBoundary(unittest.TestCase):
         self.assertEqual(db.current_assign, existing)
 
         normalize.assert_not_called()
+        self.retire.assert_not_called()
         self.assertEqual(db.commits, 0)
 
     def test_repeated_claim_by_same_owner_is_not_new_claim(self):
@@ -235,6 +244,7 @@ class TestTaskNotificationClaimBoundary(unittest.TestCase):
         self.assertEqual(db.current_assign, existing)
 
         normalize.assert_not_called()
+        self.retire.assert_not_called()
         self.assertEqual(db.commits, 0)
 
 

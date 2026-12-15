@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from telephony.tests.test_task_notification_claim_capture import isolate_claim_retirement
+
 
 CLAIM_SOURCE = Path(__file__).resolve().parents[1] / "telectro_claim.py"
 TICKET = "100"
@@ -234,6 +236,8 @@ def compile_claim(case):
 
 class TestTaskNotificationClaimAuthorization(unittest.TestCase):
     def setUp(self):
+        self.retire = mock.Mock()
+        isolate_claim_retirement(self, self.retire)
         dependency = mock.patch("telephony.managed_ticket_promotion.promoted_pending", return_value=None)
         self.promoted_pending = dependency.start()
         self.addCleanup(dependency.stop)
@@ -247,6 +251,7 @@ class TestTaskNotificationClaimAuthorization(unittest.TestCase):
         eligible.assert_not_called()
         normalize.assert_not_called()
         capture.assert_not_called()
+        self.retire.assert_not_called()
 
     def test_current_membership_denial_after_preliminary_authorization(self):
         claim, database, normalize, capture = compile_claim(build_case())
@@ -255,6 +260,7 @@ class TestTaskNotificationClaimAuthorization(unittest.TestCase):
         self.assertEqual((database.ticket_locks, database.updates, database.commits), (1, 0, 0))
         normalize.assert_not_called()
         capture.assert_not_called()
+        self.retire.assert_not_called()
 
     def test_managed_coverage_is_rechecked_under_lock(self):
         self.promoted_pending.return_value = "PENDING"
@@ -265,6 +271,7 @@ class TestTaskNotificationClaimAuthorization(unittest.TestCase):
         self.assertEqual((database.ticket_locks, database.updates, database.commits), (1, 0, 0))
         normalize.assert_not_called()
         capture.assert_not_called()
+        self.retire.assert_not_called()
 
     def test_unexpected_pending_lock_error_propagates_before_ticket_lock(self):
         self.promoted_pending.return_value = "PENDING"
@@ -276,6 +283,7 @@ class TestTaskNotificationClaimAuthorization(unittest.TestCase):
         self.assertEqual((database.ticket_locks, database.updates, database.commits), (0, 0, 0))
         normalize.assert_not_called()
         capture.assert_not_called()
+        self.retire.assert_not_called()
 
     def assert_denied(self, case):
         claim, database, normalize, capture = compile_claim(case)
@@ -291,6 +299,7 @@ class TestTaskNotificationClaimAuthorization(unittest.TestCase):
         self.assertEqual(database.commits, 0, "Denial committed")
         normalize.assert_not_called()
         capture.assert_not_called()
+        self.retire.assert_not_called()
 
     def assert_allowed(self, case):
         claim, database, normalize, capture = compile_claim(case)
@@ -301,6 +310,7 @@ class TestTaskNotificationClaimAuthorization(unittest.TestCase):
         self.assertEqual(database.commits, 1)
         normalize.assert_called_once_with(TICKET, case["user"], note="Claim")
         capture.assert_called_once()
+        self.retire.assert_called_once_with(TICKET)
 
     def test_guest_must_not_claim(self):
         self.assert_denied(build_case(user="Guest", enabled=0, roles=set()))

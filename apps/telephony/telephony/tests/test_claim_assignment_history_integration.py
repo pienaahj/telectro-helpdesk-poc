@@ -8,9 +8,13 @@ import types
 import unittest
 from unittest.mock import Mock, call, patch
 
+from telephony.tests.test_task_notification_claim_capture import isolate_claim_retirement
+
 
 class TestClaimHistoryIntegration(unittest.TestCase):
     def setUp(self):
+        self.retire = Mock()
+        isolate_claim_retirement(self, self.retire)
         source = Path(__file__).resolve().parents[1] / "telectro_claim.py"
         tree = ast.parse(source.read_text())
         wanted = {"_assignment_history_capture_enabled", "_atomic_claim", "telectro_claim_ticket",
@@ -194,6 +198,7 @@ class TestClaimHistoryIntegration(unittest.TestCase):
         self.assertEqual(self.ns["telectro_release_ticket"]("T", "done")["ok"], 1)
         self.assertEqual(self.ns["telectro_claim_ticket"]("T")["ok"], 1)
         self.ns["_normalize_assignment"].assert_called_once_with("T", "tech", note="Claim")
+        self.retire.assert_called_once_with("T")
 
         # Exercise the other authorized allocation from the same held Pool state.
         self.assign = saved_ticket["_assign"]
