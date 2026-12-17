@@ -137,12 +137,24 @@ class ManagedHDTicket(HDTicket):
         return super().run_notifications(method)
 
     def on_communication_update(self, communication):
+        from telephony.customer_communication_privacy import is_controlled_customer_publication
         from telephony.customer_ticket_followup import is_followup_communication
+        from telephony.telectro_assign_sync import TERMINAL_TICKET_STATUSES
 
         if is_followup_communication(communication):
             # Native follow-up already saved Open before creating this message.
             # Avoid a second save that can substitute the SLA's default status.
             return
+        if is_controlled_customer_publication(communication, self.name):
+            status, first_responded_on = frappe.db.get_value(
+                "HD Ticket", self.name, ["status", "first_responded_on"], for_update=True,
+            )
+            if status in TERMINAL_TICKET_STATUSES:
+                # The publication may record first response. A full native save
+                # could also apply outgoing status or description automation.
+                if not first_responded_on:
+                    self.db_set("first_responded_on", frappe.utils.now_datetime())
+                return
         if (
             self._has_portal_provenance()
             and communication.sent_or_received == "Sent"

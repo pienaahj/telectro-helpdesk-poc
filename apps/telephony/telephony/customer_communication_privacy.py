@@ -8,8 +8,9 @@ import frappe
 from helpdesk.utils import get_customer
 from contextlib import contextmanager
 from contextvars import ContextVar
+from telephony.authority_state import _require_root
 from telephony.telectro_ticket_edit_guard import (
-    validate_ticket_edit_rights,
+    validate_ticket_assignment_rights,
 )
 
 INTERNAL_ROLES = frozenset({
@@ -69,6 +70,20 @@ def customer_portal_communication_scope(document, ticket_name, actor):
         yield
     finally:
         _customer_portal_publication.reset(token)
+
+
+def is_controlled_customer_publication(document, ticket_name):
+    """Recognise the exact Communication currently being published by this actor."""
+    if document.get("custom_telectro_audience") != "Customer":
+        return False
+    ticket_name = str(ticket_name)
+    actor = frappe.session.user
+    portal = _customer_portal_publication.get()
+    outbound = _customer_outbound_intent.get()
+    return bool(
+        (portal and portal[0] is document and portal[1:] == (ticket_name, actor))
+        or (outbound and outbound[3] is document and outbound[0] == ticket_name and outbound[2] == actor)
+    )
 
 
 @contextmanager
@@ -167,7 +182,7 @@ def can_view_communication(
     # separately authorised Partner workflow.
     return False
 
-def get_current_actor_access(ticket_name, *, for_update=False):
+def get_current_actor_access(ticket_name, *, for_update=False, ticket_doc=None):
     """Resolve Communication access from the authenticated session.
 
     Never accept an actor identity, ticket ownership decision,
@@ -206,7 +221,7 @@ def get_current_actor_access(ticket_name, *, for_update=False):
         and frappe.has_permission(
             "HD Ticket",
             "read",
-            doc=ticket_name,
+            doc=ticket_name if ticket_doc is None else ticket_doc,
         )
     )
 
@@ -285,14 +300,15 @@ def classify_new_customer_communication(doc, method=None):
 
     portal_publication = _customer_portal_publication.get()
 
-    if portal_publication is not None and portal_publication[0] is doc:
-        _, expected_ticket, expected_actor = portal_publication
+    if portal_publication is not None:
+        expected_document, expected_ticket, expected_actor = portal_publication
 
         current_actor = str(
             getattr(frappe.session, "user", "") or ""
         ).strip()
 
         valid_publication = all((
+            doc is expected_document,
             doc.get("reference_doctype") == "HD Ticket",
             str(doc.get("reference_name") or "") == expected_ticket,
             doc.get("sent_or_received") == "Sent",
@@ -349,7 +365,7 @@ def classify_new_customer_communication(doc, method=None):
     outbound_intent = _customer_outbound_intent.get()
 
     if outbound_intent is not None:
-        expected_ticket, expected_recipient, expected_actor = (
+        expected_ticket, expected_recipient, expected_actor, expected_document = (
             outbound_intent
         )
 
@@ -358,6 +374,7 @@ def classify_new_customer_communication(doc, method=None):
         ).strip()
 
         valid_outbound = all((
+            doc is expected_document,
             doc.get("reference_doctype") == "HD Ticket",
             str(doc.get("reference_name") or "") == expected_ticket,
             doc.get("sent_or_received") == "Sent",
@@ -484,12 +501,10 @@ def validate_communication_audience_integrity(doc, method=None):
         )
 
 def require_customer_update_authority(ticket_name, recipient):
-    """Verify an internal actor may send to this ticket's Customer.
+    """Verify current Email publication authority in the caller's transaction."""
+    from telephony.ticket_intake_method import _portal_customers
 
-    Both actor authority and recipient identity are resolved on
-    the server. This function does not modify any document.
-    """
-
+    _require_root()
     ticket_name = str(ticket_name or "").strip()
     recipient = str(recipient or "").strip()
 
@@ -498,86 +513,47 @@ def require_customer_update_authority(ticket_name, recipient):
             "Customer ticket and recipient are required."
         )
 
-    actor = get_current_actor_access(ticket_name)
+    # A Ticket lock does not refresh a REPEATABLE READ snapshot. Use current
+    # reads for publication-specific authority, including revalidation before insert.
+    try:
+        ticket = frappe.get_doc("HD Ticket", ticket_name, for_update=True)
+    except frappe.DoesNotExistError as exc:
+        raise frappe.PermissionError("Ticket Customer identity is required.") from exc
+    actor = get_current_actor_access(ticket_name, for_update=True, ticket_doc=ticket)
 
-    if not (
-        actor["actor_kind"] == "internal"
-        and actor["ticket_read_allowed"]
-    ):
-        raise frappe.PermissionError(
-            "Internal ticket access is required."
-        )
+    if not (actor["actor_kind"] == "internal" and actor["ticket_read_allowed"]):
+        raise frappe.PermissionError("Internal ticket access is required.")
 
-    if not frappe.has_permission(
-        "HD Ticket",
-        "write",
-        doc=ticket_name,
-    ):
-        raise frappe.PermissionError(
-            "Ticket write permission is required."
-        )
+    if not frappe.has_permission("HD Ticket", "write", doc=ticket):
+        raise frappe.PermissionError("Ticket write permission is required.")
 
-    ticket = frappe.db.get_value(
-        "HD Ticket",
-        ticket_name,
-        [
-            "customer",
-            "raised_by",
-            "via_customer_portal",
-            "custom_request_source",
-        ],
-        as_dict=True,
-    )
-
-    if not ticket or not ticket.get("customer"):
-        raise frappe.PermissionError(
-            "Ticket Customer identity is required."
-        )
+    if (ticket.get("custom_intake_method") or "").strip() == "Portal":
+        raise frappe.PermissionError("Use controlled Portal publication for this Ticket.")
+    if not ticket.get("customer"):
+        raise frappe.PermissionError("Ticket Customer identity is required.")
 
     customer_initiated = (
         bool(ticket.get("via_customer_portal"))
         or (ticket.get("custom_request_source") or "").strip() == "Customer"
     )
+    if customer_initiated and recipient != str(ticket.get("raised_by") or "").strip():
+        raise frappe.PermissionError("Recipient must match the ticket raiser.")
 
-    # Portal-created tickets retain their original requester boundary.
-    # Internal tickets may address a different, verified Customer user.
-    if customer_initiated:
-        if recipient != str(ticket.get("raised_by") or "").strip():
-            raise frappe.PermissionError(
-                "Recipient must match the ticket raiser."
-            )
+    recipient_roles = current_roles(recipient, for_update=True)
+    if not frappe.db.get_value("User", recipient, "enabled", for_update=True):
+        raise frappe.PermissionError("Customer recipient account must be enabled.")
 
-    if not frappe.db.get_value("User", recipient, "enabled"):
-        raise frappe.PermissionError(
-            "Customer recipient account must be enabled."
-        )
+    linked_customers = list(_portal_customers(recipient, for_update=True))
+    recipient_kind = classify_actor_roles(recipient_roles, linked_hd_customers=linked_customers)
+    if recipient_kind != "customer" or linked_customers != [ticket.get("customer")]:
+        raise frappe.PermissionError("Recipient does not belong to the ticket Customer.")
 
-    linked_customers = list(get_customer(recipient))
-
-    recipient_kind = classify_actor_roles(
-        frappe.get_roles(recipient),
-        linked_hd_customers=linked_customers,
-    )
-
-    if not (
-        recipient_kind == "customer"
-        and len(linked_customers) == 1
-        and linked_customers[0] == ticket["customer"]
-    ):
-        raise frappe.PermissionError(
-            "Recipient does not belong to the ticket Customer."
-        )
-
-    # Reuse the existing Telectro assignment/pool edit policy.
-    # This checks the authenticated user and persisted assignment,
-    # before any Customer Communication insertion begins.
-    ticket_doc = frappe.get_doc("HD Ticket", ticket_name)
-    validate_ticket_edit_rights(ticket_doc)
-
+    validate_ticket_assignment_rights(ticket, roles=actor["roles"], for_update=True)
     return recipient
 
+
 @contextmanager
-def customer_outbound_communication_scope(ticket_name, recipient):
+def customer_outbound_communication_scope(ticket_name, recipient, *, document):
     """Allow one trusted Customer-directed Communication operation.
 
     The scope is server-side, request-local and cannot be supplied
@@ -599,6 +575,7 @@ def customer_outbound_communication_scope(ticket_name, recipient):
         ticket_name,
         verified_recipient,
         actor,
+        document,
     )
 
     token = _customer_outbound_intent.set(intent)

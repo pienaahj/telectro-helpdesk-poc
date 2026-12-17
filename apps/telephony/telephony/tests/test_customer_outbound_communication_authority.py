@@ -8,6 +8,7 @@ from unittest import mock
 import frappe
 
 from telephony import customer_communication_privacy as privacy
+from telephony import ticket_intake_method as intake
 
 
 TICKET = "902"
@@ -30,41 +31,29 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
             "custom_request_source": "Customer",
         }
         self.recipient_enabled = 1
-        self.ticket_doc = object()
 
         def db_get_value(doctype, name, field, **kwargs):
-            if doctype == "HD Ticket":
-                if field == "custom_intake_method":
-                    self.assertIn(name, {TICKET, "941"})
-                    return "Email"
-                self.assertEqual(name, TICKET)
-                self.assertEqual(
-                    field,
-                    [
-                        "customer",
-                        "raised_by",
-                        "via_customer_portal",
-                        "custom_request_source",
-                    ],
-                )
-                return self.ticket_record
+            if doctype == "HD Ticket" and field == "custom_intake_method":
+                self.assertIn(name, {TICKET, "941"})
+                return "Email"
 
             if doctype == "User":
                 self.assertEqual(name, RECIPIENT)
                 self.assertEqual(field, "enabled")
+                self.assertTrue(kwargs.get("for_update"))
                 return self.recipient_enabled
 
             raise AssertionError(f"Unexpected DocType: {doctype}")
 
         self.fake_frappe = SimpleNamespace(
             PermissionError=frappe.PermissionError,
+            DoesNotExistError=frappe.DoesNotExistError,
             session=SimpleNamespace(user=ACTOR),
             has_permission=mock.Mock(return_value=True),
             db=SimpleNamespace(
                 get_value=mock.Mock(side_effect=db_get_value),
             ),
-            get_doc=mock.Mock(return_value=self.ticket_doc),
-            get_roles=mock.Mock(return_value=["Customer"]),
+            get_doc=mock.Mock(side_effect=self.get_locked_ticket),
             throw=mock.Mock(side_effect=raise_permission_error),
         )
 
@@ -72,6 +61,7 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
             "actor_kind": "internal",
             "ticket_read_allowed": True,
             "is_ticket_customer": False,
+            "roles": {"TELECTRO-POC Role - Tech"},
         }
 
         patchers = [
@@ -85,14 +75,12 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
                 "get_current_actor_access",
                 return_value=self.access,
             ),
+            mock.patch.object(privacy, "_require_root"),
+            mock.patch.object(privacy, "current_roles", return_value={"Customer"}),
+            mock.patch.object(intake, "_portal_customers", return_value=[CUSTOMER]),
             mock.patch.object(
                 privacy,
-                "get_customer",
-                return_value=[CUSTOMER],
-            ),
-            mock.patch.object(
-                privacy,
-                "validate_ticket_edit_rights",
+                "validate_ticket_assignment_rights",
             ),
         ]
 
@@ -101,13 +89,20 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
         self.access_mock = privacy.get_current_actor_access
-        self.customer_mock = privacy.get_customer
-        self.edit_guard_mock = privacy.validate_ticket_edit_rights
+        self.customer_mock = intake._portal_customers
+        self.edit_guard_mock = privacy.validate_ticket_assignment_rights
 
         token = privacy._customer_outbound_intent.set(None)
         self.addCleanup(
             lambda: privacy._customer_outbound_intent.reset(token)
         )
+
+    def get_locked_ticket(self, doctype, name, *, for_update):
+        self.assertEqual((doctype, name), ("HD Ticket", TICKET))
+        self.assertTrue(for_update)
+        if self.ticket_record is None:
+            raise frappe.DoesNotExistError
+        return self.ticket_record
 
     def make_communication(self, **changes):
         values = {
@@ -131,8 +126,11 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
         )
 
         self.assertEqual(actual, RECIPIENT)
+        self.access_mock.assert_called_once_with(TICKET, for_update=True, ticket_doc=self.ticket_record)
+        self.customer_mock.assert_called_once_with(RECIPIENT, for_update=True)
+        privacy.current_roles.assert_called_once_with(RECIPIENT, for_update=True)
         self.edit_guard_mock.assert_called_once_with(
-            self.ticket_doc
+            self.ticket_record, roles=self.access["roles"], for_update=True
         )
 
     def test_missing_ticket_or_recipient_denied(self):
@@ -211,7 +209,7 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
 
         self.assertEqual(actual, RECIPIENT)
         self.edit_guard_mock.assert_called_once_with(
-            self.ticket_doc
+            self.ticket_record, roles=self.access["roles"], for_update=True
         )
 
     def test_disabled_recipient_denied(self):
@@ -231,7 +229,7 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
             )
 
     def test_ambiguous_recipient_roles_denied(self):
-        self.fake_frappe.get_roles.return_value = [
+        privacy.current_roles.return_value = [
             "Customer",
             "TELECTRO-POC Role - Partner",
         ]
@@ -255,7 +253,7 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
         doc = self.make_communication()
 
         with privacy.customer_outbound_communication_scope(
-            TICKET, RECIPIENT
+            TICKET, RECIPIENT, document=doc
         ):
             privacy.classify_new_customer_communication(doc)
 
@@ -263,6 +261,17 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
             doc.custom_telectro_audience,
             "Customer",
         )
+
+    def test_outbound_scope_only_authorizes_the_exact_communication(self):
+        doc = self.make_communication()
+        other = self.make_communication()
+        with privacy.customer_outbound_communication_scope(TICKET, RECIPIENT, document=doc):
+            with self.assertRaises(frappe.PermissionError):
+                privacy.classify_new_customer_communication(other)
+            privacy.classify_new_customer_communication(doc)
+            self.assertTrue(privacy.is_controlled_customer_publication(doc, TICKET))
+            self.assertFalse(privacy.is_controlled_customer_publication(doc, "another-ticket"))
+        self.assertFalse(privacy.is_controlled_customer_publication(doc, TICKET))
 
     def test_outbound_scope_rejects_mismatched_fields(self):
         invalid_fields = {
@@ -277,29 +286,19 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
             "bcc": "bcc@example.test",
         }
 
-        with privacy.customer_outbound_communication_scope(
-            TICKET, RECIPIENT
-        ):
-            for field, value in invalid_fields.items():
-                with self.subTest(field=field):
-                    doc = self.make_communication(
-                        **{field: value}
-                    )
-
+        for field, value in invalid_fields.items():
+            with self.subTest(field=field):
+                doc = self.make_communication(**{field: value})
+                with privacy.customer_outbound_communication_scope(TICKET, RECIPIENT, document=doc):
                     with self.assertRaises(frappe.PermissionError):
-                        privacy.classify_new_customer_communication(
-                            doc
-                        )
-
-                    self.assertFalse(
-                        doc.get("custom_telectro_audience")
-                    )
+                        privacy.classify_new_customer_communication(doc)
+                self.assertFalse(doc.get("custom_telectro_audience"))
 
     def test_actor_change_during_scope_denied(self):
         doc = self.make_communication()
 
         with privacy.customer_outbound_communication_scope(
-            TICKET, RECIPIENT
+            TICKET, RECIPIENT, document=doc
         ):
             self.fake_frappe.session.user = "other@telectro.test"
 
@@ -314,20 +313,21 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
         )
 
         with privacy.customer_outbound_communication_scope(
-            TICKET, RECIPIENT
+            TICKET, RECIPIENT, document=doc
         ):
             with self.assertRaises(frappe.PermissionError):
                 privacy.classify_new_customer_communication(doc)
 
     def test_scope_restored_after_normal_completion(self):
+        doc = self.make_communication()
         self.assertIsNone(privacy._customer_outbound_intent.get())
 
         with privacy.customer_outbound_communication_scope(
-            TICKET, RECIPIENT
+            TICKET, RECIPIENT, document=doc
         ):
             self.assertEqual(
                 privacy._customer_outbound_intent.get(),
-                (TICKET, RECIPIENT, ACTOR),
+                (TICKET, RECIPIENT, ACTOR, doc),
             )
 
         self.assertIsNone(privacy._customer_outbound_intent.get())
@@ -335,7 +335,7 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
     def test_scope_restored_after_exception(self):
         with self.assertRaisesRegex(RuntimeError, "failure"):
             with privacy.customer_outbound_communication_scope(
-                TICKET, RECIPIENT
+                TICKET, RECIPIENT, document=self.make_communication()
             ):
                 raise RuntimeError("insertion failure")
 
@@ -343,15 +343,15 @@ class TestCustomerOutboundCommunicationAuthority(unittest.TestCase):
 
     def test_nested_scope_restores_previous_intent(self):
         with privacy.customer_outbound_communication_scope(
-            TICKET, RECIPIENT
+            TICKET, RECIPIENT, document=self.make_communication()
         ):
             outer_intent = privacy._customer_outbound_intent.get()
 
             with privacy.customer_outbound_communication_scope(
-                TICKET, RECIPIENT
+                TICKET, RECIPIENT, document=self.make_communication()
             ):
                 privacy._customer_outbound_intent.set(
-                    ("modified-ticket", "modified-recipient", ACTOR)
+                    ("modified-ticket", "modified-recipient", ACTOR, self.make_communication())
                 )
 
             self.assertEqual(

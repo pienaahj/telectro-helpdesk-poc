@@ -123,7 +123,7 @@ class TestCustomerRecipientLookup(unittest.TestCase):
             ),
             mock.patch.object(
                 edit_guard,
-                "validate_ticket_edit_rights",
+                "validate_ticket_assignment_rights",
             ),
         ]
 
@@ -131,7 +131,7 @@ class TestCustomerRecipientLookup(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-        self.edit_guard = edit_guard.validate_ticket_edit_rights
+        self.edit_guard = edit_guard.validate_ticket_assignment_rights
 
     def lookup(self):
         # Exercise the implementation without Frappe's

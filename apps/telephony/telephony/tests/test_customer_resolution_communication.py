@@ -42,7 +42,7 @@ class TestCustomerResolutionCommunication(unittest.TestCase):
         )
 
         @contextmanager
-        def recording_scope(ticket_name, recipient):
+        def recording_scope(ticket_name, recipient, *, document):
             self.events.append(("scope_enter", ticket_name, recipient))
             try:
                 yield
@@ -105,7 +105,7 @@ class TestCustomerResolutionCommunication(unittest.TestCase):
         self.assertEqual(payload["content"], expected_content)
         self.assertNotIn("<verified>", payload["content"])
 
-        self.scope.assert_called_once_with(TICKET, RECIPIENT)
+        self.scope.assert_called_once_with(TICKET, RECIPIENT, document=self.comm)
         self.comm.insert.assert_called_once_with(
             ignore_permissions=True
         )
