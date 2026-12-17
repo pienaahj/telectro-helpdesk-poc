@@ -18,7 +18,7 @@ import frappe
 from telephony import ticket_correspondence as correspondence
 from telephony.authority_state import _authority_root, _require_root
 from telephony.customer_communication_privacy import get_current_actor_access
-from telephony.telectro_ticket_edit_guard import validate_ticket_edit_rights
+from telephony.telectro_ticket_edit_guard import validate_ticket_assignment_rights
 from telephony.ticket_intake_method import FIELD as INTAKE_FIELD
 from telephony.ticket_intake_method import customer_portal_identity
 
@@ -123,7 +123,7 @@ def portal_correspondence_scope(ticket, *, operation="establish", expected_revis
         ticket = str(parent.name)
 
         access = _require_internal_actor(ticket, for_update=True)
-        validate_ticket_edit_rights(parent, roles=access.get("roles"))
+        validate_ticket_assignment_rights(parent, roles=access.get("roles"), for_update=True)
 
         document = correspondence._locked_relationship(ticket)
 

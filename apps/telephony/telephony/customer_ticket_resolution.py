@@ -3,10 +3,12 @@ from frappe import _
 from frappe.utils import now_datetime
 from frappe.utils.data import escape_html
 from telephony import ticket_portal_correspondence as portal_correspondence
+from telephony.authority_state import _authority_root
 from telephony.customer_communication_privacy import (
     require_customer_update_authority,
     customer_outbound_communication_scope,
     customer_portal_communication_scope,
+    current_roles,
 )
 
 _INTERNAL_RESOLUTION_ROLES = {
@@ -57,7 +59,7 @@ def get_customer_recipient_options(ticket_name: str):
         get_current_actor_access,
     )
     from telephony.telectro_ticket_edit_guard import (
-        validate_ticket_edit_rights,
+        validate_ticket_assignment_rights,
     )
 
     ticket_name = str(ticket_name or "").strip()
@@ -84,7 +86,7 @@ def get_customer_recipient_options(ticket_name: str):
         )
 
     doc = frappe.get_doc("HD Ticket", ticket_name)
-    validate_ticket_edit_rights(doc)
+    validate_ticket_assignment_rights(doc)
 
     if not _is_customer_ticket(doc):
         frappe.throw(
@@ -170,58 +172,51 @@ def resolve_customer_ticket(
             completion_file,
         )
 
-    current_status = (doc.get("status") or "").strip()
-    if current_status in {"Resolved", "Closed"}:
-        frappe.throw(_("This ticket is already resolved or closed"))
+    with _authority_root():
+        doc = _lock_email_customer_ticket(ticket_name)
+        current_status = (doc.get("status") or "").strip()
+        if current_status in {"Resolved", "Closed"}:
+            frappe.throw(_("This ticket is already resolved or closed"))
 
-    comm_count_before = _count_ticket_communications(doc.name)
-    comment_count_before = _count_ticket_comments(doc.name)
+        comm_count_before = _count_ticket_communications(doc.name)
+        comment_count_before = _count_ticket_comments(doc.name)
 
-    completion_file_doc = None
-    if completion_file:
-        completion_file_doc = _get_completion_file(doc.name, completion_file)
+        completion_file_doc = None
+        if completion_file:
+            completion_file_doc = _get_completion_file(doc.name, completion_file)
 
-    # Save native HD Ticket resolution fields before creating any Customer-visible
-    # resolution communication. This keeps the native Helpdesk/SLA lifecycle
-    # truthful and avoids sending a resolved message if ticket resolution fails.
-    doc.reload()
-
-    current_status = (doc.get("status") or "").strip()
-    if current_status in {"Resolved", "Closed"}:
-        frappe.throw(_("This ticket is already resolved or closed"))
-
-    recipient = _resolve_customer_message_recipient(
-        doc,
-        customer_recipient,
-    )
-
-    require_customer_update_authority(
-        doc.name,
-        recipient,
-    )
-
-    doc.status = "Resolved"
-    doc.resolution_details = resolution_note
-    doc.save(ignore_permissions=True)
-
-    comm = _create_customer_visible_resolution_communication(
-        doc,
-        resolution_note,
-        recipient,
-    )
-
-    completion_file_link = None
-    if completion_file_doc:
-        completion_file_link = _attach_completion_file_to_customer_communication(
-            communication_name=comm.name,
-            file_doc=completion_file_doc,
+        recipient = _resolve_customer_message_recipient(
+            doc,
+            customer_recipient,
         )
 
-    audit_comment = _add_internal_resolution_audit_comment(
-        doc.name,
-        resolution_note,
-        completion_file_link.name if completion_file_link else None,
-    )
+        require_customer_update_authority(
+            doc.name,
+            recipient,
+        )
+
+        doc.status = "Resolved"
+        doc.resolution_details = resolution_note
+        doc.save(ignore_permissions=True)
+
+        comm = _create_customer_visible_resolution_communication(
+            doc,
+            resolution_note,
+            recipient,
+        )
+
+        completion_file_link = None
+        if completion_file_doc:
+            completion_file_link = _attach_completion_file_to_customer_communication(
+                communication_name=comm.name,
+                file_doc=completion_file_doc,
+            )
+
+        audit_comment = _add_internal_resolution_audit_comment(
+            doc.name,
+            resolution_note,
+            completion_file_link.name if completion_file_link else None,
+        )
 
     frappe.db.commit()
 
@@ -270,46 +265,49 @@ def add_customer_update(
     if _is_portal_ticket(doc):
         return _add_portal_customer_update(doc, update_note, update_file)
 
-    current_status = (doc.get("status") or "").strip()
-    if current_status in {"Closed", "Archived"}:
-        frappe.throw(_("This ticket is closed or archived"))
+    with _authority_root():
+        doc = _lock_email_customer_ticket(ticket_name)
 
-    recipient = _resolve_customer_message_recipient(
-        doc,
-        customer_recipient,
-    )
+        current_status = (doc.get("status") or "").strip()
+        if current_status in {"Closed", "Archived"}:
+            frappe.throw(_("This ticket is closed or archived"))
 
-    require_customer_update_authority(
-        doc.name,
-        recipient,
-    )
-
-    update_file_doc = None
-    if update_file:
-        update_file_doc = _get_customer_visible_ticket_file(doc.name, update_file)
-
-    comm_count_before = _count_ticket_communications(doc.name)
-    comment_count_before = _count_ticket_comments(doc.name)
-
-    comm = _create_customer_visible_update_communication(
-        doc,
-        update_note,
-        recipient,
-    )
-
-    update_file_link = None
-    if update_file_doc:
-        update_file_link = _attach_file_to_customer_communication(
-            communication_name=comm.name,
-            file_doc=update_file_doc,
+        recipient = _resolve_customer_message_recipient(
+            doc,
+            customer_recipient,
         )
 
-    audit_comment = _add_internal_customer_update_audit_comment(
-        doc.name,
-        update_note,
-        comm.name,
-        update_file_link.name if update_file_link else None,
-    )
+        require_customer_update_authority(
+            doc.name,
+            recipient,
+        )
+
+        update_file_doc = None
+        if update_file:
+            update_file_doc = _get_customer_visible_ticket_file(doc.name, update_file)
+
+        comm_count_before = _count_ticket_communications(doc.name)
+        comment_count_before = _count_ticket_comments(doc.name)
+
+        comm = _create_customer_visible_update_communication(
+            doc,
+            update_note,
+            recipient,
+        )
+
+        update_file_link = None
+        if update_file_doc:
+            update_file_link = _attach_file_to_customer_communication(
+                communication_name=comm.name,
+                file_doc=update_file_doc,
+            )
+
+        audit_comment = _add_internal_customer_update_audit_comment(
+            doc.name,
+            update_note,
+            comm.name,
+            update_file_link.name if update_file_link else None,
+        )
 
     frappe.db.commit()
 
@@ -590,10 +588,21 @@ def _get_completion_file(ticket_name: str, completion_file: str):
 
 
 
-def _require_internal_resolution_access():
-    roles = set(frappe.get_roles(frappe.session.user))
+def _require_internal_resolution_access(*, for_update=False):
+    user = frappe.session.user
+    roles = current_roles(user, for_update=True) if for_update else set(frappe.get_roles(user))
     if not roles.intersection(_INTERNAL_RESOLUTION_ROLES):
         frappe.throw(_("You are not allowed to resolve Customer tickets"))
+
+
+def _lock_email_customer_ticket(ticket_name):
+    # Initial routing only chooses a path. Recheck it after the authority
+    # root and Ticket locks are held, in the same order as Portal publication.
+    doc = frappe.get_doc("HD Ticket", ticket_name, for_update=True)
+    if not _is_customer_ticket(doc) or _is_portal_ticket(doc):
+        frappe.throw(_("Ticket correspondence changed. Refresh and retry."))
+    _require_internal_resolution_access(for_update=True)
+    return doc
 
 
 def _is_customer_ticket(doc) -> bool:
@@ -650,7 +659,7 @@ def _create_customer_visible_update_communication(
         }
     )
 
-    with customer_outbound_communication_scope(doc.name, recipient):
+    with customer_outbound_communication_scope(doc.name, recipient, document=comm):
         comm.insert(ignore_permissions=True)
 
     return comm
@@ -716,7 +725,7 @@ def _create_customer_visible_resolution_communication(
             "communication_date": now_datetime(),
         }
     )
-    with customer_outbound_communication_scope(doc.name, recipient):
+    with customer_outbound_communication_scope(doc.name, recipient, document=comm):
         comm.insert(ignore_permissions=True)
 
     return comm

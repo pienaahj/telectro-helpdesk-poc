@@ -1,6 +1,8 @@
 """Focused acceptance for operational Portal Customer communication."""
 
 from concurrent.futures import ThreadPoolExecutor
+import json
+from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
@@ -9,6 +11,7 @@ import frappe
 from helpdesk.utils import get_customer
 
 from telephony import authority_state
+from telephony import customer_communication_privacy as privacy
 from telephony import customer_ticket_api_guard
 from telephony import customer_ticket_resolution as resolution
 from telephony import ticket_correspondence as correspondence
@@ -231,6 +234,201 @@ class TestPortalCustomerCommunication(TestCase):
             [row["name"] for row in activities["communications"]],
             [comm.name],
         )
+
+    def test_authorized_customer_updates_preserve_resolved_ticket_fields(self):
+        for channel in ("Portal", "Email"):
+            with self.subTest(channel=channel):
+                frappe.set_user("Administrator")
+                ticket = self._ticket(
+                    f"resolved {channel}", status="Resolved", status_category="Resolved",
+                    custom_intake_method="Portal" if channel == "Portal" else "",
+                    description="<p>Historical description</p>",
+                    resolution_details="<p>Historical resolution</p>",
+                )
+                frappe.set_user(self.tech)
+                fields = ["status", "description", "resolution_details", "_assign"]
+                before = frappe.db.get_value("HD Ticket", ticket, fields)
+                args = () if channel == "Portal" else (None, self.identity["raised_by"])
+                note = f"Synthetic {channel} update after resolution"
+                result = self._publish(resolution.add_customer_update, ticket, note, *args)
+                self.assertEqual(result["status"], "Resolved")
+                self.assertEqual(frappe.db.get_value("HD Ticket", ticket, fields), before)
+                self.assertTrue(frappe.db.get_value("HD Ticket", ticket, "first_responded_on"))
+                self.assertEqual(self._communication(ticket, note).custom_telectro_audience, "Customer")
+                self.assertFalse(frappe.db.exists("Email Queue", {"reference_name": ticket}))
+                with self.assertRaisesRegex(frappe.PermissionError, "may not directly edit"):
+                    doc = frappe.get_doc("HD Ticket", ticket)
+                    doc.subject = "Subsequent direct edit"
+                    doc.save()
+                # The Portal operation holds the authority root until rollback.
+                frappe.db.rollback()
+
+    def test_terminal_updates_keep_an_existing_first_response_for_both_channels(self):
+        for channel in ("Portal", "Email"):
+            with self.subTest(channel=channel):
+                frappe.set_user("Administrator")
+                ticket = self._ticket(
+                    f"existing first response {channel}", status="Resolved", status_category="Resolved",
+                    custom_intake_method="Portal" if channel == "Portal" else "",
+                    first_responded_on="2026-12-01 09:30:00",
+                )
+                before = frappe.db.get_value("HD Ticket", ticket, "first_responded_on")
+                self.assertIsNotNone(before)
+                frappe.set_user(self.tech)
+                args = () if channel == "Portal" else (None, self.identity["raised_by"])
+                result = self._publish(resolution.add_customer_update, ticket, "Synthetic update", *args)
+                self.assertEqual(result["status"], "Resolved")
+                self.assertEqual(frappe.db.get_value("HD Ticket", ticket, "first_responded_on"), before)
+                frappe.db.rollback()
+
+    def test_portal_publication_scope_is_bound_and_does_not_authorize_ticket_save(self):
+        ticket = self._ticket("scope containment", status="Resolved", status_category="Resolved")
+        frappe.set_user(self.tech)
+        with portal.portal_correspondence_scope(ticket) as context:
+            parent = portal.require_current_portal_publication(context)
+            original_subject = parent.subject
+
+            def communication():
+                return frappe.get_doc({
+                    "doctype": "Communication", "reference_doctype": "HD Ticket",
+                    "reference_name": ticket, "sent_or_received": "Sent",
+                    "communication_type": "Communication", "communication_medium": "Other",
+                    "sender": self.tech,
+                })
+
+            for mismatch in ("document", "ticket", "actor"):
+                with self.subTest(mismatch=mismatch):
+                    expected = communication()
+                    attempted = communication() if mismatch == "document" else expected
+                    if mismatch == "ticket":
+                        attempted.reference_name = str(int(ticket) + 1)
+                    with self.assertRaisesRegex(frappe.PermissionError, "authorised publication"):
+                        with privacy.customer_portal_communication_scope(expected, ticket, self.tech):
+                            if mismatch == "actor":
+                                # Only the authenticated identity changes, not the sender field.
+                                frappe.set_user("Administrator")
+                                try:
+                                    privacy.classify_new_customer_communication(attempted)
+                                finally:
+                                    frappe.set_user(self.tech)
+                            else:
+                                privacy.classify_new_customer_communication(attempted)
+                    self.assertIsNone(privacy._customer_portal_publication.get())
+                    self.assertFalse(attempted.custom_telectro_audience)
+
+            expected = communication()
+            with self.assertRaisesRegex(frappe.PermissionError, "may not directly edit"):
+                with privacy.customer_portal_communication_scope(expected, ticket, self.tech):
+                    privacy.classify_new_customer_communication(expected)
+                    self.assertTrue(privacy.is_controlled_customer_publication(expected, ticket))
+                    parent.subject = "Synthetic generic edit during Portal publication"
+                    parent.save()
+            self.assertIsNone(privacy._customer_portal_publication.get())
+            self.assertEqual(frappe.db.get_value("HD Ticket", ticket, "subject"), original_subject)
+
+    def _email_concurrency_fixture(self):
+        from telephony.tests.test_customer_ticket_followup import TestCustomerTicketFollowup
+
+        fixture = TestCustomerTicketFollowup()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        technician = fixture._staff()
+        successor = fixture._staff()
+        ticket = fixture._ticket(custom_intake_method="")
+        frappe.db.set_value("HD Ticket", ticket, "_assign", json.dumps([technician]))
+        frappe.db.commit()
+        return fixture, technician, successor, ticket
+
+    def _assert_email_publication_denied_after_change(
+        self, fixture, technician, ticket, operation, change, assert_old_snapshot, denial,
+    ):
+        ready, changed = Event(), Event()
+        args = (ticket, "Synthetic stale publication", None, fixture.actor)
+        site, sites_path = frappe.local.site, frappe.local.sites_path
+
+        def publish():
+            frappe.init(site=site, sites_path=sites_path)
+            frappe.connect()
+            try:
+                frappe.set_user(technician)
+                assert_old_snapshot()
+                access = privacy.get_current_actor_access(ticket)
+                self.assertEqual(access["actor_kind"], "internal")
+                self.assertTrue(access["ticket_read_allowed"])
+                self.assertTrue(frappe.has_permission("HD Ticket", "write", doc=ticket))
+                ready.set()
+                self.assertTrue(changed.wait(10), "Concurrent authority change did not commit")
+                assert_old_snapshot()
+                with self.assertRaisesRegex(frappe.PermissionError, denial):
+                    operation(*args)
+            finally:
+                frappe.db.rollback()
+                frappe.destroy()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            attempt = pool.submit(publish)
+            try:
+                if not ready.wait(10):
+                    attempt.result(timeout=1)
+                    self.fail("Publication snapshot was not established")
+                change()
+                frappe.db.commit()
+            finally:
+                changed.set()
+            attempt.result(timeout=15)
+
+        def evidence():
+            return (
+                frappe.db.get_value("HD Ticket", ticket, ["status", "resolution_details", "first_responded_on"]),
+                *(frappe.db.count(doctype, filters) for doctype, filters in (
+                    ("Communication", {"reference_doctype": "HD Ticket", "reference_name": ticket}),
+                    ("Comment", {"reference_doctype": "HD Ticket", "reference_name": ticket}),
+                    ("Email Queue", {"reference_name": ticket}),
+                )),
+            )
+        self.assertEqual(self._independent(evidence), (("Open", None, None), 0, 0, 0))
+
+    def test_email_publication_denies_former_assignee_with_an_open_snapshot(self):
+        for operation in (resolution.add_customer_update, resolution.resolve_customer_ticket):
+            with self.subTest(operation=operation.__name__):
+                fixture, technician, successor, ticket = self._email_concurrency_fixture()
+                def handoff():
+                    frappe.db.set_value("HD Ticket", ticket, "_assign", json.dumps([successor]))
+
+                def old_assignee():
+                    assignment = frappe.db.get_value("HD Ticket", ticket, "_assign")
+                    self.assertEqual(json.loads(assignment), [technician])
+
+                self._assert_email_publication_denied_after_change(
+                    fixture, technician, ticket, operation, handoff, old_assignee,
+                    "assigned to you",
+                )
+                frappe.set_user(successor)
+                result = operation(ticket, "Synthetic authorized publication", None, fixture.actor)
+                expected_status = "Open" if operation is resolution.add_customer_update else "Resolved"
+                self.assertEqual(result["status"], expected_status)
+                self.assertEqual(
+                    frappe.db.get_value("Communication", result["communication"], ["sender", "custom_telectro_audience"]),
+                    (successor, "Customer"),
+                )
+                self.assertTrue(frappe.db.exists("Comment", result["comment"]))
+
+    def test_email_publication_denies_revoked_recipient_membership_with_an_open_snapshot(self):
+        for operation in (resolution.add_customer_update, resolution.resolve_customer_ticket):
+            with self.subTest(operation=operation.__name__):
+                fixture, technician, _, ticket = self._email_concurrency_fixture()
+                def revoke_contact_link():
+                    contact = frappe.get_doc("Contact", fixture.users[fixture.actor])
+                    contact.set("links", [])
+                    contact.save()
+
+                def old_recipient():
+                    self.assertEqual(list(get_customer(fixture.actor)), [fixture.identity["customer"]])
+
+                self._assert_email_publication_denied_after_change(
+                    fixture, technician, ticket, operation, revoke_contact_link, old_recipient,
+                    "Recipient does not belong",
+                )
 
     def test_authorized_portal_customer_resolution_publishes_and_resolves(self):
         _, ticket, owner = self._portal_ticket("resolution visibility")
