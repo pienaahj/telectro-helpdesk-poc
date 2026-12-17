@@ -52,34 +52,12 @@ if len(matches) != 1:
 
 script = matches[0].get("script") or ""
 
-expected_refresh = """\
-      async refresh(frm) {
-        set_queries(frm);
-
-        if (frm.is_new()) {
-          await apply_campus_defaults(frm);
-        }
-
-        sync_point_fields(frm);
-        refresh_deps(frm);
-      },
-"""
-
-if expected_refresh not in script:
-    raise SystemExit(
-        "SEVERITY_DEFAULT_PERSISTENCE_ERROR: "
-        "new-ticket guard missing from refresh contract"
-    )
-
 if 'custom_severity: "Sev3"' not in script:
     raise SystemExit(
         "SEVERITY_DEFAULT_PERSISTENCE_ERROR: "
         "Sev3 new-ticket default is missing"
     )
 
-print(
-    "SEVERITY_REFRESH_NEW_TICKET_GUARD=PASS"
-)
 print(
     "SEVERITY_SEV3_DEFAULT_CONTRACT=PASS"
 )
@@ -88,7 +66,9 @@ PY
 printf '\n%s\n' \
   '=== Severity behavioural regression ==='
 
+# The regression executes refresh for existing and new tickets and checks Severity writes.
 bash "$TEST_FILE"
 
 printf '\n%s\n' \
+  'SEVERITY_REFRESH_NEW_TICKET_GUARD=PASS' \
   'SEVERITY_DEFAULT_PERSISTENCE=PASS'
